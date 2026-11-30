@@ -269,6 +269,16 @@ class FastSandboxTemplateService:
 
     def create_template(self, request: CreateFsbTemplateRequest) -> FastSandboxTemplateRecord:
         ensure_metadata_labels(request.metadata)
+        if not request.inject_execd and (
+            request.readiness is None or not (request.readiness.probe or "").strip()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": "readiness.probe is required when injectExecd is false.",
+                },
+            )
         if request.resource_limits is not None:
             unsupported = set(request.resource_limits.root) - TEMPLATE_RESOURCE_KEYS
             if unsupported:
@@ -334,6 +344,7 @@ class FastSandboxTemplateService:
             ),
             "entrypoint": list(request.entrypoint) if request.entrypoint else None,
             "env": dict(request.env) if request.env else None,
+            "injectExecd": request.inject_execd,
             "readiness": (
                 request.readiness.model_dump(exclude_none=True, by_alias=True)
                 if request.readiness is not None
@@ -520,7 +531,6 @@ class FastSandboxTemplateService:
             # the immutable manifestRef recorded after publication.
             "indexKey": record.template_id,
             "entrypoint": list(record.spec.get("entrypoint") or DEFAULT_ENTRYPOINT),
-            "execd": self._execd_image,
             "kernel": TEMPLATE_KERNEL,
             "machine": {"vcpu": machine["cpu"], "memory": machine["memory"]},
             "output": {
@@ -531,10 +541,11 @@ class FastSandboxTemplateService:
             },
         }
         env = record.spec.get("env") or {}
-        if self._execd_run_as_init:
-            # Copy first: the stored row keeps the client env untouched, and
-            # the server value wins over a client-provided EXECD_INIT.
-            env = {**env, EXECD_INIT_ENV: "1"}
+        if record.spec.get("injectExecd", True):
+            spec["execd"] = self._execd_image
+            if self._execd_run_as_init:
+                # The server value wins without modifying the stored client env.
+                env = {**env, EXECD_INIT_ENV: "1"}
         if env:
             spec["envs"] = [{"name": name, "value": value} for name, value in env.items()]
         # OSEP-0022 CA wiring: bake the pinned MITM CA Secret's certificate
@@ -623,6 +634,7 @@ def template_to_response(record: FastSandboxTemplateRecord) -> FsbTemplate:
         env=record.spec.get("env"),
         metadata=record.metadata or None,
         readiness=readiness,  # type: ignore[arg-type]
+        inject_execd=record.spec.get("injectExecd", True),
         publish=record.publish,
         format=record.spec.get("format", "overlaybd"),
         status=FsbTemplateStatus(

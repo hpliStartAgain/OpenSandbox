@@ -559,6 +559,7 @@ def test_create_injects_execd_init_env_when_enabled(execd_init_service, crs):
     assert record.spec["env"] == {"EXECD_INIT": "0", "LOG_LEVEL": "info"}
 
     execd_init_service.create_template(_create_request())
+    assert crs.created[-1]["spec"]["execd"] == "opensandbox/execd:1.1.0"
     assert crs.created[-1]["spec"]["envs"] == [{"name": "EXECD_INIT", "value": "1"}]
 
 
@@ -911,6 +912,7 @@ def test_routes_template_lifecycle(client, crs, service, oci):
     assert body["publish"] == publish
     assert body["format"] == ("overlaybd" if oci else "native")
     assert body["env"] == {"LOG_LEVEL": "info"}
+    assert body["injectExecd"] is True
     template_id = body["templateId"]
 
     crs.set_status("ns-1", template_id, {"phase": "Succeeded", "manifestRef": manifest_ref})
@@ -931,6 +933,34 @@ def test_routes_template_lifecycle(client, crs, service, oci):
     deleted = client.delete(f"/v1/templates/{template_id}")
     assert deleted.status_code == 204
     assert client.get(f"/v1/templates/{template_id}").status_code == 404
+
+
+def test_template_without_execd_preserves_guest_build_inputs(client, service, crs):
+    service._execd_run_as_init = True
+    service._k8s_config.template_mitm_ca_secret = "test-ca"
+    readiness = {"probe": "cmd://test -f /ready", "warmupSeconds": 1}
+    request = _create_request(injectExecd=False, readiness=readiness, env={"LOG_LEVEL": "info"})
+    response = client.post("/v1/templates", json=request.model_dump(by_alias=True))
+    assert response.status_code == 201, response.text
+    template = response.json()
+    assert template["injectExecd"] is False
+    assert client.get(f"/v1/templates/{template['templateId']}").json()["injectExecd"] is False
+    spec = crs.created[-1]["spec"]
+    assert "execd" not in spec
+    assert spec["envs"] == [{"name": "LOG_LEVEL", "value": "info"}]
+    assert spec["indexKey"] == template["templateId"]
+    assert spec["egressMitmCertificate"] == {"secretRef": {"name": "test-ca"}, "key": "ca.crt"}
+    assert spec["entrypoint"] == request.entrypoint
+    assert spec["readiness"] == readiness
+
+
+@pytest.mark.parametrize("readiness", [None, {"warmupSeconds": 1}, {"probe": "  "}])
+def test_template_without_execd_requires_probe(client, crs, readiness):
+    request = _create_request(injectExecd=False, readiness=readiness)
+    response = client.post("/v1/templates", json=request.model_dump(by_alias=True, exclude_none=True))
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["code"] == "SANDBOX::INVALID_PARAMETER"
+    assert crs.created == []
 
 
 def test_routes_list_filters_on_empty_metadata_value(client, service):

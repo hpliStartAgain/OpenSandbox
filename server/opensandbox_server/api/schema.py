@@ -1854,8 +1854,7 @@ class CreateFsbTemplateRequest(BaseModel):
 
     The server persists the build intent, resolves it to a SandboxTemplate
     CRD, and reports the asynchronous build through the template status.
-    Kernel, execd and guest init are server-side build inputs supplied from
-    the [kubernetes] configuration, not client fields.
+    The server selects the kernel, guest init and, when enabled, execd image.
     """
     image: str = Field(
         ...,
@@ -1897,6 +1896,10 @@ class CreateFsbTemplateRequest(BaseModel):
     readiness: Optional[FsbTemplateReadiness] = Field(
         None,
         description="Optional build-side readiness gate",
+    )
+    inject_execd: bool = Field(
+        True,
+        description="Inject the configured execd runtime. Disabling injection requires a readiness probe.",
     )
     publish: str = Field(
         ...,
@@ -1960,6 +1963,7 @@ class FsbTemplate(BaseModel):
     )
     metadata: Optional[Dict[str, str]] = Field(None, description="Custom metadata from the creation request")
     readiness: Optional[FsbTemplateReadiness] = Field(None, description="Build-side readiness gate")
+    inject_execd: bool = Field(True, description="Whether the build injects the execd runtime")
     publish: str = Field(
         ...,
         description=(
