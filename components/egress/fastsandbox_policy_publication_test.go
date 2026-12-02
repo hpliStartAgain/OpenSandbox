@@ -175,8 +175,9 @@ func TestFastSandboxCredentialBoundPolicyBeforeReady(t *testing.T) {
 
 type policyCutoverFault struct {
 	*fastsandboxnft.Applier
-	failBegin atomic.Bool
-	failApply atomic.Bool
+	failBegin        atomic.Bool
+	failApply        atomic.Bool
+	resetBeforeApply atomic.Bool
 }
 
 func (n *policyCutoverFault) BeginPolicyCutover(ctx context.Context, subj subject.Subject) (*fastsandboxnft.PolicyCutover, error) {
@@ -187,11 +188,16 @@ func (n *policyCutoverFault) BeginPolicyCutover(ctx context.Context, subj subjec
 	return gate, err
 }
 
-func (n *policyCutoverFault) ApplyPolicy(ctx context.Context, subj subject.Subject, pol *policy.NetworkPolicy) error {
+func (n *policyCutoverFault) ApplyPolicyAtCutover(ctx context.Context, subj subject.Subject, pol *policy.NetworkPolicy, gate *fastsandboxnft.PolicyCutover) error {
+	if gate != nil && n.resetBeforeApply.Swap(false) {
+		if err := n.Applier.ApplyDenyFirst(ctx, subj, testAttachment().Network); err != nil {
+			return err
+		}
+	}
 	if subj == subject.FromSandboxUID(testUID) && n.failApply.Load() {
 		return errors.New("injected candidate enforcement failure")
 	}
-	return n.Applier.ApplyPolicy(ctx, subj, pol)
+	return n.Applier.ApplyPolicyAtCutover(ctx, subj, pol, gate)
 }
 
 func TestFastSandboxCredentialBoundPolicyCutoverFailure(t *testing.T) {
@@ -246,6 +252,24 @@ func TestFastSandboxCredentialBoundPolicyCutoverFailure(t *testing.T) {
 			require.NotContains(t, s.subjectLifecycleDegraded(), "policy_publication_unconfirmed")
 		})
 	}
+}
+
+func TestFastSandboxCredentialBoundPolicyStaleCutoverApply(t *testing.T) {
+	s, nft, fault := policyPublicationServer(t, "internal_error")
+	driver := &policyCutoverFault{Applier: nft}
+	s.nft = driver
+	bindPublicationSubject(t, s, testUID, testIP, true)
+	close(fault.retryRelease)
+	close(fault.release)
+	driver.resetBeforeApply.Store(true)
+	w := doPolicy(t, s, http.MethodPut, testUID, policyPutDoc(policyAllowAlt(), 1, false, true), "")
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	require.False(t, driver.resetBeforeApply.Load())
+	subj := subject.FromSandboxUID(testUID)
+	require.NotNil(t, nft.ReadyPolicyCutover(subj))
+	require.Nil(t, nft.DNSReplyPermit(subj, netip.MustParseAddr(testIP)))
+	require.EqualValues(t, 1, checkedPolicyFileRevision(t, s, testUID))
+	require.Contains(t, s.subjectLifecycleDegraded(), "policy_publication_unconfirmed")
 }
 
 func TestFastSandboxCredentialBoundPolicyRetiredAuthority(t *testing.T) {

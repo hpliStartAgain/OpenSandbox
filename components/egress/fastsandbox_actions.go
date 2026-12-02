@@ -750,7 +750,7 @@ func (s *fastSandboxPolicyServer) applyLifecycleHook(env *actionhandler.Envelope
 			return http.StatusServiceUnavailable, fmt.Errorf("subject snapshot not acknowledged")
 		}
 		applyStarted := time.Now()
-		if err := s.applyPolicy(subj, pol); err != nil {
+		if err := s.applyPolicyForState(subj, pol, true); err != nil {
 			return http.StatusInternalServerError, fmt.Errorf("policy apply: %w", err)
 		}
 		// Child publication/detach and worker failures do not take policyCommitMu.

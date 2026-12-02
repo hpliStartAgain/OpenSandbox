@@ -30,6 +30,7 @@ import (
 )
 
 type subjectPolicyCutover interface {
+	ApplyPolicyAtCutover(context.Context, subject.Subject, *policy.NetworkPolicy, *fastsandboxnft.PolicyCutover) error
 	BeginPolicyCutover(context.Context, subject.Subject) (*fastsandboxnft.PolicyCutover, error)
 	EndPolicyCutover(context.Context, *fastsandboxnft.PolicyCutover) error
 	HoldPolicyCutoverForReady(*fastsandboxnft.PolicyCutover) error
@@ -329,7 +330,7 @@ func (s *fastSandboxPolicyServer) publishInstalledPolicy(ctx context.Context, t 
 		return err
 	}
 	if m.active {
-		if err := s.nft.ApplyPolicy(ctx, t.subj, m.effective); err != nil {
+		if err := m.enforcement.ApplyPolicyAtCutover(ctx, t.subj, m.effective, m.gate); err != nil {
 			return err
 		}
 	}

@@ -31,6 +31,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
+	"github.com/alibaba/opensandbox/egress/pkg/fastsandboxnft"
 	"github.com/alibaba/opensandbox/egress/pkg/iptables"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
@@ -600,6 +601,10 @@ func (s *fastSandboxPolicyServer) resolveAdmittedVaultAccess(admission credentia
 // hot-reloads atomically (reloadAlwaysRules), so kernel and DNS never
 // disagree about a subject.
 func (s *fastSandboxPolicyServer) applyPolicy(subj subject.Subject, pol *policy.NetworkPolicy) error {
+	return s.applyPolicyForState(subj, pol, false)
+}
+
+func (s *fastSandboxPolicyServer) applyPolicyForState(subj subject.Subject, pol *policy.NetworkPolicy, ready bool) error {
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
 	eff := s.reg.EffectiveOf(pol)
@@ -608,7 +613,17 @@ func (s *fastSandboxPolicyServer) applyPolicy(subj subject.Subject, pol *policy.
 	// every subject's writes.
 	nftCtx, cancel := context.WithTimeout(s.ctx, policyApplyTimeout)
 	defer cancel()
-	if err := s.nft.ApplyPolicy(nftCtx, subj, eff); err != nil {
+	var err error
+	if gated, ok := s.nft.(interface {
+		ReadyPolicyCutover(subject.Subject) *fastsandboxnft.PolicyCutover
+		ApplyPolicyAtCutover(context.Context, subject.Subject, *policy.NetworkPolicy, *fastsandboxnft.PolicyCutover) error
+	}); ready && ok {
+		gate := gated.ReadyPolicyCutover(subj)
+		err = gated.ApplyPolicyAtCutover(nftCtx, subj, eff, gate)
+	} else {
+		err = s.nft.ApplyPolicy(nftCtx, subj, eff)
+	}
+	if err != nil {
 		return fmt.Errorf("nft policy apply: %w", err)
 	}
 	if err := s.reg.ApplyPolicy(subj, pol); err != nil {
