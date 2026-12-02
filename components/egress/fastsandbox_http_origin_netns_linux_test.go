@@ -26,14 +26,20 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
+	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/fastsandboxnft"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	"github.com/alibaba/opensandbox/egress/pkg/revisionruntime"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
@@ -97,9 +103,16 @@ func TestFastSandboxExplicitHTTPTransparentNamespace(t *testing.T) {
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	child, err := o.launch(ctx, mitmproxy.Config{ListenPort: listen, ListenHost: "127.0.0.1", UserName: caller.Username}, mitmproxy.Launch)
+	child, err := o.launch(ctx, mitmproxy.Config{ListenPort: listen, ListenHost: "0.0.0.0", UserName: caller.Username}, mitmproxy.Launch)
 	require.NoError(t, err)
 	o.attach(s, child)
+	// The Fast Sandbox gateway listener is IPv4-only. Production does not
+	// install the Classic sidecar's second transparent listener on ::1.
+	probe, err := net.DialTimeout("tcp6", net.JoinHostPort("::1", strconv.Itoa(listen)), 150*time.Millisecond)
+	if probe != nil {
+		probe.Close()
+	}
+	require.ErrorIs(t, err, syscall.ECONNREFUSED)
 	t.Cleanup(func() { o.stopDrain(); o.stop(child); require.NoError(t, o.close(child)) })
 	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, source, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
 	waitReadiness(t, s, testUID, testFenceR, testFenceA)
@@ -172,4 +185,108 @@ func TestFastSandboxExplicitHTTPTransparentNamespace(t *testing.T) {
 	require.Contains(t, []string{"ordinary", "closed"}, request(fresh, "/", "api.example.com"))
 	waitSubjectKnown(t, &o.sessions[child].handoff, lifecycleTarget(t, testUID, testFenceR, testFenceA), false)
 	require.Equal(t, "closed", request(bound, "/", "api.example.com"))
+}
+
+// Exercise the bundled Linux original-destination ABI through a production
+// Classic listener, receiver, private origin check and upstream HTTP server.
+func TestClassicHTTPOriginDualStackNamespace(t *testing.T) {
+	if os.Getenv("OPENSANDBOX_TEST_HTTP_ORIGIN_NETNS") != "1" {
+		t.Skip("requires an isolated dual-stack NET_ADMIN network namespace and bundled mitmdump")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	run := func(cmd string, args ...string) {
+		t.Helper()
+		out, err := exec.Command(cmd, args...).CombinedOutput()
+		require.NoError(t, err, "%s", out)
+	}
+	s := revisionIntegrationServer(t)
+	revisionIntegrationInitRecovery(t, s)
+	dir, err := os.MkdirTemp("", "osb-origin-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	path := filepath.Join(dir, "active.sock")
+	t.Setenv(constants.EnvCredentialProxySocket, path)
+	_, stop, err := credentialvault.StartActiveSocketServerWithOrigins(s.handleCredentialVaultActive, nil, privateHTTPOriginHandler(s.permitsHTTPOrigin), path, -1)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, stop(context.Background())) })
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := listener.Addr().(*net.TCPAddr).Port
+	require.NoError(t, listener.Close())
+	account, err := user.Current()
+	require.NoError(t, err)
+	owner := &revisionLaunchOwner{
+		config:     revisionruntime.ProcessSessionConfig{ParentDir: dir, UID: os.Getuid(), GID: os.Getgid(), SubjectGeneration: "dual-stack", MaxSnapshotBytes: 65536, LiveAdmission: true, TLSCapacity: 8, RequestCapacity: 8, DrainTimeoutSeconds: 1},
+		newSession: newRevisionProcessSession, snapshot: s.captureRevisionBootstrap,
+		stop: func(r *mitmproxy.Running) { mitmproxy.GracefulShutdown(r, time.Second) },
+	}
+	result, err := owner.launch(ctx, mitmproxy.Config{ListenPort: port, UserName: account.Username}, mitmproxy.Launch)
+	require.NoError(t, err)
+	t.Cleanup(func() { owner.stop(result.running); require.NoError(t, result.session.Close()) })
+	s.mitmGate.SetReady(true)
+	m := &mitmTransparent{running: result.running, revisionSession: result.session, revisionOwner: owner, currentGen: 1}
+	s.setRevisionMitm(m)
+	req := integrationVaultRequest("fixture-value")
+	req.Bindings[0].Match.Schemes = []string{"http"}
+	_, err = s.mutateRevisionVault(ctx, m, func(store *credentialvault.Store, pol *policy.NetworkPolicy) (*credentialvault.MutationCandidate, error) {
+		return store.PrepareCreate(req, pol)
+	})
+	require.NoError(t, err)
+	dnsAddr := startOriginDNSProxy(t, policyCandidateInputs(t).user, func(proxy *dnsproxy.Proxy) { proxy.SetSidecarOrigins(s.originsForDNS) })
+	_, dnsPort, err := net.SplitHostPort(dnsAddr)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		family, src, dst, loopback, prefix string
+		qtype                              uint16
+	}{
+		{"ip", "127.0.0.2", "192.0.2.19", "127.0.0.1", "/32", dns.TypeA},
+		{"ip6", "2001:db8::2", "2001:db8::19", "::1", "/128", dns.TypeAAAA},
+	} {
+		t.Run(tc.family, func(t *testing.T) {
+			run("ip", "addr", "add", tc.dst+tc.prefix, "dev", "lo")
+			t.Cleanup(func() { run("ip", "addr", "del", tc.dst+tc.prefix, "dev", "lo") })
+			if tc.family == "ip6" {
+				run("ip", "-6", "addr", "add", tc.src+tc.prefix, "dev", "lo", "nodad")
+				t.Cleanup(func() { run("ip", "-6", "addr", "del", tc.src+tc.prefix, "dev", "lo") })
+			}
+			table := fmt.Sprintf("osb_http_%d", os.Getpid())
+			run("nft", "add", "table", tc.family, table)
+			t.Cleanup(func() { run("nft", "delete", "table", tc.family, table) })
+			run("nft", "add", "chain", tc.family, table, "out", "{ type nat hook output priority -100; }")
+			run("nft", "add", "rule", tc.family, table, "out", tc.family, "saddr", tc.src, tc.family, "daddr", tc.dst, "tcp", "dport", "80", "dnat", "to", net.JoinHostPort(tc.loopback, strconv.Itoa(port)))
+			origin, err := net.Listen("tcp", net.JoinHostPort(tc.dst, "80"))
+			require.NoError(t, err)
+			up := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-API-Key") == "fixture-value" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			})}
+			go func() { _ = up.Serve(origin) }()
+			t.Cleanup(func() { _ = up.Close() })
+			call := func(host string) int {
+				t.Helper()
+				dial := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(tc.src)}}
+				c, err := dial.DialContext(ctx, "tcp", net.JoinHostPort(tc.dst, "80"))
+				require.NoError(t, err)
+				defer c.Close()
+				require.NoError(t, c.SetDeadline(time.Now().Add(3*time.Second)))
+				_, err = fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", host)
+				require.NoError(t, err)
+				response, err := http.ReadResponse(bufio.NewReader(c), nil)
+				require.NoError(t, err)
+				defer response.Body.Close()
+				return response.StatusCode
+			}
+			require.Equal(t, http.StatusOK, call("unbound.example"))
+			require.Equal(t, http.StatusForbidden, call("api.example.com"))
+			reply, _, err := new(dns.Client).Exchange(new(dns.Msg).SetQuestion("api.example.com.", tc.qtype), net.JoinHostPort(tc.loopback, dnsPort))
+			require.NoError(t, err)
+			require.Equal(t, dns.RcodeSuccess, reply.Rcode)
+			require.Len(t, reply.Answer, 1)
+			require.Equal(t, http.StatusNoContent, call("api.example.com"))
+		})
+	}
 }
