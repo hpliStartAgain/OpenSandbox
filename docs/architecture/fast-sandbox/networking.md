@@ -110,6 +110,9 @@ Credential vault revisions are **egress-held** (OSEP-0022): the server pushes co
 
 ### Interception mode
 
+Actions v1 supports the default credential-bound mode and explicit `all`. Experimental Actions v2 requires explicit `all` on egress and a matching Fastlet. The [Vault migration guide](/guides/credential-vault#enabling-and-rolling-back-credential-bound-operators) covers storage separation and rollback.
+
+
 `OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE` selects `credential-bound` (the default when absent) or explicit `all` for the Fast Sandbox profile only. It does not change Pool manifests, the sidecar gate, or Actions API version selection. This first-stage contract covers Actions v1; the switch adds no Actions v2 guarantee.
 
 With the switch unset, the receiver and TLS admission are enabled without a deprecation warning. Both legacy gates `OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME=true` and `OPENSANDBOX_EGRESS_EXPERIMENTAL_FSB_TLS_ADMISSION=true` remain accepted as a deprecated alias. An explicitly disabled legacy gate conflicts with either default or explicit credential-bound mode; remove the legacy settings or select explicit `all` with both legacy gates removed. With the public mode unset and only the revision gate true, the former installation-only mode now enables TLS admission too. With only the admission gate true, the former missing-revision-gate startup error now resolves to credential-bound. Neither single-gate case emits the double-true alias warning; remove legacy gates and use the public switch to make the intended mode explicit. Explicit `all` with either true legacy gate, and empty, whitespace or unknown public mode values, fail startup. The sidecar and empty-profile behavior are unchanged.

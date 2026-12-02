@@ -52,6 +52,9 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	if err != nil {
 		log.Fatalf("fast-sandbox Actions protocol: %v", err)
 	}
+	if err := validateActionInterceptionPair(actionsAPIVersion, interceptionMode); err != nil {
+		log.Fatalf("fast-sandbox Actions protocol: %v", err)
+	}
 	if err := validateOwnerDomain(os.Getenv(constants.EnvEgressPolicyDir), actionsAPIVersion); err != nil {
 		log.Fatalf("fast-sandbox Actions domain: %v", err)
 	}
