@@ -434,6 +434,7 @@ func (s *fastSandboxPolicyServer) applyVaultImport(ctx context.Context, env *act
 	if snapErr != nil {
 		return http.StatusInternalServerError, fmt.Errorf("vault file snapshot: %w", snapErr)
 	}
+	repeatedRevision := false
 	if current.Exists() {
 		curVF, curBody, decErr := credentialvault.DecodeVaultFile(current.Data())
 		if decErr != nil && errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion) {
@@ -454,7 +455,7 @@ func (s *fastSandboxPolicyServer) applyVaultImport(ctx context.Context, env *act
 				if !credentialvault.SameSubjectVaultInputs(vf.Revision, curBody, body) {
 					return http.StatusConflict, errors.New("Vault bundle conflicts with the published revision")
 				}
-				return s.vaultFiles.confirmImportUnseal(subj)
+				repeatedRevision = true
 			}
 		}
 	}
@@ -474,6 +475,11 @@ func (s *fastSandboxPolicyServer) applyVaultImport(ctx context.Context, env *act
 	}
 	if err != nil {
 		return http.StatusBadRequest, fmt.Errorf("vault bundle rejected: %v", err)
+	}
+	// Even an identical replay changes the seal. Its bindings must satisfy
+	// the destination Pool's current static TLS passthrough configuration.
+	if repeatedRevision {
+		return s.vaultFiles.confirmImportUnseal(subj)
 	}
 	err = s.persistVaultCandidateLocked(
 		subj,

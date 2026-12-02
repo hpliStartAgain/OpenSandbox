@@ -29,6 +29,7 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 )
 
@@ -45,13 +46,16 @@ func newRealVaultTestServer(t *testing.T, dir string) (*fastSandboxPolicyServer,
 
 func TestFastSandboxCredentialBoundPreRegistrationVaultImport(t *testing.T) {
 	dir := t.TempDir()
-	start := func() *fastSandboxPolicyServer {
+	start := func(selectors string) *fastSandboxPolicyServer {
 		s, _ := newRealVaultTestServer(t, dir)
+		config, err := mitmpassthrough.Parse(selectors, true)
+		require.NoError(t, err)
+		s.staticPassthrough = config
 		s.startSubjectDrainWithTLSAdmission(true)
 		t.Cleanup(func() { s.subjectDrain.cancel(); <-s.subjectDrain.done })
 		return s
 	}
-	s := start()
+	s := start(`[]`)
 	subj := subject.FromSandboxUID(testUID)
 	file, err := s.vaultFiles.pathFor(subj)
 	require.NoError(t, err)
@@ -88,16 +92,23 @@ func TestFastSandboxCredentialBoundPreRegistrationVaultImport(t *testing.T) {
 	seal := read(marker)
 	s.subjectDrain.cancel()
 	<-s.subjectDrain.done
-	s = start() // Fresh registry and store cache, sharing only the persisted directory.
+	s = start(`["*.example.com"]`) // Fresh Pool configuration and registry, sharing only persisted state.
 	unchanged := func() {
 		t.Helper()
 		require.True(t, bytes.Equal(original, read(file)), "destination file changed")
 		require.True(t, bytes.Equal(seal, read(marker)), "seal changed")
 	}
 
+	rec := replay(7, vault())
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "overlaps static passthrough")
+	unchanged()
+	_, registered := s.reg.Get(subj)
+	require.False(t, registered)
+
 	changed := vault()
 	changed.Credentials[1].Source = []byte(`{"type":"inline","value":"unused-fixture-b"}`)
-	rec := replay(7, changed)
+	rec = replay(7, changed)
 	require.Equal(t, http.StatusConflict, rec.Code)
 	require.NotContains(t, rec.Body.String(), "unused-fixture")
 	unchanged()
@@ -106,6 +117,9 @@ func TestFastSandboxCredentialBoundPreRegistrationVaultImport(t *testing.T) {
 	require.Equal(t, http.StatusConflict, replay(7, changedBinding).Code)
 	require.Equal(t, http.StatusOK, replay(6, changed).Code)
 	unchanged()
+	s.subjectDrain.cancel()
+	<-s.subjectDrain.done
+	s = start(`["reserved.example.org"]`)
 	require.Equal(t, http.StatusOK, restore("other-uid", testFenceR, testFenceA, 7, changed).Code)
 	unchanged()
 
