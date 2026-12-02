@@ -21,6 +21,7 @@ package fastsandboxnft
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os/exec"
@@ -373,11 +374,20 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 // one transaction; dynamic DNS-learned sets are untouched. Deny-first
 // subjects move to active only via this call.
 func (a *Applier) ApplyPolicy(ctx context.Context, s subject.Subject, pol *policy.NetworkPolicy) error {
+	return a.ApplyPolicyAtCutover(ctx, s, pol, nil)
+}
+
+// ApplyPolicyAtCutover requires the exact observed interval. Explicit writer
+// gates stay closed; only the matching lifecycle gate opens with this batch.
+func (a *Applier) ApplyPolicyAtCutover(ctx context.Context, s subject.Subject, pol *policy.NetworkPolicy, gate *PolicyCutover) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	inst, ok := a.subjects[s]
 	if !ok {
 		return ErrUnknownSubject
+	}
+	if inst.gate != gate || gate != nil && !gate.confirmed {
+		return errors.New("subject policy cutover changed")
 	}
 	if pol == nil {
 		pol = policy.DefaultDenyPolicy()
@@ -385,6 +395,9 @@ func (a *Applier) ApplyPolicy(ctx context.Context, s subject.Subject, pol *polic
 	var b strings.Builder
 	if err := writeSubjectPolicySwapFragment(&b, s, pol, a.opts.MitmRedirectPort); err != nil {
 		return err
+	}
+	if inst.reviewEstablished {
+		writeForwardReview(&b, s, pol)
 	}
 	if inst.gate != nil && inst.gate.implicit {
 		writeOpenCutover(&b, inst.att.IP)
@@ -583,6 +596,7 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 			a.opts.PortFloorDenyRanges = previousFloor
 			return err
 		}
+		inst.pol = pol
 		writeCutoverMember(&b, subj, inst)
 	}
 	if err := a.applyWithMissingTableFallback(ctx, b.String()); err != nil {
@@ -640,8 +654,10 @@ func (a *Applier) writeTableHeader(b *strings.Builder) error {
 	}
 	if a.opts.SubjectCutover {
 		writeReviewedEstablished(b, dispatchChain, "")
+		fmt.Fprintf(b, "add rule inet %s %s ct state established,related return\n", TableName, dispatchChain)
+	} else {
+		fmt.Fprintf(b, "add rule inet %s %s ct state established,related accept\n", TableName, dispatchChain)
 	}
-	fmt.Fprintf(b, "add rule inet %s %s ct state established,related accept\n", TableName, dispatchChain)
 	fmt.Fprintf(b, "add rule inet %s %s tcp dport 853 drop\n", TableName, dispatchChain)
 	fmt.Fprintf(b, "add rule inet %s %s udp dport 853 drop\n", TableName, dispatchChain)
 	// input enforcement chain for MITM traffic: accept-by-default, only
@@ -987,20 +1003,23 @@ func writeSubjectInputVerdictRules(b *strings.Builder, s subject.Subject, pol *p
 	if mitmPort <= 0 {
 		return
 	}
-	in := subjectChainIn(s)
+	writeOriginalDestinationRules(b, s, pol, subjectChainIn(s), "accept")
+}
+
+func writeOriginalDestinationRules(b *strings.Builder, s subject.Subject, pol *policy.NetworkPolicy, in, allowVerdict string) {
 	deny, allow := pol.PortScopedRules()
 	writeSubjectPortRules(b, in, deny, true, "drop")
 	fmt.Fprintf(b, "add rule inet %s %s ct original ip daddr @%s drop\n", TableName, in, denySetName(s, "v4"))
 	fmt.Fprintf(b, "add rule inet %s %s ct original ip6 daddr @%s drop\n", TableName, in, denySetName(s, "v6"))
-	writeSubjectPortRules(b, in, allow, true, "accept")
-	fmt.Fprintf(b, "add rule inet %s %s ct original ip daddr @%s accept\n", TableName, in, dynSetName(s, "v4"))
-	fmt.Fprintf(b, "add rule inet %s %s ct original ip6 daddr @%s accept\n", TableName, in, dynSetName(s, "v6"))
-	fmt.Fprintf(b, "add rule inet %s %s ct original ip daddr @%s accept\n", TableName, in, allowSetName(s, "v4"))
-	fmt.Fprintf(b, "add rule inet %s %s ct original ip6 daddr @%s accept\n", TableName, in, allowSetName(s, "v6"))
+	writeSubjectPortRules(b, in, allow, true, allowVerdict)
+	fmt.Fprintf(b, "add rule inet %s %s ct original ip daddr @%s %s\n", TableName, in, dynSetName(s, "v4"), allowVerdict)
+	fmt.Fprintf(b, "add rule inet %s %s ct original ip6 daddr @%s %s\n", TableName, in, dynSetName(s, "v6"), allowVerdict)
+	fmt.Fprintf(b, "add rule inet %s %s ct original ip daddr @%s %s\n", TableName, in, allowSetName(s, "v4"), allowVerdict)
+	fmt.Fprintf(b, "add rule inet %s %s ct original ip6 daddr @%s %s\n", TableName, in, allowSetName(s, "v6"), allowVerdict)
 	if pol == nil || pol.DefaultAction == policy.ActionDeny {
 		fmt.Fprintf(b, "add rule inet %s %s drop\n", TableName, in)
 	} else {
-		fmt.Fprintf(b, "add rule inet %s %s accept\n", TableName, in)
+		fmt.Fprintf(b, "add rule inet %s %s %s\n", TableName, in, allowVerdict)
 	}
 }
 
