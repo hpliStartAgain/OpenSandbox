@@ -52,6 +52,10 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	if err != nil {
 		log.Fatalf("fast-sandbox Actions protocol: %v", err)
 	}
+	authorityMode := os.Getenv(constants.EnvEgressFSBVaultAuthority)
+	if authorityMode != "" && (authorityMode != "required" || !interceptionMode.credentialBound || actionsAPIVersion != constants.ActionsAPIVersion || strings.TrimSpace(os.Getenv(constants.EnvEgressVaultDir)) == "") {
+		log.Fatalf("Fast Sandbox Vault authority requires Actions v1, credential-bound, Vault persistence and the literal setting required")
+	}
 	if err := validateOwnerDomain(os.Getenv(constants.EnvEgressPolicyDir), actionsAPIVersion); err != nil {
 		log.Fatalf("fast-sandbox Actions domain: %v", err)
 	}
@@ -113,6 +117,7 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 
 	fastSandboxSrv := newFastSandboxPolicyServer(ctx, reg, podNft)
 	fastSandboxSrv.SetActionsAPIVersion(actionsAPIVersion)
+	fastSandboxSrv.requireVaultAuthority = authorityMode == "required"
 	// The startup snapshot above is re-staged by the reload job every minute,
 	// so configmap-mounted rule changes need no restart.
 	fastSandboxSrv.SetAlwaysRuleLoader(loader)

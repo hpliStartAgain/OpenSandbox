@@ -202,17 +202,18 @@ func (b *Binding) InputString() (string, error) {
 
 // Envelope is the full request body of POST /_fastlet/v1/actions.
 type Envelope struct {
-	Mode         string            `json:"mode,omitempty"`
-	APIVersion   string            `json:"apiVersion"`
-	Operation    Operation         `json:"operation"`
-	InvocationID string            `json:"invocationId"`
-	Sandbox      SandboxRef        `json:"sandbox"`
-	Revision     Revision          `json:"revision"`
-	Owner        *Owner            `json:"owner,omitempty"`
-	Attachment   *Attachment       `json:"attachment,omitempty"`
-	Hook         *Hook             `json:"hook,omitempty"`
-	Binding      *Binding          `json:"binding,omitempty"`
-	Snapshot     *SnapshotTransfer `json:"snapshot,omitempty"`
+	SubjectAuthority *SubjectAuthority `json:"subjectAuthority,omitempty"`
+	Mode             string            `json:"mode,omitempty"`
+	APIVersion       string            `json:"apiVersion"`
+	Operation        Operation         `json:"operation"`
+	InvocationID     string            `json:"invocationId"`
+	Sandbox          SandboxRef        `json:"sandbox"`
+	Revision         Revision          `json:"revision"`
+	Owner            *Owner            `json:"owner,omitempty"`
+	Attachment       *Attachment       `json:"attachment,omitempty"`
+	Hook             *Hook             `json:"hook,omitempty"`
+	Binding          *Binding          `json:"binding,omitempty"`
+	Snapshot         *SnapshotTransfer `json:"snapshot,omitempty"`
 }
 
 // ParseEnvelope decodes and validates a request body. A returned error means
@@ -261,6 +262,9 @@ func (e *Envelope) ValidateVersion(version string) error {
 		}
 	} else if e.Owner != nil {
 		return fmt.Errorf("Actions v1 must not carry an Actions v2 owner")
+	}
+	if e.SubjectAuthority != nil && (version != APIVersion || !e.SubjectAuthority.ValidFor(e)) {
+		return fmt.Errorf("invalid subject authority")
 	}
 	switch e.Operation {
 	case OperationSetBinding:
@@ -336,10 +340,11 @@ func (e *Envelope) Fencing() (runtimeInstanceID, attachmentID string) {
 // The MitmCa* fields are additive observability (OSEP-0022 pinned CA):
 // consumers unaware of them ignore the extra JSON keys.
 type StatusResponse struct {
-	APIVersion  string `json:"apiVersion"`
-	Ready       bool   `json:"ready"`
-	InstanceID  string `json:"instanceId"`
-	OwnerStatus bool   `json:"ownerStatus,omitempty"`
+	SubjectAuthorityVersion string `json:"subjectAuthorityVersion,omitempty"`
+	APIVersion              string `json:"apiVersion"`
+	Ready                   bool   `json:"ready"`
+	InstanceID              string `json:"instanceId"`
+	OwnerStatus             bool   `json:"ownerStatus,omitempty"`
 	// MitmCaFingerprint is the pinned MITM CA's SHA-256 fingerprint
 	// (lowercase hex over the DER); empty when MITM is disabled or no CA is
 	// provisioned.

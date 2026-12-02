@@ -201,6 +201,20 @@ flowchart LR
 
 **Ordering invariant: export strictly precedes the runtime teardown** — `REMOVE_BINDING` purges the local file, so the bundle copy must exist first; the driver invokes export inside the pause flow, before teardown. **No server re-push exists or is needed** — egress self-persistence covers both recovery paths. A Handler without the `vaultTransfer` capability (an older build predating the vault operations, or one without vault persistence configured) makes the fastlet skip the transfer and pause without the vault: a capability gap degrades to the pre-transfer semantics instead of failing the checkpoint, and only a genuine transfer failure on a capable Handler fails it. An **unregistered subject** (a sandbox created without an egress binding — e.g. a template-backed create that never set a network policy — or after terminal cleanup) exports as a 200 no-op: there is no vault state to carry, so the checkpoint also proceeds without one; only a registered subject under a stale fence fails the export.
 
+#### Optional lifecycle-owner evidence for Actions v1
+
+An egress Handler running with required Vault authority advertises `subjectAuthorityVersion=sandbox.fast.io/subject-authority/v1` with its existing `instanceId`. The Fastlet supplies a private `subjectAuthority` object on each SET_BINDING and REMOVE_BINDING. It contains `version`, `handlerInstanceId`, a positive `sequence` and `kind`. One lifecycle owner orders deliveries across registrations and retirements for each Handler incarnation. The Handler consumes the sequence before applying the action. A failed or out-of-order delivery requires a new sequence and a fresh decision from the lifecycle owner. The owner must consume initial grants with durable compare-and-set and request recovery after a lost initial response.
+
+| Authority kind | Evidence and Handler behavior |
+|---|---|
+| `confirmed-fresh` | The owner's initial `proofId` identifies the unregistered clean-base sandbox. The destination Vault file must be absent. |
+| `known-empty-template` | The initial `proofId` and immutable `templateStateId` identify a template state cut with no Vault. A landed Vault conflicts. |
+| `recover-active` | The trusted recovery owner supplies the lowercase `fileSha256` of the complete v1 file stamped for the destination fence. The Handler verifies the exact bytes, incarnation, attachment, revision and policy. |
+| `recover-empty` | The owner's current `proofId` identifies its decision that the intended state is empty. The destination file must also be absent. |
+| `withdraw`, `retire` | Withdraw a live binding with null input or retire it with REMOVE_BINDING. The instance and delivery sequence checks cover both operations. |
+
+The subject and runtime fence come from the same private Actions envelope. The lifecycle owner must retire the old registration before reusing its source address or changing the UID's fence. The Fastlet is responsible for management-plane isolation, for binding proofs to their original owner and intent, and for maintaining recovery evidence outside egress. The Handler treats proof IDs as opaque ledger references. A whole-process restart requires a new status handshake and current evidence. The optional extension preserves v1 file encoding and DELETE semantics.
+
 #### Vault Sealing (deferred)
 
 Encrypting the vault at rest is **deferred, not v1 scope** — and deliberately **egress-local**: it changes file bytes only. No channel, surface, lifecycle, template, snapshot-manifest, or platform-contract change; no server key custody; the Secret gains additive entries. Pinned here so the design is settled when picked up:
