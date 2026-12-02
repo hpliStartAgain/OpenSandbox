@@ -35,7 +35,7 @@ func (s *fastSandboxPolicyServer) verifyVaultAuthority(subj subject.Subject, fen
 		}
 		return http.StatusServiceUnavailable, errors.New(reason)
 	}
-	if s.vaultFiles == nil || policyDegraded || prior.vaultStateProtected {
+	if s.vaultFiles == nil || policyDegraded || prior.vaultStateProtected || prior.sealed {
 		return unavailable()
 	}
 	marker, err := s.vaultFiles.markerFor(subj)
@@ -71,7 +71,7 @@ func (s *fastSandboxPolicyServer) verifyVaultAuthority(subj subject.Subject, fen
 		}
 		entry.fileMeta = vaultFileMetadata{version: vf.Version, revision: vf.Revision}
 	} else {
-		if image.Exists() || prior.fileMeta.revision > 0 || prior.sealed {
+		if image.Exists() || prior.fileMeta.revision > 0 {
 			return unavailable()
 		}
 		if prior.store != nil {
