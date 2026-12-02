@@ -154,6 +154,8 @@ flowchart TD
 - A rejected update never leaves a partially applied revision; registration-time binding-input failures keep the fail-closed rule. A successful write clears a degraded vault (a corrupt-file subject recovers without recreation).
 - `PATCH` composes server-side (relay `GET` → merge in server memory → relay `PUT`; per-sandbox in-process lock, `expectedRevision` as the cross-replica backstop); the public `POST` maps to the relay create-only op. The egress surface mirrors the sidecar contract exactly — create/409, replace/412, merge, delete. Plaintext traverses the server only transiently.
 
+The [proposed Actions v1 credential-bound transaction](0023-credential-bound-tls-interception.md#fast-sandbox-write-transactions-proposed) changes the point at which the proxy can activate a prepared candidate. It stages durable bytes before proxy commit, promotes the published file after receipt, then publishes the local revision and acknowledges the caller. After an uncertain promotion, enforcement and reads remain gated through reconciliation or operator recovery. This proposed exception applies only to the v1 credential-bound mode. The storage format, permissions and strict-domain v2 ownership contract remain governed here.
+
 #### Vault Storage
 
 | Aspect | Decision |
