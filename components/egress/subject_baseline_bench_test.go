@@ -350,7 +350,7 @@ func BenchmarkSubjectReconcileBlocking(b *testing.B) {
 					s.mu.Lock()
 					a, bch := subjectBenchWatcher(s, 0), subjectBenchWatcher(s, 1)
 					d.enqueueInstallLocked(subjectBenchIntent(d, 0, snap))
-					d.enqueueInstallLocked(subjectBenchIntent(d, 1, snap))
+
 					s.mu.Unlock()
 					d.signal()
 					if child.exchange(b, map[string]any{"command": "await-block"})["blocked"] != true {
@@ -358,18 +358,14 @@ func BenchmarkSubjectReconcileBlocking(b *testing.B) {
 					}
 					start := time.Now()
 					b.StartTimer()
-					timer := time.NewTimer(250 * time.Millisecond)
-					select {
-					case <-bch:
-						timer.Stop()
-						b.Fatal("other subject escaped serial reconciliation")
-					case <-timer.C:
-					}
+					s.mu.Lock()
+					d.enqueueInstallLocked(subjectBenchIntent(d, 1, snap))
+					s.mu.Unlock()
+					subjectBenchWait(b, bch)
+					wait += time.Since(start)
+					b.StopTimer()
 					child.exchange(b, map[string]any{"command": "release"})
 					subjectBenchWait(b, a)
-					subjectBenchWait(b, bch)
-					b.StopTimer()
-					wait += time.Since(start)
 					metrics := child.exchange(b, map[string]any{"command": "metrics"})
 					if metrics["drops"].(float64) != float64(round+1) || metrics["blocks"].(float64) != float64(round+1) {
 						b.Fatal("fault did not execute exactly once")

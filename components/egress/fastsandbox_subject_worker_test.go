@@ -1149,7 +1149,10 @@ func TestFastSandboxSubjectSnapshotConfirmedRejectionsContinueFIFO(t *testing.T)
 				if outcome == "revision_rejected" {
 					reason = "subject_prepare_rejected"
 				}
-				require.Equal(t, []string{reason}, s.subjectLifecycleDegraded())
+				require.Eventually(t, func() bool {
+					reasons := s.subjectLifecycleDegraded()
+					return len(reasons) == 1 && reasons[0] == reason
+				}, 3*time.Second, time.Millisecond)
 				require.True(t, s.actionStatusResponse().Ready)
 				fault.mu.Lock()
 				defer fault.mu.Unlock()
@@ -1616,6 +1619,9 @@ func TestFastSandboxSubjectSnapshotCommitInternalErrorReadback(t *testing.T) {
 	for _, outcome := range []string{"internal_error", "unknown_outcome"} {
 		t.Run(outcome, func(t *testing.T) {
 			s, h, fault := snapshotFaultHarness(t, outcome, "commit-after")
+			s.mu.Lock()
+			s.subjectDrain.tlsAdmission = true
+			s.mu.Unlock()
 			require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
 			select {
 			case <-fault.reached:
@@ -1627,11 +1633,13 @@ func TestFastSandboxSubjectSnapshotCommitInternalErrorReadback(t *testing.T) {
 			require.Equal(t, int64(1), active.DecisionEpoch, "Commit has already installed the candidate")
 			require.Eventually(t, func() bool { return len(s.subjectLifecycleDegraded()) > 0 }, time.Second, time.Millisecond)
 			require.Equal(t, []string{"subject_ipc_unavailable"}, s.subjectLifecycleDegraded())
-			close(fault.release)
-			// A second subject confirms the uncertain operation released the FIFO.
+			// The healthy subject must receive its own exact ACK while the first is unresolved.
 			require.Equal(t, 200, doAction(t, s, bindBody(t, "other", "10.0.0.9", "r2", "a2", 1, vaultAllowPolicy())).Code)
 			waitSubjectInstalled(t, h, lifecycleTarget(t, "other", "r2", "a2"), latestSubjectSnapshot(t, s, "other"))
-			require.Empty(t, s.subjectLifecycleDegraded())
+			require.Equal(t, 201, doVault(t, s, http.MethodPost, "other", vaultCredential(), "").Code)
+			require.Equal(t, []string{"subject_ipc_unavailable"}, s.subjectLifecycleDegraded())
+			close(fault.release)
+			require.Eventually(t, func() bool { return len(s.subjectLifecycleDegraded()) == 0 }, 3*time.Second, time.Millisecond)
 			fault.mu.Lock()
 			var paths []string
 			for _, event := range fault.events {
