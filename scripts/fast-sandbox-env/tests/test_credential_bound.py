@@ -202,11 +202,28 @@ class PrivateH2FixtureTest(ShellCase):
                 proc = self.sourced(script, check=False, RECEIPT=json.dumps(receipt), CODE=code, STREAM=stream)
                 self.assertEqual(proc.returncode == 0, good, proc.stderr)
 
+    def test_confirmed_receiver_projection_rejects_unknown_or_ambiguous_receipts(self):
+        receipt = {"capability": "bound-h2-v1", "subjectStreams": 2, "processStreams": 3,
+                   "imageSourceRevision": "a" * 40, "imageDockerfileSHA256": "b" * 64,
+                   "controlGenerationSHA256": "c" * 64}
+        script = 'kubectl() { printf "%s" "$ROWS"; }\ncb_h2_confirmed_receipt pod'
+        for records, good in [([dict(receipt, extra="omit")], True), ([], False), ([receipt, receipt], False),
+                              ([dict(receipt, processStreams=2)], False),
+                              ([dict(receipt, imageSourceRevision="unknown")], False)]:
+            with self.subTest(records=records):
+                rows = "\n".join(json.dumps(r) for r in records)
+                proc = self.sourced(script, check=False, ROWS=rows)
+                self.assertEqual(proc.returncode == 0, good, proc.stderr)
+                if good:
+                    self.assertEqual(json.loads(proc.stdout), receipt)
+
     def test_missing_wire_or_reuse_evidence_fails_the_lane(self):
         for lane, records, expected in [
             ("native", [{"h2": "PASS"}], "NOT_RUN"),
             ("overlaybd", [{"ac6": "PASS"}], "NOT_RUN"),
-            ("native", [{"h2": "PASS"}, {"ac6": "PASS"}], "PASS"),
+            ("native", [{"h2": "PASS"}, {"ac6": "PASS"}], "NOT_RUN"),
+            ("native", [{"guestZipapp": {"runnerSHA256": "a" * 64}}, {"h2": "PASS", "confirmedReceiver": {"subjectStreams": 2}},
+                        {"ac6": "PASS", "observedLeafSHA256": "b" * 64}], "PASS"),
         ]:
             with self.subTest(lane=lane, records=records):
                 lines = "\n".join(json.dumps(row) for row in records)

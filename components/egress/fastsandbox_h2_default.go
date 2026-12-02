@@ -6,3 +6,5 @@
 package main
 
 const fastSandboxPrivateH2Fixture = false
+
+func (*fastSandboxSubjectSession) recordH2AcceptanceReceipt() error { return nil }

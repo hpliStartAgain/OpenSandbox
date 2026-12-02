@@ -1035,16 +1035,15 @@ build_images() {
 		bake_registry_ca_into_images
 	fi
 	log "building the OpenSandbox egress image ($IMG_EGRESS)"
-	local egress_build_args=()
 	if cb_h2_fixture; then
-		egress_build_args=(--build-arg GOFLAGS=-tags=osep0023h2acceptance)
+		cb_h2_build_image || die "private H2 egress image build failed"
+	else
+		# Context is the repo root (COPYs components/egress + components/internal).
+		# shellcheck disable=SC2086
+		docker build ${DOCKER_BUILD_FLAGS:-} --quiet --build-arg GOPROXY="${GOPROXY:-}" \
+			-f "$OSB_ROOT/components/egress/Dockerfile" -t "$IMG_EGRESS" "$OSB_ROOT" >/dev/null \
+			|| die "egress image build failed"
 	fi
-	# Context is the repo root (COPYs components/egress + components/internal).
-	# shellcheck disable=SC2086
-	docker build ${DOCKER_BUILD_FLAGS:-} --quiet ${egress_build_args[@]+"${egress_build_args[@]}"} \
-		--build-arg GOPROXY="${GOPROXY:-}" \
-		-f "$OSB_ROOT/components/egress/Dockerfile" -t "$IMG_EGRESS" "$OSB_ROOT" >/dev/null \
-		|| die "egress image build failed"
 	log "building the OpenSandbox server image ($IMG_SERVER)"
 	# Context is server/ (self-contained Dockerfile).
 	# shellcheck disable=SC2086

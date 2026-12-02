@@ -176,6 +176,11 @@ func (s *fastSandboxSubjectSession) waitReady(ctx context.Context) error {
 		if err == nil && s.handoff.SubjectH2Streams > 0 {
 			err = revision.ConfirmSubjectH2(ctx, s.handoff.SocketPath, s.handoff.SessionToken, s.handoff.ControlGeneration,
 				s.handoff.SubjectH2Streams, s.handoff.ProcessH2Streams)
+			if err == nil && fastSandboxPrivateH2Fixture {
+				if err := s.recordH2AcceptanceReceipt(); err != nil {
+					return errors.New("cannot record private H2 acceptance receipt")
+				}
+			}
 		}
 		if !errors.Is(err, revision.ErrTransportUnavailable) {
 			return err
