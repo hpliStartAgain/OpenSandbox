@@ -102,6 +102,8 @@ If recovery reports an unavailable Vault, restore the exact approved file or bun
 
 ### Enabling and rolling back credential-bound (operators)
 
+Fast Sandbox credential-bound requires Actions v1. For an experimental Actions v2 Pool, set `OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE=all` on the egress container before upgrading it. If v2 is combined with the default or explicit credential-bound setting, egress exits during configuration validation. Keep the Fastlet and egress Actions versions matched. Use separate volumes or directories for both `OPENSANDBOX_EGRESS_POLICY_DIR` and `OPENSANDBOX_EGRESS_VAULT_DIR` when changing Actions versions. Drain the old Pool, create a Pool with matching Fastlet and egress versions, and verify a new sandbox before routing workloads to it. For rollback, return traffic to the matching Pool with its original volumes. Preserve the v2 owner records and Vault tombstones on their v2 volumes.
+
 The switch is read once at egress startup, before profile dispatch or network setup, and every requirement below fails closed — for the new switch and its deprecated alias alike. Enabling the mode means satisfying all of them:
 
 1. The pool runs the fast-sandbox profile with transparent MITM (`OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true`), `OPENSANDBOX_EGRESS_MODE=dns+nft`, and the default interception ports only — `80,443`. An `OPENSANDBOX_EGRESS_MITMPROXY_EXTRA_PORTS` value that adds a port or fails to parse is rejected; unset, empty, and whitespace-only all pass because they yield the default list. Transparent MITM in this profile requires the pool-pinned CA seed mount (`OPENSANDBOX_EGRESS_MITM_CA_SEED_DIR`); the example pools already mount it.

@@ -52,6 +52,9 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	if err != nil {
 		log.Fatalf("fast-sandbox Actions protocol: %v", err)
 	}
+	if err := validateActionInterceptionPair(actionsAPIVersion, interceptionMode); err != nil {
+		log.Fatalf("fast-sandbox Actions protocol: %v", err)
+	}
 	authorityMode := os.Getenv(constants.EnvEgressFSBVaultAuthority)
 	if authorityMode != "" && (authorityMode != "required" || !interceptionMode.credentialBound || actionsAPIVersion != constants.ActionsAPIVersion || strings.TrimSpace(os.Getenv(constants.EnvEgressVaultDir)) == "") {
 		log.Fatalf("Fast Sandbox Vault authority requires Actions v1, credential-bound, Vault persistence and the literal setting required")
