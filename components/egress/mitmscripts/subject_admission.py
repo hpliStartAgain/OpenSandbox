@@ -23,6 +23,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 
+from h2_transport_owner import H2TransportOwner
 from static_passthrough import StaticPassthrough
 from tls_decision import _classify, compile_view
 from tls_registry import (
@@ -70,13 +71,73 @@ class Teardown:
     everything: bool
 
 
+class SubjectStreamBudget:
+    """One process budget, including retired registrations of the same subject."""
+
+    def __init__(self, subject_limit, process_limit):
+        if any(type(n) is not int or not 1 <= n <= 1 << 20 for n in (subject_limit, process_limit)):
+            raise ValueError("invalid subject H2 stream limits")
+        self.subject_limit = subject_limit
+        self.process_limit = process_limit
+        self._lock = threading.Lock()
+        self._counts = {}
+        self._occupied = 0
+        self._connections = {}
+
+    def reserve(self, subject, token, stream_id):
+        with self._lock:
+            count = self._counts.get(subject, 0)
+            if self._occupied >= self.process_limit or count >= self.subject_limit:
+                return False
+            entry = self._connections.get(id(token))
+            if entry is None:
+                entry = (token, subject, set())
+                self._connections[id(token)] = entry
+            if entry[0] is not token or entry[1] != subject or stream_id in entry[2]:
+                return False
+            entry[2].add(stream_id)
+            self._occupied += 1
+            self._counts[subject] = count + 1
+            return True
+
+    def holds(self, token, stream_id):
+        with self._lock:
+            entry = self._connections.get(id(token))
+            return entry is not None and entry[0] is token and stream_id in entry[2]
+
+    def finish(self, token, stream_id=None):
+        # Whole-connection release is called only by the proven terminal owner.
+        with self._lock:
+            entry = self._connections.get(id(token))
+            if entry is None or entry[0] is not token:
+                return
+            _, subject, streams = entry
+            if stream_id is None:
+                released = len(streams)
+                del self._connections[id(token)]
+            elif stream_id in streams:
+                released = 1
+                streams.remove(stream_id)
+                if not streams:
+                    del self._connections[id(token)]
+            else:
+                return
+            self._occupied -= released
+            self._counts[subject] -= released
+            if not self._counts[subject]:
+                del self._counts[subject]
+
+
 class SubjectRegistry(BoundConnectionRegistry):
     """One entry lifetime; invalidation never releases a live transport token."""
 
-    def __init__(self, *, capacity, accounting, static_passthrough,
+    def __init__(self, *, capacity, accounting, static_passthrough, subject_key=None, stream_budget=None,
                  drain_timeout_seconds=DEFAULT_DRAIN_TIMEOUT_SECONDS):
         super().__init__(capacity=capacity, accounting=accounting,
+                         request_capacity=capacity if stream_budget is None else max(capacity, stream_budget.subject_limit),
                          drain_timeout_seconds=drain_timeout_seconds)
+        self.subject_key = subject_key
+        self.stream_budget = stream_budget
         self._static_config = StaticPassthrough(static_passthrough)
         self._dispatch_revision = None
         self._dispatch_snapshot = None
@@ -86,6 +147,12 @@ class SubjectRegistry(BoundConnectionRegistry):
         # admit() skips revalidation only for this exact startup-owned tuple;
         # an equal but distinct tuple must still take the validation path.
         return self._static_config.selectors
+
+    def release(self, token):
+        released = super().release(token)
+        if released and self.stream_budget is not None:
+            self.stream_budget.finish(token)
+        return released
 
     def publish_dispatch(self, snapshot, view=None):
         revision = None if snapshot is None else snapshot.revision
@@ -164,7 +231,7 @@ def admit_source(owner, address, sni, *, ech_hidden=False, destination_port=None
     ), registry
 
 
-class SubjectAdmissionRuntime:
+class SubjectAdmissionRuntime(H2TransportOwner):
     """Connection ownership stays pinned to the handshake registry across IP reuse.
 
     Requests consume these exact (registry, token, client) memberships. No
@@ -180,6 +247,8 @@ class SubjectAdmissionRuntime:
         self.owner = owner
         self.origin_client = origin_client
         self._lock = threading.Lock()
+        self._init_h2_transports()
+        self.h2_enabled = False
         self._connections = {}
         self._tokens = {}
         self._clients = {}
@@ -273,18 +342,37 @@ class SubjectAdmissionRuntime:
             item = self._connections.get(id(client))
             return None if item is None or item[2] is not client else item[1]
 
-    def h2_for(self, client):
-        return None
+    def _connection_for_token(self, token):
+        with self._lock:
+            item = self._tokens.get(id(token))
+            return None if item is None or item[1] is not token else item[2]
 
-    def acquire_request(self, token):
+    def registry_for_token(self, token):
+        with self._lock:
+            item = self._tokens.get(id(token))
+            return None if item is None or item[1] is not token else item[0]
+
+    @property
+    def _loop(self):
+        return self._transport[0]
+
+    @property
+    def _proxyserver(self):
+        return self._transport[1]
+
+    @property
+    def _closed(self):
+        return self._drain_stop.is_set()
+
+    def acquire_request(self, token, *, client_stream_id=None):
         with self._lock:
             item = self._tokens.get(id(token))
             if item is None or item[1] is not token:
                 return RequestAdmission("deny", "invalid_token")
             member = self._clients.get(id(item[2]))
-            if member is not None and member.doomed:
+            if member is None or member.doomed:
                 return RequestAdmission("deny", "connection_fenced")
-            return item[0].acquire_request(token)
+            return item[0].acquire_request(token, client_stream_id=client_stream_id)
 
     def resolve_subject_key(self, handle):
         """Return the admitted connection's subject key without address lookup."""
@@ -314,6 +402,15 @@ class SubjectAdmissionRuntime:
                 ctx.log.warn(f"credential proxy: tls-budget-v1 {scope} {occupied} {capacity}")
 
     def client_disconnected(self, client):
+        # A downstream disconnect fences requests immediately. Its source and
+        # registry membership stay pinned until all owned H2 transports settle.
+        with self._lock:
+            member = self._clients.get(id(client))
+            if member is not None and member.client is client:
+                member.doomed = True
+        super().client_disconnected(client)
+
+    def _release_client(self, client):
         with self._lock:
             member = self._clients.get(id(client))
             if member is not None and member.client is client:
@@ -426,6 +523,9 @@ class SubjectAdmissionRuntime:
                 handler.close_connection(client)
 
     # -- Handshake deny ------------------------------------------------------
+
+    def _close_established(self, client):
+        return self.terminate_handshake(client)
 
     def terminate_handshake(self, client):
         """Close exactly this denied handshake's transport (Fast Sandbox).

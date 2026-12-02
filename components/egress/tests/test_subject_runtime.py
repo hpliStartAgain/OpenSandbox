@@ -120,6 +120,17 @@ class SubjectRuntimeTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             addon._configuration(self.environment(dict(self.bundle, DRAIN_TIMEOUT_SECONDS="30")))
 
+    def test_private_h2_stream_limits_require_complete_tls_handoff(self):
+        env = self.admission_environment()
+        prefix = "OPENSANDBOX_EGRESS_SUBJECT_REVISION_"
+        with self.assertRaises(SystemExit):
+            addon._configuration(dict(env, **{prefix+"H2_SUBJECT_STREAMS":"2"}))
+        full = dict(env, **{prefix+"H2_SUBJECT_STREAMS":"2", prefix+"H2_PROCESS_STREAMS":"4"})
+        self.assertEqual(addon._configuration(full)["H2_PROCESS_STREAMS"], 4)
+        for invalid in ("0", "04", "1048577"):
+            with self.subTest(value=invalid), self.assertRaises(SystemExit):
+                addon._configuration(dict(full, **{prefix+"H2_PROCESS_STREAMS":invalid}))
+
     @staticmethod
     def drain_threads():
         return [thread for thread in threading.enumerate()

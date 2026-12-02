@@ -357,6 +357,7 @@ class Fixture:
         upstream_tls=True,
         handler_type=FixtureHandler,
         real_exit=False,
+        subject_source=None,
         observe_before_start=True,
         loop_type=MemoryConnectLoop,
     ):
@@ -373,7 +374,7 @@ class Fixture:
             self.exit_patch.start()
         self.ctx = Context(
             connection.Client(
-                peername=("127.0.0.1", 50000),
+                peername=(subject_source or "127.0.0.1", 50000),
                 sockname=("127.0.0.1", 443),
                 state=connection.ConnectionState.OPEN,
             ),
@@ -386,9 +387,14 @@ class Fixture:
         self.ctx.server.tls = upstream_tls
         self.handler = handler_type(self.ctx, None)
         self.handler.runtime = self.process
-        admitted = self.process.admit_tls("example.test", destination_port=443)
-        assert admitted.token is not None
-        assert self.process.track(admitted.token, self.ctx.client)
+        if subject_source:
+            self.process.client_connected(self.ctx.client)
+            admitted = self.process.admit_tls(self.ctx.client, "example.test", destination_port=443)
+            assert admitted.token is not None
+        else:
+            admitted = self.process.admit_tls("example.test", destination_port=443)
+            assert admitted.token is not None
+            assert self.process.track(admitted.token, self.ctx.client)
         self.handler.connected_gate = self.sched.loop.create_future()
         self.handler.delay_cancel = delay_cancel
         if delay_cancel:
@@ -515,7 +521,7 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
     def assert_released(self, f):
         self.assertIsNone(f.process.token_for(f.ctx.client))
         self.assertIsNone(f.process.h2_for(f.ctx.client))
-        self.assertIsNone(f.process._connection_for_serial(f.item.token.serial))
+        self.assertIsNone(f.process._connection_for_token(f.item.token))
         self.assertEqual(f.process.registry.count, 0)
         self.assertEqual(f.process.registry.request_count, 0)
         self.assertNotIn(f.item.task, f.process._h2_transports)
@@ -903,6 +909,51 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
             f.process.acquire_request(f.item.token, client_stream_id=3).action, "deny"
         )
         self.assert_retained(f)
+
+    def test_subject_downstream_disconnect_holds_source_until_upstream_terminal(self):
+        import test_subject_revision as subject
+        from subject_admission import SubjectAdmissionRuntime
+
+        exits = []
+        exit_patch = mock.patch.object(credential_bound.os, "_exit", exits.append)
+        exit_patch.start()
+        self.addCleanup(exit_patch.stop)
+        owner = subject.make_owner(tls_capacity=2, process_tls_capacity=4, static_passthrough=(), h2_stream_limits=(1, 2))
+        self.addCleanup(owner.close)
+        sched = ReadyScheduler(MemoryConnectLoop)
+        self.addCleanup(sched.close)
+        runtime = SubjectAdmissionRuntime(owner)
+        runtime._transport = (sched.loop, Proxyserver())
+        fixtures = []
+        for seq, (target, address) in enumerate(((subject.A, "192.0.2.1"), (subject.B, "192.0.2.2")), 1):
+            owner.lifecycle("register", subject.command(seq, target, sourceAddresses=[address]))
+            snapshot = subject.snapshot(target, 1, "example.test")
+            owner.prepare(target, snapshot.revision, snapshot.payload)
+            owner.commit(target, snapshot.revision)
+            f = Fixture(process=runtime, sched=sched, subject_source=address, upstream_tls=False)
+            self.addCleanup(f.cleanup)
+            fixtures.append(f)
+        sibling, retiring = fixtures
+        self.assertEqual(retiring.item.token.serial, sibling.item.token.serial)
+        # The upstream connect task exists and has not yet run. Its cancellation
+        # needs another loop turn before the old address can be reused.
+        budget = owner._stream_budget
+        for f in fixtures:
+            self.assertTrue(budget.reserve(runtime.registry_for_token(f.item.token).subject_key, f.item.token, 1))
+        runtime.client_disconnected(retiring.ctx.client)
+        self.assertTrue(budget.holds(retiring.item.token, 1))
+        self.assertEqual(runtime.live_members(["192.0.2.2"]), 1)
+        self.assertEqual(runtime.acquire_request(retiring.item.token, client_stream_id=3).reason, "connection_fenced")
+        self.assertEqual(runtime.acquire_request(sibling.item.token, client_stream_id=3).action, "allow")
+        sched.ready()
+        self.assertTrue(retiring.item.task.done())
+        self.assertFalse(budget.holds(retiring.item.token, 1))
+        self.assertTrue(budget.holds(sibling.item.token, 1))
+        self.assertEqual(runtime.live_members(["192.0.2.2"]), 0)
+        self.assertIsNone(runtime._connection_for_token(retiring.item.token))
+        self.assertIs(runtime._connection_for_token(sibling.item.token), sibling.ctx.client)
+        self.assertEqual(runtime.live_members(["192.0.2.1"]), 1)
+        self.assertEqual(exits, [])
 
     def test_normal_full_lifecycle_releases_exact_token(self):
         f = self.fixture(full_lifecycle=True, upstream_tls=False)
