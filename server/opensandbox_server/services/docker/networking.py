@@ -50,6 +50,7 @@ from opensandbox_server.services.endpoint_auth import (
     build_egress_auth_headers,
     merge_endpoint_headers,
 )
+from opensandbox_server.services.interception_mode import MODE_KEY_ENV, new_mode_readback_key
 from opensandbox_server.services.helpers import (
     forward_mode_egress_env,
     upstream_proxy_egress_env,
@@ -574,6 +575,7 @@ class DockerNetworkingMixin:
         for key, value in forward_mode_egress_env(self.app_config.egress).items():
             sidecar_env.append(f"{key}={value}")
         if credential_proxy_enabled:
+            sidecar_env.append(f"{MODE_KEY_ENV}={new_mode_readback_key()}")
             sidecar_env.append(f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true")
 
         if extra_env:

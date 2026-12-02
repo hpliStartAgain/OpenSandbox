@@ -1298,6 +1298,7 @@ export interface components {
             extensions?: {
                 [key: string]: string;
             };
+            credentialProxy?: components["schemas"]["CredentialProxyStatus"];
             /**
              * @description Current runtime-confirmed pool allocation. Omitted unless an active pool
              *     allocation is confirmed; this is not a request echo, allocation history,
@@ -1987,6 +1988,11 @@ export interface components {
             defaultAction?: "allow" | "deny";
             /** @description List of egress rules evaluated in order. */
             egress?: components["schemas"]["NetworkRule"][];
+        };
+        /** @description Confirmed effective state returned by getSandbox when the runtime supplies current evidence. Absence means unknown. */
+        CredentialProxyStatus: {
+            /** @description Effective interception mode reported by the live sidecar. Currently only credential-bound is confirmed. */
+            readonly interceptionMode: string;
         };
         /**
          * @description Credential Vault proxy startup settings. This is an explicit opt-in for

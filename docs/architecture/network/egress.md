@@ -69,7 +69,7 @@ Layers 1 and 2 decide *whether* a connection may happen; the transparent MITM la
 **Status: experimental but production-usable.** Interception, credential injection, and CA delivery are complete and run in production settings; the configuration surface — extra ports and diagnostic switches — may still change between releases.
 
 ::: warning Internal OSEP-0023 revision runtime
-`OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME=true` is a development-only gate (default off) for the OSEP-0023 revision protocol. It adds no public configuration surface or supported `interceptionMode`. It selects sidecar live admission or Fast Sandbox subject installation according to the process profile.
+`OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME=true` is a development-only gate (default off) for the OSEP-0023 revision protocol. Mode selection belongs to the operator. Sandbox detail queries can report a confirmed live sidecar mode. It selects sidecar live admission or Fast Sandbox subject installation according to the process profile.
 
 During experimental sidecar startup, the Go launcher checks the live receiver over its authenticated Unix socket before publishing readiness. `GET /v1/revisions/interception-mode` returns `interceptionMode: credential-bound` and the committed revision identity after the receiver installs a live admission snapshot. The launcher matches the entire identity, including the payload digest, to its bootstrap receipt. An installation-only receiver, a receiver awaiting its first commit, or an older addon without this endpoint cannot confirm the mode. The launcher stops the unconfirmed child. The legacy `all` sidecar continues to use its existing startup path.
 
