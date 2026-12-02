@@ -19,6 +19,7 @@ import (
 // The caller holds the lifecycle and policy commit locks. A failed verification
 // preserves the durable image and fences an existing registration's receiver.
 func (s *fastSandboxPolicyServer) verifyVaultAuthority(subj subject.Subject, fence subject.Fencing, pol *policy.NetworkPolicy, policyDegraded bool, proof *actionhandler.SubjectAuthority) (int, error) {
+	effective := s.reg.EffectiveOf(pol)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.vaultPublicationBusyLocked(subj) || s.vaultRecoveryActive() {
@@ -66,7 +67,7 @@ func (s *fastSandboxPolicyServer) verifyVaultAuthority(subj subject.Subject, fen
 		if err != nil || vf.Version != credentialvault.VaultFileVersion || vf.Incarnation != fence.RuntimeInstanceID || vf.AttachmentID != fence.AttachmentID {
 			return unavailable()
 		}
-		if err := entry.store.Reload(vf.Revision, credentialvault.CreateRequest(body), pol); err != nil {
+		if err := entry.store.ReloadForPublication(s.ctx, vf.Revision, credentialvault.CreateRequest(body), effective); err != nil {
 			return unavailable()
 		}
 		entry.fileMeta = vaultFileMetadata{version: vf.Version, revision: vf.Revision}

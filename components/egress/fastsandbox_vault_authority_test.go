@@ -65,6 +65,13 @@ func TestFastSandboxVaultAuthorityAcrossHandlerLoss(t *testing.T) {
 	require.Equal(t, 200, send(restarted, binding, proof))
 	checkMutationInstalled(t, restarted, second, vaultTestUID, testFenceR, testFenceA)
 	require.Equal(t, 200, doVault(t, restarted, http.MethodGet, vaultTestUID, "", "").Code)
+	subj := subject.FromSandboxUID(vaultTestUID)
+	restarted.mu.Lock()
+	recoveredStore := restarted.vaults[subj].store
+	restarted.mu.Unlock()
+	decision, err := recoveredStore.FreezeForPolicy(restarted.vaultValidationPolicy(subj))
+	require.NoError(t, err)
+	require.EqualValues(t, 1, decision.Snapshot().Revision)
 	// A syntactically valid but stale file or a missing record cannot grant empty.
 	require.NoError(t, os.WriteFile(path, append(data, ' '), 0600))
 	proof.Sequence++

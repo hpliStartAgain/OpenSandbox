@@ -257,13 +257,11 @@ func (s *fastSandboxPolicyServer) finishVaultPublication(t *vaultWriteTicket, p 
 					if p.file != nil && p.snapshot.vaultRevision > 0 {
 						entry.fileMeta = vaultFileMetadata{version: credentialvault.VaultFileVersion, revision: p.snapshot.vaultRevision}
 					}
+					if action == "import" {
+						entry.sealed = false
+					}
 					s.setSubjectVaultEntryLocked(t.subj, entry)
 					outcome.ok = true
-					if action == "import" {
-						entry := s.vaults[t.subj]
-						entry.sealed = false
-						s.setSubjectVaultEntryLocked(t.subj, entry)
-					}
 					logVaultCommitted(t.subj, action, outcome.state, 0)
 				}
 			} else {

@@ -144,6 +144,7 @@ func TestFastSandboxExplicitHTTPTransparentNamespace(t *testing.T) {
 	require.Equal(t, "first", request(bound, "http://api.example.com:80/resource", "api.example.com"))
 	require.Equal(t, "ordinary", request(bound, "http://other.example/resource", "api.example.com"))
 	replacement := strings.Replace(explicit(vaultPut("1")), "sekret", "rotated", 1)
+	replacement = strings.TrimSuffix(replacement, "}") + `,"callerSuppliedExpectedRevision":true}`
 	require.Equal(t, 200, doVault(t, s, http.MethodPut, testUID, replacement, "").Code)
 	require.Equal(t, "ordinary", request(bound, "/", "api.example.com"))
 	lookup()
