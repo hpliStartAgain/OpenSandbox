@@ -303,6 +303,44 @@ class SubjectOwnerTest(unittest.TestCase):
         self.register(4, new)
         self.install(new)
 
+    def test_slow_receiver_operation_allows_independent_install(self):
+        self.register(1, A)
+        self.register(2, B)
+        for operation in ("prepare", "commit"):
+            with self.subTest(operation=operation):
+                epoch = 1 if operation == "prepare" else 2
+                item = snapshot(A, epoch)
+                if operation == "commit":
+                    self.owner.prepare(A, item.revision, item.payload)
+                receiver = self.owner._entries[A.subject_key].receiver
+                original = getattr(receiver, operation)
+                started, release = threading.Event(), threading.Event()
+                results = []
+
+                def blocked(*args):
+                    started.set()
+                    if not release.wait(3):
+                        raise AssertionError("independent subject blocked")
+                    return original(*args)
+
+                def revise():
+                    args = (A, item.revision, *([item.payload] if operation == "prepare" else []))
+                    results.append(getattr(self.owner, operation)(*args))
+
+                with mock.patch.object(receiver, operation, side_effect=blocked):
+                    worker = threading.Thread(target=revise)
+                    worker.start()
+                    try:
+                        self.assertTrue(started.wait(3))
+                        installed = self.install(B, epoch)
+                        self.assertEqual(self.owner.readback(B), installed.revision)
+                    finally:
+                        release.set()
+                        worker.join(3)
+                self.assertEqual(results, [item.revision])
+                if operation == "prepare":
+                    self.owner.commit(A, item.revision)
+
     def test_operation_mutex_orders_revision_before_unload_and_unload_before_revision(self):
         for operation in ("prepare", "commit"):
             with self.subTest(operation=operation):
