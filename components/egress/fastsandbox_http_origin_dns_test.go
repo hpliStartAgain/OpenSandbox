@@ -187,13 +187,34 @@ func TestFastSandboxHTTPOriginsAcrossRegisteredOverlay(t *testing.T) {
 
 func startOriginTestDNS(t *testing.T, s *fastSandboxPolicyServer, subj subject.Subject) string {
 	t.Helper()
+	return startOriginDNSProxy(t, s.reg.EffectivePolicy(subj), func(proxy *dnsproxy.Proxy) {
+		if nft, ok := s.nft.(*fastsandboxnft.Applier); ok {
+			proxy.SetReplyPermit(func(remote netip.Addr) dnsproxy.ReplyPermit {
+				return nft.DNSReplyPermit(subj, remote)
+			})
+		}
+		proxy.SetQueryPolicySelector(func(remote netip.Addr) (*dnsproxy.QueryPolicy, string) {
+			eff := s.reg.EffectivePolicy(subj)
+			return &dnsproxy.QueryPolicy{Policy: eff, HTTPOrigins: s.httpOriginsForDNS(subj, remote, eff)}, ""
+		})
+	})
+}
+
+func startOriginDNSProxy(t *testing.T, eff *policy.NetworkPolicy, configure func(*dnsproxy.Proxy)) string {
+	t.Helper()
 	up, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)
-	answer := &dns.A{Hdr: dns.RR_Header{Name: "api.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("192.0.2.19")}
+	answer4 := &dns.A{Hdr: dns.RR_Header{Name: "api.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("192.0.2.19")}
+	answer6 := &dns.AAAA{Hdr: dns.RR_Header{Name: "api.example.com.", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60}, AAAA: net.ParseIP("2001:db8::19")}
 	ready := make(chan struct{})
 	upstream := &dns.Server{PacketConn: up, NotifyStartedFunc: func() { close(ready) }, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		reply := new(dns.Msg).SetReply(q)
-		reply.Answer = []dns.RR{answer}
+		switch q.Question[0].Qtype {
+		case dns.TypeA:
+			reply.Answer = []dns.RR{answer4}
+		case dns.TypeAAAA:
+			reply.Answer = []dns.RR{answer6}
+		}
 		_ = w.WriteMsg(reply)
 	})}
 	go func() { _ = upstream.ActivateAndServe() }()
@@ -204,18 +225,9 @@ func startOriginTestDNS(t *testing.T, s *fastSandboxPolicyServer, subj subject.S
 	require.NoError(t, err)
 	addr := port.Addr().String()
 	require.NoError(t, port.Close())
-	eff := s.reg.EffectivePolicy(subj)
 	proxy, err := dnsproxy.New(eff, addr, nil, nil)
 	require.NoError(t, err)
-	if nft, ok := s.nft.(*fastsandboxnft.Applier); ok {
-		proxy.SetReplyPermit(func(remote netip.Addr) dnsproxy.ReplyPermit {
-			return nft.DNSReplyPermit(subj, remote)
-		})
-	}
-	proxy.SetQueryPolicySelector(func(remote netip.Addr) (*dnsproxy.QueryPolicy, string) {
-		eff := s.reg.EffectivePolicy(subj)
-		return &dnsproxy.QueryPolicy{Policy: eff, HTTPOrigins: s.httpOriginsForDNS(subj, remote, eff)}, ""
-	})
+	configure(proxy)
 	ctx, cancel := context.WithCancel(context.Background())
 	require.NoError(t, proxy.Start(ctx))
 	t.Cleanup(func() { cancel(); _ = proxy.Shutdown() })
