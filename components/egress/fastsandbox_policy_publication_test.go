@@ -451,3 +451,50 @@ func TestFastSandboxCredentialBoundPolicyImportRevisionIdentity(t *testing.T) {
 	require.Equal(t, published.Data(), after.Data())
 	unchanged()
 }
+
+func TestFastSandboxCredentialBoundPolicyImportBeforeRegistration(t *testing.T) {
+	s, _, _ := policyPublicationServer(t, "")
+	subj := subject.FromSandboxUID(testUID)
+	source := filepath.Join(t.TempDir(), "bundle.json")
+	importPolicy := func(revision int64, content, runtime, attachment string) int {
+		t.Helper()
+		data, err := policy.EncodePolicyFile("source", "source-attachment", revision, []byte(content))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(source, data, 0600))
+		return doAction(t, s, snapshotBody(t, testUID, runtime, attachment, "POLICY_IMPORT", source)).Code
+	}
+	require.Equal(t, http.StatusOK, importPolicy(5, policyAllow(), testFenceR, testFenceA))
+	file, err := s.policyFiles.storeFor(subj)
+	require.NoError(t, err)
+	landed, err := file.Snapshot()
+	require.NoError(t, err)
+	require.NoError(t, s.policyFiles.seal(subj))
+
+	require.Equal(t, http.StatusConflict, importPolicy(5, policyAllowAlt(), testFenceR, testFenceA))
+	require.True(t, s.policyFiles.isSealed(subj))
+	require.Equal(t, http.StatusOK, importPolicy(4, policyAllowAlt(), testFenceR, testFenceA))
+	require.True(t, s.policyFiles.isSealed(subj))
+	current, err := file.Snapshot()
+	require.NoError(t, err)
+	require.Equal(t, landed.Data(), current.Data())
+
+	equivalent := `{"egress":[{"target":"API.EXAMPLE.COM.","action":"allow"}]}`
+	require.Equal(t, http.StatusOK, importPolicy(5, equivalent, testFenceR, testFenceA))
+	require.False(t, s.policyFiles.isSealed(subj))
+	current, err = file.Snapshot()
+	require.NoError(t, err)
+	require.Equal(t, landed.Data(), current.Data())
+
+	// The destination identity includes its fence. A transfer may carry
+	// a different policy at the same revision into a new incarnation.
+	require.Equal(t, http.StatusOK, importPolicy(5, policyAllowAlt(), snapshotResumeR, snapshotResumeA))
+	current, err = file.Snapshot()
+	require.NoError(t, err)
+	record, body, err := policy.DecodePolicyFile(current.Data())
+	require.NoError(t, err)
+	require.Equal(t, snapshotResumeR, record.Incarnation)
+	require.Equal(t, snapshotResumeA, record.AttachmentID)
+	require.Contains(t, string(body), "other.example.com")
+	_, registered := s.reg.Fence(subj)
+	require.False(t, registered)
+}
