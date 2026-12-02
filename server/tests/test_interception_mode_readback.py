@@ -22,7 +22,8 @@ import pytest
 
 from opensandbox_server.services.docker.docker_service import DockerSandboxService
 from opensandbox_server.services.docker.networking import EGRESS_SIDECAR_LABEL
-from opensandbox_server.services.helpers import split_egress_env
+from opensandbox_server.config import EgressConfig
+from opensandbox_server.services.helpers import credential_proxy_mode_env, split_egress_env
 from opensandbox_server.services.interception_mode import (
     MODE_KEY_ENV,
     ModeReadbackTarget,
@@ -99,7 +100,9 @@ def test_owned_k8s_credential_sidecar_uses_internal_target(monkeypatch, template
     app = {"name": "sandbox", "env": []}
     sidecar = {"name": "egress", "env": []}
     pod = {"containers": [app, sidecar], "automountServiceAccountToken": False}
-    provision_mode_readback(pod, SimpleNamespace(credential_proxy_enabled=True))
+    provision_mode_readback(
+        pod, SimpleNamespace(credential_proxy_enabled=True, require_credential_bound=False)
+    )
     assert not app["env"]
     assert sidecar["env"][0]["name"] == MODE_KEY_ENV
     workload = {"spec": {template: {"spec": pod}}}
@@ -127,7 +130,9 @@ def test_owned_k8s_credential_sidecar_uses_internal_target(monkeypatch, template
     pod["shareProcessNamespace"] = True
     assert service.get_sandbox_detail(sandbox_id) == (sandbox, None)
     del sidecar["env"][:]
-    provision_mode_readback(pod, SimpleNamespace(credential_proxy_enabled=True))
+    provision_mode_readback(
+        pod, SimpleNamespace(credential_proxy_enabled=True, require_credential_bound=False)
+    )
     assert sidecar["env"] == []
 
 
@@ -157,3 +162,71 @@ def test_docker_reads_sidecar_identity_and_published_management_port():
     assert service.get_sandbox_detail("sbx") == (sandbox, None)
     with pytest.raises(ValueError):
         split_egress_env({MODE_KEY_ENV: KEY})
+
+
+def test_operator_mode_is_applied_only_to_credential_enabled_sidecars():
+    base = {"image": "egress:test", "mode": "dns+nft"}
+    assert credential_proxy_mode_env(EgressConfig(**base), True, {}) == {}
+    legacy = EgressConfig(**base, credential_proxy_interception_mode="all")
+    assert credential_proxy_mode_env(legacy, True, {}) == {
+        "OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME": "false"
+    }
+    selected = EgressConfig(
+        **base,
+        credential_proxy_interception_mode="credential-bound",
+        credential_proxy_passthrough_hosts=["*.logs.example"],
+    )
+    assert credential_proxy_mode_env(selected, False, {}) == {}
+    env = credential_proxy_mode_env(selected, True, {})
+    assert env["OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME"] == "true"
+    assert json.loads(env["OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"]) == ["*.logs.example"]
+    for name in env:
+        with pytest.raises(ValueError, match="not allowed"):
+            split_egress_env({name: "override"})
+    with pytest.raises(ValueError, match="credentialProxy.enabled"):
+        credential_proxy_mode_env(
+            selected, False, {"OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT": "true"}
+        )
+    with pytest.raises(ValueError, match="extra interception ports"):
+        credential_proxy_mode_env(
+            selected, True, {"OPENSANDBOX_EGRESS_MITMPROXY_EXTRA_PORTS": "8443"}
+        )
+    with pytest.raises(ValueError, match="dns.nft"):
+        EgressConfig(
+            image="egress:test", mode="dns", credential_proxy_interception_mode="credential-bound"
+        )
+    with pytest.raises(ValueError, match="requires credential-bound"):
+        EgressConfig(
+            **base, credential_proxy_interception_mode="all", credential_proxy_passthrough_hosts=[]
+        )
+
+
+def test_credential_bound_native_sidecar_starts_before_workload_and_keeps_private_state():
+    settings = SimpleNamespace(credential_proxy_enabled=True, require_credential_bound=True)
+    main = {"name": "sandbox"}
+    egress = {"name": "egress", "env": []}
+    init = {"name": "execd-init"}
+    spec = {
+        "automountServiceAccountToken": False,
+        "containers": [main, egress],
+        "initContainers": [init],
+    }
+    provision_mode_readback(spec, settings)
+    assert spec["containers"] == [main]
+    assert spec["initContainers"] == [egress, init]
+    assert egress["restartPolicy"] == "Always"
+    assert egress["command"] == ["/opt/opensandbox-egress/start-credential-bound.sh"]
+    assert egress["startupProbe"]["exec"]["command"] == [
+        "python3",
+        "/opt/opensandbox-egress/confirm-credential-bound.py",
+    ]
+    assert egress["volumeMounts"] == [
+        {"name": "egress-credential-startup", "mountPath": "/var/lib/opensandbox-egress-startup"}
+    ]
+    assert "volumeMounts" not in main and "env" not in main
+    assert egress["env"][0]["name"] == MODE_KEY_ENV
+    with pytest.raises(ValueError, match="dedicated Pod network"):
+        provision_mode_readback({**spec, "hostNetwork": True}, settings)
+    spec["shareProcessNamespace"] = True
+    with pytest.raises(ValueError, match="private PID"):
+        provision_mode_readback(spec, settings)

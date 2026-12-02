@@ -26,6 +26,9 @@ import httpx
 
 from opensandbox_server.api.schema import CredentialProxyStatus
 
+MODE_ENTRYPOINT = "/opt/opensandbox-egress/start-credential-bound.sh"
+MODE_CHECK = "/opt/opensandbox-egress/confirm-credential-bound.py"
+MODE_STATE_PATH = "/var/lib/opensandbox-egress-startup"
 MODE_KEY_ENV = "OPENSANDBOX_EGRESS_MODE_READBACK_KEY"
 _MODE = "credential-bound"
 

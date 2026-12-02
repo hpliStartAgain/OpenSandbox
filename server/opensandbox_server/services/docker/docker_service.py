@@ -106,7 +106,7 @@ from opensandbox_server.services.endpoint_auth import (
 )
 from opensandbox_server.services.helpers import (
     build_list_sandboxes_response,
-    is_egress_forward_mode,
+    credential_proxy_mode_env,    is_egress_forward_mode,
     matches_filter,
     parse_timestamp,
     split_egress_env,
@@ -659,6 +659,10 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
         try:
             sandbox_env, egress_env = split_egress_env(request.env)
+            mode_env = credential_proxy_mode_env(
+                self.app_config.egress, bool(request.credential_proxy and request.credential_proxy.enabled), egress_env
+            )
+            egress_env.update(mode_env)
         except ValueError as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -743,6 +747,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
     ) -> CreateSandboxResponse:
         if sandbox_env is None and egress_env is None:
             sandbox_env, egress_env = split_egress_env(request.env)
+            egress_env.update(credential_proxy_mode_env(
+                self.app_config.egress, bool(request.credential_proxy and request.credential_proxy.enabled), egress_env
+            ))
         patched_request = request.model_copy(update={"env": sandbox_env or None})
         labels, environment = self._build_labels_and_env(sandbox_id, patched_request, expires_at)
         labels[SANDBOX_CREATED_AT_LABEL] = created_at.isoformat()

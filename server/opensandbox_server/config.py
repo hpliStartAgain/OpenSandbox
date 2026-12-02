@@ -1160,6 +1160,14 @@ class EgressUpstreamProxyConfig(BaseModel):
 
 
 class EgressConfig(BaseModel):
+    credential_proxy_interception_mode: Optional[Literal["all", "credential-bound"]] = Field(
+        default=None,
+        description="Operator-selected interception mode for sidecars with credentialProxy enabled. Unset retains image defaults.",
+    )
+    credential_proxy_passthrough_hosts: Optional[list[str]] = Field(
+        default=None, max_length=256,
+        description="Static TLS/443 exact or leading-wildcard host selectors for credential-bound sidecars.",
+    )
     image: Optional[str] = Field(
         default=None,
         description="Container image for the egress sidecar (used when network policy is requested).",
@@ -1234,6 +1242,17 @@ class EgressConfig(BaseModel):
             "gateway every sandbox TCP connection is tunneled to (authorization required)."
         ),
     )
+
+    @model_validator(mode="after")
+    def validate_credential_proxy_interception(self) -> EgressConfig:
+        if self.credential_proxy_interception_mode == "credential-bound":
+            if self.mode != EGRESS_MODE_DNS_NFT or not self.image:
+                raise ValueError('credential-bound sidecars require egress.image and egress.mode = "dns+nft"')
+            if self.credential_proxy_passthrough_hosts and self.upstream_proxy is not None:
+                raise ValueError("static credential proxy passthrough hosts conflict with an upstream proxy")
+        elif self.credential_proxy_passthrough_hosts is not None:
+            raise ValueError("credential_proxy_passthrough_hosts requires credential-bound interception")
+        return self
 
     @field_validator("otlp_endpoint")
     @classmethod

@@ -7,6 +7,25 @@ description: Secure credential injection for sandbox outbound requests without e
 
 Credential Vault is OpenSandbox's outbound credential broker for sandboxed agents and developer tools. Real credentials are written to the egress sidecar by the host-side SDK, while the sandbox process only receives fake or empty credential values. When tools such as Claude Code, Git, curl, package managers, or model API clients make allowed outbound HTTPS requests, the sidecar matches the request against Credential Vault bindings and injects the required authentication headers on the way out. This lets existing tools keep their normal workflows while keeping real secrets out of the sandbox environment, command line, filesystem, and logs, reducing credential exfiltration risk from prompt injection or untrusted code.
 
+## Selecting a sidecar interception mode
+
+Operators can opt newly created Docker and dedicated Kubernetes sandboxes into credential-bound interception. Install compatible lifecycle servers on every replica, then configure the matching egress image. Use a server release that recognizes these settings; an older server can ignore unknown TOML keys. Requests still select the Credential Proxy with `credentialProxy.enabled` and a network policy.
+
+```toml
+[egress]
+image = "<image containing credential-bound startup and mode readback>"
+mode = "dns+nft"
+credential_proxy_interception_mode = "credential-bound"
+# Optional static TLS/443 passthrough selectors
+credential_proxy_passthrough_hosts = ["status.example.com", "*.logs.example.com"]
+```
+
+The server supplies these settings to the egress container only. The sidecar validates the host list before confirming admission. A malformed selector, legacy regex filters, insecure upstream certificate verification or additional interception ports prevent startup. Pass-through selectors also conflict with an upstream proxy. Use the standard HTTPS and HTTP ports. Upgrade to an egress image supporting verified plaintext admission before migrating sandboxes with explicit HTTP/80 credential bindings.
+
+Docker verifies the sidecar's signed mode before starting the sandbox container. Kubernetes uses a native sidecar in a dedicated Pod and runs its authenticated startup probe before starting the workload. This requires Kubernetes native sidecar support, a dedicated Pod network, isolated PID namespaces and disabled automatic service account token mounting. Both paths require the matching egress image; an older image cannot satisfy the startup gate.
+
+The sidecar starts once per sandbox. If its process exits, create a new sandbox and reapply its Vault from the application's credential source. Pausing and resuming a running Docker sandbox preserves the same process. To roll back new sandbox creation, set `credential_proxy_interception_mode = "all"`, remove `credential_proxy_passthrough_hosts`, and restart the lifecycle servers. Existing sandboxes retain their mode. With the setting absent, the server preserves the image's existing behavior, normally `all`.
+
 ## Reading the effective interception mode
 
 A sandbox detail request (`GET /v1/sandboxes/{sandboxId}`) can return `"credentialProxy": {"interceptionMode":"credential-bound"}` when a running Docker or Kubernetes sidecar confirms its effective mode. The lifecycle server checks a fresh authenticated response from that sandbox's sidecar. Mode selection stays with the operator. An older server, an older sidecar, a sandbox created before readback credentials were provisioned, or an unavailable runtime can omit the whole field. Treat omission as unknown. List and create responses do not perform this check.
@@ -694,7 +713,7 @@ If you have existing bindings that use `ports` to narrow scope, migrate them to 
 ## Experimental Live Credential-Bound Admission (OSEP-0023)
 
 ::: warning Experimental boundary
-The live credential-bound loop is an internal sidecar experiment, not a supported deployment mode. It is documented here to bound what the current implementation actually does; the gate remains off by default and no public configuration surface is added.
+The live credential-bound loop is opt-in. Configure the operator-owned [sidecar interception mode](#selecting-a-sidecar-interception-mode) to enforce verified startup on Docker and Kubernetes.
 :::
 
 When the experimental revision runtime is enabled, the sidecar installs an immutable decision snapshot into the mitmproxy child over a private authenticated IPC channel and admits traffic per connection and per request:

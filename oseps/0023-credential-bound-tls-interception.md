@@ -188,7 +188,7 @@ At the time of the original proposal, none of these changes derived a TLS decryp
 
 ### Public Configuration
 
-**Current status:** mode selection belongs to the operator. The sandbox detail response and SDK information models expose a read-only effective mode when a live sidecar confirms it. Fast Sandbox retains its operator-owned Pool/profile setting. The sidecar revision experiment still uses `OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME`.
+**Current status:** mode selection belongs to the operator. The sandbox detail response and SDK information models expose a read-only effective mode when a live sidecar confirms it. Fast Sandbox retains its operator-owned Pool/profile setting. Docker and dedicated Kubernetes sandboxes support the operator-owned `egress.credential_proxy_interception_mode` setting. Credential-bound creation requires a matching image and verified live admission before the workload starts. The unset setting preserves the existing image behavior.
 
 **Future design (not implemented or accepted for this rollout):** the original lifecycle schema sketch is retained below for reference:
 

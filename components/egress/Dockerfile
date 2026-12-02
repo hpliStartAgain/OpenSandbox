@@ -161,6 +161,10 @@ COPY --from=builder /out/egress-trace /opt/opensandbox-egress/egress-trace
 # is intentionally NOT touched — the nftables manager prepends its own delete
 # and recreates the table on every ApplyStatic, so it is idempotent.
 COPY components/egress/scripts/cleanup.sh /opt/opensandbox-egress/cleanup.sh
+COPY components/egress/scripts/start-credential-bound.sh components/egress/scripts/confirm-credential-bound.py /opt/opensandbox-egress/
+RUN install -d -m 0700 /var/lib/opensandbox-egress-startup \
+    && chmod 0755 /opt/opensandbox-egress/start-credential-bound.sh \
+    && chmod 0644 /opt/opensandbox-egress/confirm-credential-bound.py
 RUN chmod 0755 /opt/opensandbox-egress/cleanup.sh \
             /opt/opensandbox-egress/egress \
             /opt/opensandbox-egress/supervisor \
