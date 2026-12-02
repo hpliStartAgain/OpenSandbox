@@ -29,9 +29,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
-	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
@@ -39,7 +37,7 @@ import (
 )
 
 func TestFastSandboxHTTPOriginUnixAdmission(t *testing.T) {
-	s, reg, _ := fastSandboxTestServer(t)
+	s, _, _ := fastSandboxTestServer(t)
 	s.startSubjectDrainWithTLSAdmission(true)
 	t.Cleanup(func() { s.subjectDrain.cancel(); <-s.subjectDrain.done })
 	h := readinessReceiver(t, s)
@@ -55,32 +53,7 @@ func TestFastSandboxHTTPOriginUnixAdmission(t *testing.T) {
 	id := s.subjectDrain.acked[subj].identity
 	s.mu.Unlock()
 
-	up, err := net.ListenPacket("udp", "127.0.0.1:0")
-	require.NoError(t, err)
-	answer := &dns.A{Hdr: dns.RR_Header{Name: "api.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("192.0.2.19")}
-	ready := make(chan struct{})
-	upstream := &dns.Server{PacketConn: up, NotifyStartedFunc: func() { close(ready) }, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
-		reply := new(dns.Msg).SetReply(q)
-		reply.Answer = []dns.RR{answer}
-		_ = w.WriteMsg(reply)
-	})}
-	go func() { _ = upstream.ActivateAndServe() }()
-	<-ready
-	t.Cleanup(func() { _ = upstream.Shutdown() })
-	t.Setenv(constants.EnvDNSUpstream, up.LocalAddr().String())
-	port, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := port.Addr().String()
-	require.NoError(t, port.Close())
-	eff := reg.EffectivePolicy(subj)
-	proxy, err := dnsproxy.New(eff, addr, nil, nil)
-	require.NoError(t, err)
-	proxy.SetQueryPolicySelector(func(remote netip.Addr) (*dnsproxy.QueryPolicy, string) {
-		return &dnsproxy.QueryPolicy{Policy: eff, HTTPOrigins: s.httpOriginsForDNS(subj, remote, eff)}, ""
-	})
-	ctx, cancel := context.WithCancel(context.Background())
-	require.NoError(t, proxy.Start(ctx))
-	t.Cleanup(func() { cancel(); _ = proxy.Shutdown() })
+	addr := startOriginTestDNS(t, s, subj)
 	clock := func() int64 {
 		var ts unix.Timespec
 		require.NoError(t, unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts))
@@ -92,13 +65,7 @@ func TestFastSandboxHTTPOriginUnixAdmission(t *testing.T) {
 	require.Equal(t, dns.RcodeSuccess, resp.Rcode)
 	require.Len(t, resp.Answer, 1)
 
-	dir, err := os.MkdirTemp("", "origin-")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	path := filepath.Join(dir, "active.sock")
-	_, cleanup, err := credentialvault.StartFastSandboxActiveSocketServer(s.handleCredentialVaultActive, nil, s.httpOriginHandler(), path, -1)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, cleanup(context.Background())) })
+	path := startOriginTestSocket(t, s)
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", path)
 	}}
@@ -130,4 +97,16 @@ func TestFastSandboxHTTPOriginUnixAdmission(t *testing.T) {
 	require.False(t, s.permitsHTTPOrigin(os.Getpid()+1, "Bearer "+h.SessionToken, check))
 	require.Equal(t, 200, doAction(t, s, removeBody(t, testUID, testFenceR, testFenceA)).Code)
 	require.Equal(t, http.StatusForbidden, call(check, h.SessionToken))
+}
+
+func startOriginTestSocket(t *testing.T, s *fastSandboxPolicyServer) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "origin-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "active.sock")
+	_, cleanup, err := credentialvault.StartFastSandboxActiveSocketServer(s.handleCredentialVaultActive, nil, s.httpOriginHandler(), path, -1)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cleanup(context.Background())) })
+	return path
 }
