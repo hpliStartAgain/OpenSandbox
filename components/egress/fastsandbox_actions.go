@@ -412,7 +412,7 @@ func (s *fastSandboxPolicyServer) dispatchAction(ctx context.Context, env *actio
 	case actionhandler.OperationVaultExport:
 		return s.applyVaultExport(env)
 	case actionhandler.OperationVaultImport:
-		return s.applyVaultImport(env)
+		return s.applyVaultImport(ctx, env)
 	case actionhandler.OperationPolicyExport:
 		return s.applyPolicyExport(env)
 	case actionhandler.OperationPolicyImport:

@@ -79,7 +79,7 @@ func (s *fastSandboxPolicyServer) hasVaultPublicationLocked() bool {
 	return false
 }
 
-func (s *fastSandboxPolicyServer) stageVaultPublicationLocked(ctx context.Context, t *vaultWriteTicket, fence subject.Fencing, store *credentialvault.Store, candidate *credentialvault.MutationCandidate, method string, created bool) (<-chan vaultPublicationResult, int, error) {
+func (s *fastSandboxPolicyServer) stageVaultPublicationLocked(ctx context.Context, t *vaultWriteTicket, fence subject.Fencing, store *credentialvault.Store, candidate *credentialvault.MutationCandidate, action string) (<-chan vaultPublicationResult, int, error) {
 	d := s.subjectDrain
 	if s.snapshotExportingLocked(t.subj) {
 		return nil, http.StatusServiceUnavailable, errSubjectExportInProgress
@@ -144,7 +144,7 @@ func (s *fastSandboxPolicyServer) stageVaultPublicationLocked(ctx context.Contex
 	t.publication = p
 	intent := d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: t.subj, fence: fence, target: mustSubjectTarget(t.subj, fence), epoch: t.epoch, snapshot: p.snapshot, registration: t.registration, vaultTicket: t, writeACK: make(chan bool, 1)})
 	result := make(chan vaultPublicationResult, 1)
-	go s.finishVaultPublication(t, p, intent, method, created, result)
+	go s.finishVaultPublication(t, p, intent, action, result)
 	return result, 0, nil
 }
 
@@ -182,7 +182,7 @@ func (p *vaultPublication) persist(attempt int) error {
 	return err
 }
 
-func (s *fastSandboxPolicyServer) finishVaultPublication(t *vaultWriteTicket, p *vaultPublication, intent fastSandboxSubjectIntent, method string, created bool, result chan<- vaultPublicationResult) {
+func (s *fastSandboxPolicyServer) finishVaultPublication(t *vaultWriteTicket, p *vaultPublication, intent fastSandboxSubjectIntent, action string, result chan<- vaultPublicationResult) {
 	defer p.candidate.Discard()
 	if p.staged != nil {
 		defer p.staged.Discard()
@@ -213,13 +213,21 @@ func (s *fastSandboxPolicyServer) finishVaultPublication(t *vaultWriteTicket, p 
 		retry := false
 		if exact {
 			err := p.persist(attempt)
+			if err == nil && action == "import" {
+				err = s.vaultFiles.unsealPublished(t.subj)
+			}
 			if err == nil {
 				outcome.state, err = p.store.CommitCandidate(p.candidate)
 				if err == nil {
 					d.snapshots[t.subj] = p.snapshot
 					delete(d.promotionFailures, t.subj)
 					outcome.ok = true
-					logVaultCommitted(t.subj, vaultMutationAction(method, created), outcome.state, 0)
+					if action == "import" {
+						entry := s.vaults[t.subj]
+						entry.sealed = false
+						s.setSubjectVaultEntryLocked(t.subj, entry)
+					}
+					logVaultCommitted(t.subj, action, outcome.state, 0)
 				}
 			} else {
 				retry = attempt < 2

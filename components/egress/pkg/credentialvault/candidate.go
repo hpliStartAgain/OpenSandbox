@@ -111,6 +111,24 @@ func (v *Store) PrepareReplace(req ReplaceRequest, pol *policy.NetworkPolicy) (*
 	return candidate, nil
 }
 
+// PrepareReload validates an imported Vault at the revision recorded in its bundle.
+func (v *Store) PrepareReload(revision int64, req CreateRequest, pol *policy.NetworkPolicy) (*MutationCandidate, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	credentials, bindings, err := v.buildReload(revision, req, pol)
+	if err != nil {
+		return nil, err
+	}
+	return v.newCandidate(true, revision, credentials, bindings), nil
+}
+
+func (v *Store) buildReload(revision int64, req CreateRequest, pol *policy.NetworkPolicy) (map[string]record, map[string]Binding, error) {
+	if revision < 1 {
+		return nil, nil, fmt.Errorf("vault reload revision %d must be positive", revision)
+	}
+	return v.buildCreate(req, pol, revision)
+}
+
 // PrepareDelete creates an authoritative empty tombstone without publishing it.
 func (v *Store) PrepareDelete() (*MutationCandidate, error) {
 	v.mu.RLock()

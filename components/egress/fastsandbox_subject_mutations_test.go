@@ -396,6 +396,109 @@ func TestFastSandboxCredentialBoundVaultUncertainPromotion(t *testing.T) {
 	}
 }
 
+func TestFastSandboxCredentialBoundVaultImportRejectsV2File(t *testing.T) {
+	s, _, _ := fastSandboxTestServer(t)
+	mutationPersistence(t, s)
+	h := attachMutationReceiver(t, s)
+	s.mu.Lock()
+	s.subjectDrain.tlsAdmission = true
+	s.mu.Unlock()
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA)
+	subj := subject.FromSandboxUID(testUID)
+	s.mu.Lock()
+	entry := s.vaults[subj]
+	entry.fileMeta.version = credentialvault.VaultFileVersion2
+	s.setSubjectVaultEntryLocked(subj, entry)
+	s.mu.Unlock()
+	source, _ := mutationBundles(t, 7)
+	response := doAction(t, s, snapshotBody(t, testUID, testFenceR, testFenceA, "VAULT_IMPORT", source))
+	require.Equal(t, http.StatusConflict, response.Code)
+	require.Contains(t, response.Body.String(), "v2 vault state is read-only")
+	file, err := s.vaultFiles.storeFor(subj)
+	require.NoError(t, err)
+	image, err := file.Snapshot()
+	require.NoError(t, err)
+	require.False(t, image.Exists())
+}
+
+func TestFastSandboxCredentialBoundVaultImportPublication(t *testing.T) {
+	for _, rejected := range []bool{true, false} {
+		t.Run(fmt.Sprintf("rejected-%t", rejected), func(t *testing.T) {
+			s, _, _ := fastSandboxTestServer(t)
+			mutationPersistence(t, s)
+			subj := subject.FromSandboxUID(testUID)
+			require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+			require.Equal(t, 201, doVault(t, s, http.MethodPost, testUID, vaultCredential(), "").Code)
+			require.Equal(t, 200, doAction(t, s, snapshotBody(t, testUID, testFenceR, testFenceA, "VAULT_EXPORT", filepath.Join(t.TempDir(), "sealed.json"))).Code)
+			o := subjectTestOwner(t)
+			launch, configs := subjectAddonLauncher(t, o)
+			_, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+			require.NoError(t, err)
+			h := (*configs)[0].SubjectRevisionIPC
+			outcome := ""
+			if rejected {
+				outcome = "revision_rejected"
+			}
+			fault, proxy := startSnapshotFaultForUID(t, h, testUID, outcome, "vault-write")
+			proxy.TLSAdmission = true
+			client, err := revision.NewSubjectLifecycleClient(proxy.SocketPath, proxy.SessionToken, proxy.ControlGeneration)
+			require.NoError(t, err)
+			readinessDrain(t, s)
+			s.policyCommitMu.Lock()
+			s.recordBindingSnapshot(subj, s.subjFence[subj])
+			s.policyCommitMu.Unlock()
+			s.publishSubjectClient(client, proxy)
+			checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA)
+
+			source, _ := mutationBundles(t, 7)
+			file, err := s.vaultFiles.storeFor(subj)
+			require.NoError(t, err)
+			revisionOnDisk := func() int64 {
+				image, err := file.Snapshot()
+				require.NoError(t, err)
+				vf, _, err := credentialvault.DecodeVaultFile(image.Data())
+				require.NoError(t, err)
+				return vf.Revision
+			}
+			result := make(chan int, 1)
+			go func() {
+				result <- doAction(t, s, snapshotBody(t, testUID, testFenceR, testFenceA, "VAULT_IMPORT", source)).Code
+			}()
+			select {
+			case <-fault.retryReached:
+			case <-time.After(5 * time.Second):
+				t.Fatal("import did not reach receiver prepare")
+			}
+			require.EqualValues(t, 1, revisionOnDisk())
+			require.True(t, s.vaultFiles.isSealed(subj))
+			close(fault.retryRelease)
+			if rejected {
+				require.Equal(t, 503, <-result)
+				require.EqualValues(t, 1, revisionOnDisk())
+				require.True(t, s.vaultFiles.isSealed(subj))
+				return
+			}
+			require.Equal(t, 200, <-result)
+			require.EqualValues(t, 7, revisionOnDisk())
+			require.False(t, s.vaultFiles.isSealed(subj))
+			require.EqualValues(t, 7, checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA).VaultRevision)
+			require.Equal(t, 200, doVault(t, s, http.MethodGet, testUID, "", "").Code)
+			fence := s.subjFence[subj]
+			old, _, err := s.captureVaultImport(subj, fence)
+			require.NoError(t, err)
+			s.mu.Lock()
+			s.recordSubjectIntentLocked(subj, fence, false)
+			s.mu.Unlock()
+			wait, status, err := s.stageRegisteredVaultImport(context.Background(), old, fence, credentialvault.VaultFile{Revision: 8}, bundleVaultBody(t))
+			require.Nil(t, wait)
+			require.Error(t, err)
+			require.Equal(t, 503, status)
+			require.EqualValues(t, 7, revisionOnDisk())
+		})
+	}
+}
+
 func TestFastSandboxCredentialBoundVaultCallerRevision(t *testing.T) {
 	for _, mode := range []string{"v1-relay", "v2-writer"} {
 		t.Run(mode, func(t *testing.T) {
