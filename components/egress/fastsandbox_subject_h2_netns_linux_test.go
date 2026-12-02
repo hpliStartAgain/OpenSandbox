@@ -21,7 +21,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/binary"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -43,14 +42,16 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/revision"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
+	"golang.org/x/sys/unix"
 )
 
-// Observe only GOAWAY bounds on the decrypted test client; the regular H2
-// client processes all frames, including flow control and stream cancellation.
+// Record the raw response stream IDs and GOAWAY on each decrypted connection.
+// The regular HTTP/2 client still processes every original byte.
 type testSubjectH2Peer struct {
 	net.Conn
-	input  bytes.Buffer
-	goaway chan uint32
+	input   bytes.Buffer
+	headers chan uint32
+	goaway  chan *http2.GoAwayFrame
 }
 
 func (p *testSubjectH2Peer) Read(buf []byte) (int, error) {
@@ -62,26 +63,73 @@ func (p *testSubjectH2Peer) Read(buf []byte) (int, error) {
 		if len(b) < 9+length {
 			break
 		}
-		if b[3] == byte(http2.FrameGoAway) && length >= 8 {
+		raw := p.input.Next(9 + length)
+		if raw[3] != byte(http2.FrameHeaders) && raw[3] != byte(http2.FrameGoAway) {
+			continue
+		}
+		frame, parseErr := http2.NewFramer(nil, bytes.NewReader(raw)).ReadFrame()
+		if parseErr != nil {
+			return n, parseErr
+		}
+		switch f := frame.(type) {
+		case *http2.HeadersFrame:
 			select {
-			case p.goaway <- binary.BigEndian.Uint32(b[9:13]) & 0x7fffffff:
+			case p.headers <- f.StreamID:
+			default:
+			}
+		case *http2.GoAwayFrame:
+			select {
+			case p.goaway <- f:
 			default:
 			}
 		}
-		p.input.Next(9 + length)
 	}
 	return n, err
+}
+
+func requireSubjectH2TestNamespace(t *testing.T) {
+	t.Helper()
+	// On a Linux host enter a new namespace with unshare --net. In a
+	// Docker --network none fixture PID 1 is already in the test namespace.
+	// Mount the daemon host's /proc/1/ns/net read-only to prove separation
+	// without granting SYS_ADMIN to the test process.
+	const hostMount = "/run/opensandbox-host-netns"
+	ref, err := os.Open(hostMount)
+	if os.IsNotExist(err) {
+		ref, err = os.Open("/proc/1/ns/net")
+	}
+	require.NoError(t, err)
+	defer ref.Close()
+	kind, err := unix.IoctlRetInt(int(ref.Fd()), unix.NS_GET_NSTYPE)
+	require.NoError(t, err, "expected a kernel network namespace reference")
+	require.Equal(t, unix.CLONE_NEWNET, kind)
+	if ref.Name() == hostMount {
+		var fs unix.Statfs_t
+		require.NoError(t, unix.Fstatfs(int(ref.Fd()), &fs))
+		require.NotZero(t, fs.Flags&unix.ST_RDONLY, "mount the host namespace reference read-only")
+	}
+	host, err := ref.Stat()
+	require.NoError(t, err)
+	current, err := os.Stat("/proc/self/ns/net")
+	require.NoError(t, err)
+	require.False(t, os.SameFile(host, current), "enter a private netns or run Docker --network none --cap-add NET_ADMIN --mount type=bind,src=/proc/1/ns/net,dst=/run/opensandbox-host-netns,readonly")
+	interfaces, err := net.Interfaces()
+	require.NoError(t, err)
+	require.Len(t, interfaces, 1, "the disposable fixture must have only loopback")
+	require.Equal(t, "lo", interfaces[0].Name)
 }
 
 func TestFastSandboxPrivateSubjectH2Namespace(t *testing.T) {
 	if os.Getenv("OPENSANDBOX_TEST_SUBJECT_H2_NETNS") != "1" {
 		t.Skip("requires a disposable NET_ADMIN network namespace and pinned mitmdump")
 	}
+	requireSubjectH2TestNamespace(t)
 	command := func(name string, args ...string) {
 		t.Helper()
 		out, err := exec.Command(name, args...).CombinedOutput()
 		require.NoError(t, err, "%s %s", name, out)
 	}
+	command("ip", "link", "set", "lo", "up")
 	const originIP = "192.0.2.22"
 	command("ip", "addr", "add", originIP+"/32", "dev", "lo")
 	t.Cleanup(func() { command("ip", "addr", "del", originIP+"/32", "dev", "lo") })
@@ -196,17 +244,17 @@ def running():
 	publicCA, err := os.ReadFile(filepath.Join(caller.HomeDir, ".mitmproxy", "mitmproxy-ca-cert.pem"))
 	require.NoError(t, err)
 	require.True(t, roots.AppendCertsFromPEM(publicCA))
-	connect := func(src string) (*http2.ClientConn, <-chan uint32) {
+	connect := func(src string) (*http2.ClientConn, *testSubjectH2Peer) {
 		raw, err := (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(src)}, Timeout: 2 * time.Second}).Dial("tcp", originIP+":443")
 		require.NoError(t, err)
 		tlsConn := tls.Client(raw, &tls.Config{ServerName: "api.example.com", RootCAs: roots, NextProtos: []string{"h2"}, MinVersion: tls.VersionTLS12})
 		require.NoError(t, tlsConn.HandshakeContext(ctx))
 		require.Equal(t, "h2", tlsConn.ConnectionState().NegotiatedProtocol)
-		peer := &testSubjectH2Peer{Conn: tlsConn, goaway: make(chan uint32, 4)}
+		peer := &testSubjectH2Peer{Conn: tlsConn, headers: make(chan uint32, 16), goaway: make(chan *http2.GoAwayFrame, 4)}
 		cc, err := (&http2.Transport{}).NewClientConn(peer)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = cc.Close() })
-		return cc, peer.goaway
+		return cc, peer
 	}
 	call := func(ctx context.Context, cc *http2.ClientConn, path string) (string, error) {
 		r, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.example.com"+path, nil)
@@ -221,14 +269,25 @@ def running():
 		body, err := io.ReadAll(res.Body)
 		return string(body), err
 	}
-	a, goaway := connect("127.0.0.2")
-	b, _ := connect("127.0.0.3")
+	assertResponseStream := func(peer *testSubjectH2Peer, want uint32) {
+		t.Helper()
+		select {
+		case got := <-peer.headers:
+			require.Equal(t, want, got)
+		case <-ctx.Done():
+			t.Fatal("missing HTTP/2 response HEADERS")
+		}
+	}
+	a, wireA := connect("127.0.0.2")
+	b, wireB := connect("127.0.0.3")
 	value, err := call(ctx, a, "/first")
 	require.NoError(t, err)
 	require.Equal(t, "a", value)
+	assertResponseStream(wireA, 1)
 	value, err = call(ctx, b, "/first")
 	require.NoError(t, err)
 	require.Equal(t, "b", value)
+	assertResponseStream(wireB, 1)
 	ended := make(chan string, 1)
 	go func() { v, _ := call(ctx, a, "/hold"); ended <- v }()
 	select {
@@ -276,8 +335,11 @@ def running():
 	require.ElementsMatch(t, []string{"a", "b"}, served)
 	require.Equal(t, 200, doAction(t, s, removeBody(t, "d", "d", "att")).Code)
 	require.Equal(t, 204, doVault(t, s, http.MethodDelete, "a", "", "").Code)
+	var last uint32
 	select {
-	case last := <-goaway:
+	case notice := <-wireA.goaway:
+		require.Equal(t, http2.ErrCodeNo, notice.ErrCode)
+		last = notice.LastStreamID
 		require.Equal(t, uint32(3), last)
 	case <-ctx.Done():
 		t.Fatal("GOAWAY missing")
@@ -285,6 +347,7 @@ def running():
 	value, err = call(ctx, b, "/sibling")
 	require.NoError(t, err)
 	require.Equal(t, "b", value)
+	assertResponseStream(wireB, 3)
 	release <- struct{}{}
 	select {
 	case old := <-ended:
@@ -292,6 +355,8 @@ def running():
 	case <-ctx.Done():
 		t.Fatal("old stream did not finish")
 	}
+	assertResponseStream(wireA, last)
+	t.Logf("A received NO_ERROR GOAWAY(last_stream_id=%d); the held A response and the independent B response both used stream 3", last)
 	requestCtx, stop := context.WithCancel(ctx)
 	completed := make(chan error, 1)
 	go func() { _, e := call(requestCtx, b, "/hold"); completed <- e }()
