@@ -174,7 +174,7 @@ func TestFSBInterceptionStartupRejections(t *testing.T) {
 
 func clearFSBInterceptionEnv(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{constants.EnvFSBInterceptionMode, constants.EnvExperimentalRevisionRuntime, constants.EnvExperimentalFSBTLSAdmission} {
+	for _, name := range []string{constants.EnvFSBInterceptionMode, constants.EnvExperimentalRevisionRuntime, constants.EnvExperimentalFSBTLSAdmission, constants.EnvMitmproxyPassthroughHosts} {
 		t.Setenv(name, "")
 		require.NoError(t, os.Unsetenv(name))
 	}
