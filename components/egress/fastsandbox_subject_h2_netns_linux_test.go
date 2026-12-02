@@ -242,7 +242,8 @@ def running():
 		err   error
 	}
 	quotaDone := make(chan outcome, 2)
-	for _, src := range []string{"127.0.0.2", "127.0.0.3"} {
+	holdQuota := func(src string) {
+		t.Helper()
 		peer, _ := connect(src)
 		go func() { value, err := call(ctx, peer, "/quota"); quotaDone <- outcome{value, err} }()
 		select {
@@ -251,10 +252,12 @@ def running():
 			t.Fatal("budgeted request never reached the origin")
 		}
 	}
-	// Neither a new TCP connection nor an idle third subject adds capacity.
+	// A exhausts its own limit while the third process slot is free for B.
+	holdQuota("127.0.0.2")
 	overflow, _ := connect("127.0.0.2")
 	_, err = call(ctx, overflow, "/over-subject-limit")
 	require.Error(t, err)
+	holdQuota("127.0.0.3")
 	globalOverflow, _ := connect("127.0.0.4")
 	_, err = call(ctx, globalOverflow, "/over-process-limit")
 	require.Error(t, err)
