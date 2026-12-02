@@ -58,7 +58,7 @@ class CredentialVaultSync(Protocol):
         """Atomically patch sandbox-local credentials and bindings.
 
         Pass the revision from the last Vault read as expected_revision for
-        Fast Sandbox credential-bound mode. It is optional in all mode.
+        Fast Sandbox credential-bound mode. It is optional in explicit `all` mode.
         """
         ...
 

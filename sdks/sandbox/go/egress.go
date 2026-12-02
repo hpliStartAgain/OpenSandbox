@@ -93,6 +93,7 @@ func (c *EgressClient) GetCredentialVault(ctx context.Context) (*CredentialVault
 
 // PatchCredentialVault atomically mutates sandbox-local credentials and
 // bindings.
+// Fast Sandbox credential-bound mode requires the revision from GetCredentialVault.
 func (c *EgressClient) PatchCredentialVault(ctx context.Context, req CredentialVaultPatchRequest) (*CredentialVaultState, error) {
 	var resp CredentialVaultState
 	if err := c.doRequest(ctx, "PATCH", "/credential-vault", req, &resp); err != nil {
