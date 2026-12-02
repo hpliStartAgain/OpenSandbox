@@ -185,3 +185,37 @@ func TestHTTPOriginsObserveDeliveredPolicyAnswersOnly(t *testing.T) {
 	ask("10.0.0.6", false)
 	require.False(t, second.Allows(second.Pin(addr), "example.com"))
 }
+
+func TestHTTPOriginsAdmissionAtTransportAccept(t *testing.T) {
+	boot := int64(time.Minute)
+	wall := time.Unix(500, 0)
+	scope := NewHTTPOrigins()
+	scope.now = func() time.Time { return wall }
+	scope.bootNow = func() int64 { return boot }
+	connect := func() int64 { boot++; return boot }
+	addr := netip.MustParseAddrPort("192.0.2.8:80")
+	q, answer := originAnswer(t, "api.example", dns.TypeA, "api.example. 10 IN A 192.0.2.8")
+	before := connect()
+	scope.observe(q, answer, wall)
+	first := connect()
+	check := func(accepted int64) bool { return scope.AllowsAt(addr, "api.example", accepted) }
+	require.False(t, check(before))
+	require.True(t, check(first))
+	require.False(t, check(boot+1), "future accept timestamp")
+	boot += int64(time.Second)
+	scope.observe(q, answer, wall)
+	require.True(t, check(first), "a continuous answer may be refreshed")
+	boot += int64(11 * time.Second)
+	require.False(t, check(first), "boot time expires even across suspend")
+	scope.observe(q, answer, wall)
+	require.False(t, check(first), "a new lease cannot attest to an older accept")
+	second := connect()
+	require.True(t, check(second))
+	_, withdraw := originAnswer(t, "api.example", dns.TypeA)
+	withdraw.Id = q.Id
+	scope.observe(q, withdraw, wall)
+	scope.observe(q, answer, wall)
+	require.False(t, check(second))
+	scope.Revoke()
+	require.False(t, check(connect()))
+}

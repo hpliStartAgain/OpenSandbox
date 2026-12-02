@@ -15,10 +15,17 @@
 package main
 
 import (
+	"crypto/subtle"
+	"encoding/json"
+	"io"
+	"net/http"
 	"net/netip"
+	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
 	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	"github.com/alibaba/opensandbox/egress/pkg/revision"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 )
 
@@ -40,6 +47,10 @@ func (s *fastSandboxPolicyServer) httpOriginsForDNS(subj subject.Subject, source
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.currentHTTPOriginsLocked(subj, source)
+}
+
+func (s *fastSandboxPolicyServer) currentHTTPOriginsLocked(subj subject.Subject, source netip.Addr) *dnsproxy.HTTPOrigins {
 	d := s.subjectDrain
 	if d == nil || !d.tlsAdmission || d.httpOrigins[subj] == nil {
 		return nil
@@ -102,4 +113,69 @@ func (s *fastSandboxPolicyServer) replaceOverlayHTTPOrigins() {
 	for subj := range d.httpOrigins {
 		d.replaceHTTPOriginsLocked(subj)
 	}
+}
+
+// Only the launched subject receiver may attest to socket-derived fields. The
+// accepted timestamp is fixed at connection creation; a check on a later request
+// never grants a new DNS association to an already-open connection.
+type httpOriginCheck struct {
+	Subject      subject.Subject   `json:"subjectKey"`
+	Revision     revision.Identity `json:"revision"`
+	Source       netip.Addr        `json:"source"`
+	Destination  netip.AddrPort    `json:"destination"`
+	AcceptedBoot int64             `json:"acceptedBootNanos"`
+	Host         string            `json:"host"`
+}
+
+func (s *fastSandboxPolicyServer) permitsHTTPOrigin(pid int, authorization string, check httpOriginCheck) bool {
+	if pid <= 0 || authorization == "" || !s.policyCommitMu.TryRLock() {
+		return false
+	}
+	defer s.policyCommitMu.RUnlock()
+	live, ok := s.reg.Resolve(subject.SubjectKey{SourceIP: check.Source})
+	if !ok || live != check.Subject {
+		return false
+	}
+	effective := s.reg.EffectivePolicy(live)
+	if effective == nil || effective.Evaluate(check.Host) != policy.ActionAllow {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	origins := s.currentHTTPOriginsLocked(live, check.Source)
+	if origins == nil {
+		return false
+	}
+	d := s.subjectDrain
+	if d.current.proxyPID != pid || subtle.ConstantTimeCompare([]byte(authorization), []byte("Bearer "+d.current.handoff.SessionToken)) != 1 ||
+		d.acked[live].identity != check.Revision {
+		return false
+	}
+	return origins.AllowsAt(check.Destination, check.Host, check.AcceptedBoot)
+}
+
+func (s *fastSandboxPolicyServer) httpOriginHandler() http.Handler {
+	slots := make(chan struct{}, 64)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		controller := http.NewResponseController(w)
+		_ = controller.SetReadDeadline(time.Now().Add(time.Second))
+		defer controller.SetReadDeadline(time.Time{})
+		body := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		body.DisallowUnknownFields()
+		var check httpOriginCheck
+		if body.Decode(&check) != nil || body.Decode(&struct{}{}) != io.EOF ||
+			!s.permitsHTTPOrigin(credentialvault.ActiveSocketPeerPID(r.Context()), r.Header.Get("Authorization"), check) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 }
