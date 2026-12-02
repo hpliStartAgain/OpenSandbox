@@ -918,7 +918,7 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
         exit_patch = mock.patch.object(credential_bound.os, "_exit", exits.append)
         exit_patch.start()
         self.addCleanup(exit_patch.stop)
-        owner = subject.make_owner(tls_capacity=2, process_tls_capacity=4, static_passthrough=())
+        owner = subject.make_owner(tls_capacity=2, process_tls_capacity=4, static_passthrough=(), h2_stream_limits=(1, 2))
         self.addCleanup(owner.close)
         sched = ReadyScheduler(MemoryConnectLoop)
         self.addCleanup(sched.close)
@@ -937,12 +937,18 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
         self.assertEqual(retiring.item.token.serial, sibling.item.token.serial)
         # The upstream connect task exists and has not yet run. Its cancellation
         # needs another loop turn before the old address can be reused.
+        budget = owner._stream_budget
+        for f in fixtures:
+            self.assertTrue(budget.reserve(runtime.registry_for_token(f.item.token).subject_key, f.item.token, 1))
         runtime.client_disconnected(retiring.ctx.client)
+        self.assertTrue(budget.holds(retiring.item.token, 1))
         self.assertEqual(runtime.live_members(["192.0.2.2"]), 1)
         self.assertEqual(runtime.acquire_request(retiring.item.token, client_stream_id=3).reason, "connection_fenced")
         self.assertEqual(runtime.acquire_request(sibling.item.token, client_stream_id=3).action, "allow")
         sched.ready()
         self.assertTrue(retiring.item.task.done())
+        self.assertFalse(budget.holds(retiring.item.token, 1))
+        self.assertTrue(budget.holds(sibling.item.token, 1))
         self.assertEqual(runtime.live_members(["192.0.2.2"]), 0)
         self.assertIsNone(runtime._connection_for_token(retiring.item.token))
         self.assertIs(runtime._connection_for_token(sibling.item.token), sibling.ctx.client)

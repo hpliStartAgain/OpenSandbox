@@ -215,6 +215,7 @@ class SubjectRevisionOwner:
                  max_snapshot_bytes: int, retained_payload_budget: int,
                  tls_capacity: int | None = None, process_tls_capacity: int | None = None,
                  static_passthrough: tuple | None = None,
+                 h2_stream_limits: tuple[int, int] | None = None,
                  drain_timeout_seconds: int | None = None) -> None:
         if (not valid_identity(control_generation, 128)
                 or not all(_positive_integer(value) for value in
@@ -250,6 +251,12 @@ class SubjectRevisionOwner:
         self._deferred: list[Any] = []
         self._terminal = False
         self._closed = False
+        self._stream_budget = None
+        if h2_stream_limits is not None:
+            if tls_capacity is None or type(h2_stream_limits) is not tuple or len(h2_stream_limits) != 2:
+                raise ValueError("subject H2 requires TLS admission and both stream limits")
+            from subject_admission import SubjectStreamBudget
+            self._stream_budget = SubjectStreamBudget(*h2_stream_limits)
         self._tls_capacity = tls_capacity
         self._accounting = None if tls_capacity is None else ConnectionAccounting(process_tls_capacity)
         self._static_passthrough = () if static_passthrough is None else static_passthrough
@@ -505,6 +512,7 @@ class SubjectRevisionOwner:
 
             entry.registry = SubjectRegistry(
                 capacity=self._tls_capacity, accounting=self._accounting,
+                subject_key=target.subject_key, stream_budget=self._stream_budget,
                 static_passthrough=self._static_passthrough,
                 drain_timeout_seconds=self._drain_timeout,
             )

@@ -98,6 +98,8 @@ class BoundH2Server(Http2Server):
         if registry is None:
             raise H2IdentityError("credential proxy: missing H2 admission registry")
         self.registry = registry
+        self._stream_budget = getattr(registry, "stream_budget", None)
+        self._unadmitted_terminal = set()
         # The upstream class normally shares this configuration across instances.
         # Keep the instance-specific validation setting local to this adapter.
         self.h2_conf = h2.config.H2Configuration(
@@ -293,6 +295,8 @@ class BoundH2Server(Http2Server):
         self._refused.pop(stream_id, None)
 
     def _drop_stream(self, stream_id):
+        if stream_id not in self._active and self._stream_budget is not None and self._stream_budget.holds(self.token, stream_id):
+            self._unadmitted_terminal.add(stream_id)
         self._forget_identity(stream_id)
         # A base StreamReset handler still has its own pop after ReceiveHttp.
         if self._reset_stream != stream_id:
@@ -307,6 +311,11 @@ class BoundH2Server(Http2Server):
             if count >= self.registry.request_capacity:
                 # Association overflow is an abnormal close, never a claim that
                 # an as-yet-unvalidated request is safely retryable.
+                self.fail_closed()
+                return True
+            if self._stream_budget is not None and not self._stream_budget.reserve(
+                self.registry.subject_key, self.token, event.stream_id
+            ):
                 self.fail_closed()
                 return True
             generator = super().handle_h2_event(event)
@@ -333,6 +342,9 @@ class BoundH2Server(Http2Server):
                     self._pending[id(request)] = identity
                 reply = yield command
         elif isinstance(event, h2.events.StreamReset):
+            if (event.stream_id not in self._active and self._stream_budget is not None
+                    and self._stream_budget.holds(self.token, event.stream_id)):
+                self._unadmitted_terminal.add(event.stream_id)
             self._forget_identity(event.stream_id)
             record = self._active.get(event.stream_id)
             if record is not None:
@@ -599,6 +611,19 @@ class BoundH2Server(Http2Server):
             and upstream_done
         )
 
+    def _finished_unadmitted(self):
+        # A peer reset can race a suspended requestheaders hook. Keep its
+        # permit until the actual HttpStream and all its hook commands leave.
+        if not self._unadmitted_terminal:
+            return ()
+        held = set(self.http_layer.streams)
+        held.update(stream.stream_id for stream in self.http_layer.command_sources.values()
+                    if isinstance(stream, layers.HttpStream))
+        return tuple(sid for sid in self._unadmitted_terminal
+                     if sid not in held and self.is_closed(sid)
+                     and not self.h2_conn.stream_buffers.get(sid)
+                     and sid not in self.h2_conn.stream_trailers)
+
     def maintenance_needed(self):
         """Read-only wake filter; no task observation or protocol commands.
 
@@ -607,6 +632,8 @@ class BoundH2Server(Http2Server):
         """
         if self.client_closed or self.close_started:
             return False
+        if self._finished_unadmitted():
+            return True
         state = self.registry.drain_state(self.token)
         if (self.failed or state is None
                 or (state.fenced and state.frozen_last_stream_id is None)
@@ -654,6 +681,9 @@ class BoundH2Server(Http2Server):
             self.fail_closed()
         if not self.failed and not self.close_started:
             try:
+                for sid in self._finished_unadmitted():
+                    self._stream_budget.finish(self.token, sid)
+                    self._unadmitted_terminal.remove(sid)
                 for sid, record in tuple(self._active.items()):
                     upstream_done, upstream_trailers = self._upstream_done(record)
                     stranded = (
@@ -683,6 +713,8 @@ class BoundH2Server(Http2Server):
                                 "opensandbox_credential_request_handle"
                             )
                         self.runtime.finish_request(record.handle)
+                        if self._stream_budget is not None:
+                            self._stream_budget.finish(self.token, sid)
                         self.runtime.prune_h2_transports(self)
             except H2OwnershipError:
                 self.fail_closed()
