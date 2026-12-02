@@ -45,12 +45,16 @@ func (s *fastSandboxPolicyServer) httpOriginsForDNS(subj subject.Subject, source
 		return nil
 	}
 
+	fence, registered := s.reg.Fence(subj)
+	if !registered {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.currentHTTPOriginsLocked(subj, source)
+	return s.currentHTTPOriginsLocked(subj, source, fence)
 }
 
-func (s *fastSandboxPolicyServer) currentHTTPOriginsLocked(subj subject.Subject, source netip.Addr) *dnsproxy.HTTPOrigins {
+func (s *fastSandboxPolicyServer) currentHTTPOriginsLocked(subj subject.Subject, source netip.Addr, fence subject.Fencing) *dnsproxy.HTTPOrigins {
 	d := s.subjectDrain
 	if d == nil || !d.tlsAdmission || d.httpOrigins[subj] == nil {
 		return nil
@@ -61,7 +65,7 @@ func (s *fastSandboxPolicyServer) currentHTTPOriginsLocked(subj subject.Subject,
 	if pol := s.policies[subj]; pol != nil && pol.degraded != "" {
 		return nil
 	}
-	if s.subjAtt[subj].IP.Unmap() != source.Unmap() || !s.subjectSnapshotAcknowledgedLocked(subj, d.acked[subj].fence) {
+	if s.subjAtt[subj].IP.Unmap() != source.Unmap() || !s.subjectSnapshotAcknowledgedLocked(subj, fence) {
 		return nil
 	}
 	return d.httpOrigins[subj]
@@ -140,9 +144,13 @@ func (s *fastSandboxPolicyServer) permitsHTTPOrigin(pid int, authorization strin
 	if effective == nil || effective.Evaluate(check.Host) != policy.ActionAllow {
 		return false
 	}
+	fence, registered := s.reg.Fence(live)
+	if !registered {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	origins := s.currentHTTPOriginsLocked(live, check.Source)
+	origins := s.currentHTTPOriginsLocked(live, check.Source, fence)
 	if origins == nil {
 		return false
 	}
