@@ -910,7 +910,7 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
         )
         self.assert_retained(f)
 
-    def test_subject_downstream_disconnect_holds_source_until_upstream_terminal(self):
+    def subject_fixtures(self):
         import test_subject_revision as subject
         from subject_admission import SubjectAdmissionRuntime
 
@@ -933,12 +933,15 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
             f = Fixture(process=runtime, sched=sched, subject_source=address, upstream_tls=False)
             self.addCleanup(f.cleanup)
             fixtures.append(f)
-        sibling, retiring = fixtures
+        return owner, runtime, sched, exits, fixtures
+
+    def test_subject_downstream_disconnect_holds_source_until_upstream_terminal(self):
+        owner, runtime, sched, exits, (sibling, retiring) = self.subject_fixtures()
         self.assertEqual(retiring.item.token.serial, sibling.item.token.serial)
         # The upstream connect task exists and has not yet run. Its cancellation
         # needs another loop turn before the old address can be reused.
         budget = owner._stream_budget
-        for f in fixtures:
+        for f in (sibling, retiring):
             self.assertTrue(budget.reserve(runtime.registry_for_token(f.item.token).subject_key, f.item.token, 1))
         runtime.client_disconnected(retiring.ctx.client)
         self.assertTrue(budget.holds(retiring.item.token, 1))
@@ -954,6 +957,54 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
         self.assertIs(runtime._connection_for_token(sibling.item.token), sibling.ctx.client)
         self.assertEqual(runtime.live_members(["192.0.2.1"]), 1)
         self.assertEqual(exits, [])
+
+    def test_subject_confirms_exact_writer_before_releasing_membership(self):
+        owner, runtime, sched, exits, (sibling, retiring) = self.subject_fixtures()
+        retiring.establish()
+        stream_budget = owner._stream_budget
+        registry = runtime.registry_for_token(retiring.item.token)
+        self.assertTrue(stream_budget.reserve(registry.subject_key, retiring.item.token, 1))
+        current = retiring.handler.transports[retiring.item.connection]
+        retiring.close()
+        while not runtime._h2_repairs:
+            self.assertTrue(sched.one())
+        runtime.client_disconnected(retiring.ctx.client)
+        self.assertTrue(current.writer.is_closing())
+        self.assertFalse(retiring.item.terminal)
+        self.assertTrue(stream_budget.holds(retiring.item.token, 1))
+        self.assertEqual(runtime.acquire_request(sibling.item.token, client_stream_id=3).action, "allow")
+        future = connection.Client(peername=("192.0.2.2", 51000), sockname=("192.0.2.3", 443))
+        runtime.client_connected(future)
+        self.assertEqual(future.error, "connection fenced")
+        sched.ready()
+        self.assertIs(retiring.item.confirmed_writer, current.writer)
+        self.assertFalse(stream_budget.holds(retiring.item.token, 1))
+        self.assertIsNone(runtime.token_for(retiring.ctx.client))
+        self.assertNotIn(registry, runtime._h2_faults)
+        self.assertIs(runtime.token_for(sibling.ctx.client), sibling.item.token)
+        self.assertEqual(exits, [])
+
+    def test_subject_unverified_cleanup_keeps_permits_until_child_replacement(self):
+        owner, runtime, sched, exits, (sibling, retiring) = self.subject_fixtures()
+        registry = runtime.registry_for_token(retiring.item.token)
+        self.assertTrue(owner._stream_budget.reserve(registry.subject_key, retiring.item.token, 1))
+        runtime._block_h2_cleanup(retiring.adapter)
+        deadline = runtime._h2_faults[registry].deadline
+        runtime._block_h2_cleanup(retiring.adapter)
+        self.assertEqual(runtime._h2_faults[registry].deadline, deadline)
+        self.assertEqual(runtime.acquire_request(retiring.item.token, client_stream_id=3).reason, "connection_fenced")
+        self.assertEqual(runtime.acquire_request(sibling.item.token, client_stream_id=3).action, "allow")
+        runtime.client_disconnected(retiring.ctx.client)
+        sched.ready()
+        self.assertTrue(retiring.item.terminal)
+        self.assertIs(runtime.token_for(retiring.ctx.client), retiring.item.token)
+        self.assertTrue(owner._stream_budget.holds(retiring.item.token, 1))
+        runtime.drain_sweep_once()
+        self.assertEqual(exits, [])
+        with mock.patch("subject_admission.time.monotonic", return_value=deadline):
+            runtime.drain_sweep_once()
+            runtime.drain_sweep_once()
+        self.assertEqual(exits, [87])
 
     def test_normal_full_lifecycle_releases_exact_token(self):
         f = self.fixture(full_lifecycle=True, upstream_tls=False)

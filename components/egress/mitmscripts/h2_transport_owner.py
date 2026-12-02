@@ -68,6 +68,7 @@ class _H2Transport:
     close_io: Any = None
     disconnected_hook_seen: bool = False
     close_consumed: bool = False
+    confirmed_writer: Any = None
     terminal: bool = False
 
 
@@ -422,7 +423,9 @@ class H2TransportOwner:
         ):
             self._block_h2_cleanup(item.adapter)
             return
-        if current is None:
+        if item.confirmed_writer is not None:
+            item.terminal = current is None or current.writer is item.confirmed_writer
+        elif current is None:
             io = item.connected_io or item.close_io
             item.terminal = bool(
                 item.disconnected_hook_seen
@@ -451,10 +454,7 @@ class H2TransportOwner:
             and not current.writer.is_closing()
             and item.connection.state is ConnectionState.CLOSED
         ):
-            # D3: flag first, then hard-exit this mitmdump only. Nothing that
-            # could block or fail (logging, IPC, cleanup) may precede the exit.
-            self._h2_exit_started = True
-            os._exit(_H2_PROCESS_EXIT_CODE)
+            self._h2_open_writer(item, current)
             return
         if item.terminal:
             self.prune_h2_transports(item.adapter)
@@ -524,6 +524,11 @@ class H2TransportOwner:
             self._h2.pop(id(client), None)
         self._h2_disconnected.discard(id(client))
         self._release_client(client)
+
+    def _h2_open_writer(self, item: _H2Transport, current: Any) -> None:
+        # The single-subject sidecar replaces the child immediately.
+        self._h2_exit_started = True
+        os._exit(_H2_PROCESS_EXIT_CODE)
 
     def _block_h2_cleanup(self, adapter: Any) -> None:
         # Unverifiable cleanup is a distinct fatal recovery condition, not D3's

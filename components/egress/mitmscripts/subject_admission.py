@@ -17,12 +17,13 @@ outside this index.
 from __future__ import annotations
 
 import asyncio
+import os
 import threading
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 
-from h2_transport_owner import H2TransportOwner
+from h2_transport_owner import H2TransportOwner, _H2_OWNERSHIP_EXIT_CODE
 from static_passthrough import StaticPassthrough
 from tls_decision import _classify, compile_view
 from tls_registry import (
@@ -56,6 +57,14 @@ class _Member:
     target: object
     registry: object = field(repr=False)
     doomed: bool = False
+
+
+@dataclass(slots=True)
+class _H2Fault:
+    deadline: float
+    # Without a current physical owner we cannot prove disposal from a later
+    # empty map. Hold those adapters for replacement of the child.
+    unverified: set = field(default_factory=set)
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -238,6 +247,8 @@ class SubjectAdmissionRuntime(H2TransportOwner):
         self._clients = {}
         self._by_source = {}
         self._by_target = {}
+        self._h2_faults = {}
+        self._h2_repairs = {}
         self._fenced = {}
         self._fence_all = 0
         self._changed = threading.Condition(self._lock)
@@ -254,13 +265,13 @@ class SubjectAdmissionRuntime(H2TransportOwner):
         with self._lock:
             if id(client) in self._clients:
                 return
-            if self._fence_all or self._fenced.get(address):
+            # The lifecycle owner publishes revoked routing before taking this lock.
+            dispatch = None if address is None else self.owner.lookup_source(address)
+            if (self._fence_all or self._fenced.get(address)
+                    or (dispatch is not None and dispatch.registry in self._h2_faults)):
                 rejected = True
             else:
                 rejected = False
-                # Lock-free index read under our lock: a lifecycle fence
-                # publishes the revoked index before it takes this lock.
-                dispatch = None if address is None else self.owner.lookup_source(address)
                 member = _Member(client, address, None if dispatch is None else dispatch.target,
                                  None if dispatch is None else dispatch.registry)
                 self._clients[id(client)] = member
@@ -386,6 +397,10 @@ class SubjectAdmissionRuntime(H2TransportOwner):
                     del members[id(client)]
                     if not members:
                         del index[key]
+                if (member.registry in self._h2_faults
+                        and not any(other.registry is member.registry
+                                    for other in self._by_target.get(member.target, {}).values())):
+                    del self._h2_faults[member.registry]
                 self._changed.notify_all()
             item = self._connections.get(id(client))
             if item is None or item[2] is not client:
@@ -395,6 +410,105 @@ class SubjectAdmissionRuntime(H2TransportOwner):
         registry, token, _ = item
         registry.release(token)
         self._observe(registry)
+
+    def _fence_h2_fault(self, adapter, *, unverified):
+        client = adapter.context.client
+        with self._lock:
+            entry = self._connections.get(id(client))
+            member = self._clients.get(id(client))
+            attached = self._h2.get(id(client))
+            if (entry is None or entry[2] is not client or entry[1] is not adapter.token
+                    or member is None or member.client is not client or member.registry is not entry[0]
+                    or attached is None or attached[0] is not client or attached[1] is not adapter):
+                return False
+            registry = member.registry
+            fault = self._h2_faults.get(registry)
+            if fault is not None:
+                if unverified:
+                    fault.unverified.add(adapter)
+                return True
+            fault = _H2Fault(time.monotonic() + TEARDOWN_TIMEOUT_SECONDS)
+            if unverified:
+                fault.unverified.add(adapter)
+            self._h2_faults[registry] = fault
+            members = [other for other in self._by_target[member.target].values()
+                       if other.registry is registry]
+            for other in members:
+                other.doomed = True
+        loop, proxyserver = self._transport
+        for other in members:
+            with suppress(Exception):
+                loop.call_soon_threadsafe(self._close_denied_in_loop, proxyserver, other.client)
+        return True
+
+    def _block_h2_cleanup(self, adapter):
+        if not self._fence_h2_fault(adapter, unverified=True):
+            super()._block_h2_cleanup(adapter)
+
+    def _h2_task_done(self, item, completed):
+        if item not in self._h2_repairs:
+            super()._h2_task_done(item, completed)
+
+    def _h2_open_writer(self, item, current):
+        # The shared owner verified the current handler, dependency graph, task
+        # and consumed close on this loop. Close exactly the writer it observed.
+        if current is not item.close_io or not self._fence_h2_fault(item.adapter, unverified=False):
+            self._block_h2_cleanup(item.adapter)
+            return
+        writer = current.writer
+        try:
+            writer.close()
+            task = self._loop.create_task(self._confirm_h2_writer(item, current, writer))
+            self._h2_repairs[item] = task
+        except Exception:
+            self._block_h2_cleanup(item.adapter)
+
+    async def _confirm_h2_writer(self, item, current, writer):
+        from mitmproxy.connection import ConnectionState
+
+        try:
+            await writer.wait_closed()
+            registered = self._proxyserver.connections.get(item.client.id)
+            observed = item.handler.transports.get(item.connection)
+            retired = registered is None and id(item.client) in self._h2_disconnected
+            if (not (registered is item.handler or retired)
+                    or self._h2_transports.get(item.task) is not item
+                    or self.h2_for(item.client) is not item.adapter
+                    or self.token_for(item.client) is not item.token
+                    or self._connection_for_token(item.token) is not item.client
+                    or (observed is not None and observed is not current)
+                    or current.handler is not item.task or current.writer is not writer
+                    or not writer.is_closing() or item.connection.state is not ConnectionState.CLOSED):
+                self._block_h2_cleanup(item.adapter)
+                return
+            item.confirmed_writer = writer
+            item.terminal = True
+            self.prune_h2_transports(item.adapter)
+            self._release_h2_if_terminal(item.adapter)
+        except Exception:
+            self._block_h2_cleanup(item.adapter)
+        finally:
+            self._h2_repairs.pop(item, None)
+
+    def _release_h2_if_terminal(self, adapter):
+        with self._lock:
+            member = self._clients.get(id(adapter.context.client))
+            fault = None if member is None else self._h2_faults.get(member.registry)
+            if fault is not None and adapter in fault.unverified:
+                return
+        super()._release_h2_if_terminal(adapter)
+
+    def _expire_h2_faults(self):
+        # The process drain thread also enforces this bound if the mitmdump
+        # loop stops dispatching. Repeated reports never extend a deadline.
+        with self._lock:
+            if self._h2_exit_started or not self._h2_faults:
+                return
+            now = time.monotonic()
+            if not any(fault.deadline <= now for fault in self._h2_faults.values()):
+                return
+            self._h2_exit_started = True
+        os._exit(_H2_OWNERSHIP_EXIT_CODE)
 
     # -- Lifecycle teardown --------------------------------------------------
 
@@ -609,6 +723,7 @@ class SubjectAdmissionRuntime(H2TransportOwner):
         sweep retries it. Inspection never refreshes a deadline. A scheduled
         close is not a release; only client_disconnected frees the budget.
         """
+        self._expire_h2_faults()
         with self._lock:
             registries = {id(item[0]): item[0] for item in self._connections.values()}
         attempts = 0

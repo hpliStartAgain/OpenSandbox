@@ -33,6 +33,8 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -89,7 +91,21 @@ func TestFastSandboxPrivateSubjectH2Namespace(t *testing.T) {
 	command("nft", "add", "chain", "ip", table, "out", "{ type nat hook output priority -100; }")
 	holding := make(chan struct{}, 2)
 	release := make(chan struct{}, 2)
+	quotaHold := make(chan struct{}, 2)
+	quotaRelease := make(chan struct{})
+	var overLimit atomic.Int64
 	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/over-") {
+			overLimit.Add(1)
+		}
+		if r.URL.Path == "/quota" {
+			quotaHold <- struct{}{}
+			select {
+			case <-quotaRelease:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		if r.URL.Path == "/hold" {
 			holding <- struct{}{}
 			select {
@@ -123,18 +139,45 @@ func TestFastSandboxPrivateSubjectH2Namespace(t *testing.T) {
 	require.NoError(t, err)
 	listen := port.Addr().(*net.TCPAddr).Port
 	require.NoError(t, port.Close())
-	for _, src := range []string{"127.0.0.2", "127.0.0.3"} {
+	for _, src := range []string{"127.0.0.2", "127.0.0.3", "127.0.0.4"} {
 		command("nft", "add", "rule", "ip", table, "out", "ip", "saddr", src, "ip", "daddr", originIP, "tcp", "dport", "443", "dnat", "to", fmt.Sprintf("127.0.0.1:%d", listen))
 	}
 	s, _, _ := fastSandboxTestServer(t)
 	o := subjectTestOwner(t)
-	o.cfg.tlsAdmission, o.cfg.subjectH2Streams, o.cfg.processH2Streams = true, 4, 6
+	o.cfg.tlsAdmission, o.cfg.subjectH2Streams, o.cfg.processH2Streams = true, 2, 3
 	o.stop = func(r *mitmproxy.Running) { mitmproxy.GracefulShutdown(r, time.Second) }
 	caller, err := user.Current()
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	child, err := o.launch(ctx, mitmproxy.Config{ListenPort: listen, ListenHost: "127.0.0.1", UserName: caller.Username}, mitmproxy.Launch)
+	// A private process signal injects an uncertain transport report on a real
+	// captured adapter. Only this disposable child loads the test addon.
+	probe := filepath.Join(t.TempDir(), "subject_fault.py")
+	const addon = `import asyncio
+import signal
+from pathlib import Path
+import subject_admission
+
+adapter = None
+
+def response(flow):
+    global adapter
+    if flow.client_conn.peername[0] == "127.0.0.3":
+        adapter = subject_admission.runtime().h2_for(flow.client_conn)
+
+def running():
+    def report():
+        subject_admission.runtime()._block_h2_cleanup(adapter)
+        Path(__file__).with_suffix(".observed").touch()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, report)
+`
+	require.NoError(t, os.WriteFile(probe, []byte(addon), 0600))
+	exited := make(chan error, 1)
+	cfg := mitmproxy.Config{ListenPort: listen, ListenHost: "127.0.0.1", UserName: caller.Username}
+	firstCfg := cfg
+	firstCfg.ScriptPaths = []string{probe}
+	firstCfg.OnExit = func(err error) { exited <- err }
+	child, err := o.launch(ctx, firstCfg, mitmproxy.Launch)
 	require.NoError(t, err)
 	o.attach(s, child)
 	t.Cleanup(func() { o.stopDrain(); o.stop(child); require.NoError(t, o.close(child)) })
@@ -144,10 +187,11 @@ func TestFastSandboxPrivateSubjectH2Namespace(t *testing.T) {
 		require.Equal(t, 201, doVault(t, s, http.MethodPost, uid, strings.Replace(vaultCredential(), "sekret", "value-"+uid, 1), "").Code)
 	}
 	handoff := o.sessions[child].handoff
-	require.ErrorIs(t, revision.ConfirmSubjectH2(ctx, handoff.SocketPath, handoff.SessionToken, handoff.ControlGeneration, 3, 6), revision.ErrTransportRejected)
+	require.ErrorIs(t, revision.ConfirmSubjectH2(ctx, handoff.SocketPath, handoff.SessionToken, handoff.ControlGeneration, 2, 4), revision.ErrTransportRejected)
 	reg("a", "127.0.0.2")
-	require.ErrorIs(t, revision.ConfirmSubjectH2(ctx, handoff.SocketPath, handoff.SessionToken, handoff.ControlGeneration, 4, 6), revision.ErrTransportRejected)
+	require.ErrorIs(t, revision.ConfirmSubjectH2(ctx, handoff.SocketPath, handoff.SessionToken, handoff.ControlGeneration, 2, 3), revision.ErrTransportRejected)
 	reg("b", "127.0.0.3")
+	reg("d", "127.0.0.4")
 	roots := x509.NewCertPool()
 	publicCA, err := os.ReadFile(filepath.Join(caller.HomeDir, ".mitmproxy", "mitmproxy-ca-cert.pem"))
 	require.NoError(t, err)
@@ -192,6 +236,42 @@ func TestFastSandboxPrivateSubjectH2Namespace(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("old stream never reached origin")
 	}
+	// The live A stream plus independent A and B streams fill process capacity.
+	type outcome struct {
+		value string
+		err   error
+	}
+	quotaDone := make(chan outcome, 2)
+	for _, src := range []string{"127.0.0.2", "127.0.0.3"} {
+		peer, _ := connect(src)
+		go func() { value, err := call(ctx, peer, "/quota"); quotaDone <- outcome{value, err} }()
+		select {
+		case <-quotaHold:
+		case <-ctx.Done():
+			t.Fatal("budgeted request never reached the origin")
+		}
+	}
+	// Neither a new TCP connection nor an idle third subject adds capacity.
+	overflow, _ := connect("127.0.0.2")
+	_, err = call(ctx, overflow, "/over-subject-limit")
+	require.Error(t, err)
+	globalOverflow, _ := connect("127.0.0.4")
+	_, err = call(ctx, globalOverflow, "/over-process-limit")
+	require.Error(t, err)
+	require.Zero(t, overLimit.Load())
+	close(quotaRelease)
+	served := []string{}
+	for range 2 {
+		select {
+		case result := <-quotaDone:
+			require.NoError(t, result.err)
+			served = append(served, result.value)
+		case <-ctx.Done():
+			t.Fatal("admitted request did not finish")
+		}
+	}
+	require.ElementsMatch(t, []string{"a", "b"}, served)
+	require.Equal(t, 200, doAction(t, s, removeBody(t, "d", "d", "att")).Code)
 	require.Equal(t, 204, doVault(t, s, http.MethodDelete, "a", "", "").Code)
 	select {
 	case last := <-goaway:
@@ -236,4 +316,46 @@ func TestFastSandboxPrivateSubjectH2Namespace(t *testing.T) {
 	value, err = call(ctx, c, "/successor")
 	require.NoError(t, err)
 	require.Equal(t, "c", value)
+
+	require.Equal(t, 201, doVault(t, s, http.MethodPost, "a", strings.Replace(vaultCredential(), "sekret", "value-a", 1), "").Code)
+	healthy, _ := connect("127.0.0.2")
+	value, err = call(ctx, healthy, "/before-replacement")
+	require.NoError(t, err)
+	require.Equal(t, "a", value)
+	require.NoError(t, child.Cmd.Process.Signal(syscall.SIGUSR1))
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(strings.TrimSuffix(probe, ".py") + ".observed")
+		return statErr == nil
+	}, 2*time.Second, 5*time.Millisecond)
+	_, err = call(ctx, c, "/fenced")
+	require.Error(t, err)
+	value, err = call(ctx, healthy, "/unaffected")
+	require.NoError(t, err)
+	require.Equal(t, "a", value)
+	select {
+	case exitErr := <-exited:
+		var processErr *exec.ExitError
+		require.ErrorAs(t, exitErr, &processErr)
+		require.Equal(t, 87, processErr.ExitCode())
+	case <-ctx.Done():
+		t.Fatal("uncertain cleanup did not replace the child")
+	}
+	require.NoError(t, o.close(child))
+	requireReadinessBlocked(t, s, "a", "a", "att")
+	requireReadinessBlocked(t, s, "c", "c", "att")
+	start := time.Now()
+	next, err := o.launch(ctx, cfg, mitmproxy.Launch)
+	require.NoError(t, err)
+	t.Cleanup(func() { o.stop(next); require.NoError(t, o.close(next)) })
+	o.published(next)
+	require.NotEqual(t, handoff.ControlGeneration, o.sessions[next].handoff.ControlGeneration)
+	waitReadiness(t, s, "a", "a", "att")
+	waitReadiness(t, s, "c", "c", "att")
+	t.Logf("fresh child launch and replay of two subjects: %s", time.Since(start))
+	for uid, src := range map[string]string{"a": "127.0.0.2", "c": "127.0.0.3"} {
+		fresh, _ := connect(src)
+		value, err = call(ctx, fresh, "/after-replay")
+		require.NoError(t, err)
+		require.Equal(t, uid, value)
+	}
 }
