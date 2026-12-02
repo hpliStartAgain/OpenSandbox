@@ -31,7 +31,9 @@ import (
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/fastsandboxnft"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
+	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
@@ -84,6 +86,8 @@ func TestFastSandboxExplicitHTTPTransparentNamespace(t *testing.T) {
 	command("nft", "add", "rule", "ip", table, "out", "ip", "saddr", source, "ip", "daddr", ip,
 		"tcp", "dport", "80", "dnat", "to", fmt.Sprintf("127.0.0.1:%d", listen))
 	s, _, _ := fastSandboxTestServer(t)
+	s.nft = fastsandboxnft.NewApplier((&policyPortNFTRunner{}).run, fastsandboxnft.Options{SubjectCutover: true, MitmRedirectPort: listen})
+	initialOverlay(s)
 	path := startOriginTestSocket(t, s)
 	t.Setenv(constants.EnvCredentialProxySocket, path)
 	o := subjectTestOwner(t)
@@ -149,6 +153,20 @@ func TestFastSandboxExplicitHTTPTransparentNamespace(t *testing.T) {
 	require.Equal(t, "ordinary", request(bound, "/", "api.example.com"))
 	lookup()
 	fresh := connect()
+	require.Equal(t, "second", request(fresh, "/", "api.example.com"))
+	// A changed operator generation invalidates the accepted transport's
+	// DNS evidence. Recheck the actual upstream header on new connections.
+	rule, err := policy.ParseValidatedEgressRule("allow", "operator.example")
+	require.NoError(t, err)
+	require.NoError(t, s.applyAlwaysOverlay(nil, []policy.EgressRule{rule}))
+	require.Contains(t, []string{"ordinary", "closed"}, request(fresh, "/", "api.example.com"))
+	lookup()
+	fresh = connect()
+	require.Equal(t, "second", request(fresh, "/", "api.example.com"))
+	require.NoError(t, s.applyAlwaysOverlay(nil, nil))
+	require.Contains(t, []string{"ordinary", "closed"}, request(fresh, "/", "api.example.com"))
+	lookup()
+	fresh = connect()
 	require.Equal(t, "second", request(fresh, "/", "api.example.com"))
 	require.Equal(t, 200, doAction(t, s, removeBody(t, testUID, testFenceR, testFenceA)).Code)
 	require.Contains(t, []string{"ordinary", "closed"}, request(fresh, "/", "api.example.com"))

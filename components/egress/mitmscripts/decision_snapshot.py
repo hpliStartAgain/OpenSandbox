@@ -89,7 +89,10 @@ def _decode(raw: bytes) -> dict[str, Any]:
         )
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, _Invalid):
         raise _Invalid from None
-    if type(value) is not dict or set(value) != _FIELDS:
+    if type(value) is not dict:
+        raise _Invalid
+    fields = _FIELDS | {"alwaysRules", "userPolicyRevision"} if value.get("version") == 2 else _FIELDS
+    if set(value) != fields:
         raise _Invalid
     return value
 
@@ -266,7 +269,7 @@ def _validate(snapshot: Snapshot) -> None:
     integer = lambda item: type(item) is int and item >= 0
     if (
         type(value["version"]) is not int
-        or value["version"] != 1
+        or value["version"] not in (1, 2)
         or not integer(value["vaultRevision"])
         or not integer(value["effectivePolicyEpoch"])
         or value["vaultRevision"] != snapshot.revision.vault_revision
@@ -274,6 +277,21 @@ def _validate(snapshot: Snapshot) -> None:
         or value["interceptionMode"] != "credential-bound"
     ):
         raise _Invalid
+
+    if value["version"] == 2:
+        overlay = value["alwaysRules"]
+        if (
+            not integer(value["userPolicyRevision"])
+            or value["userPolicyRevision"] > 2**63 - 1
+            or value["effectivePolicyEpoch"] == 0
+            or type(overlay) is not dict
+            or set(overlay) != {"generation", "digest"}
+            or type(overlay["generation"]) is not int
+            or not 0 < overlay["generation"] < 2**63
+            or type(overlay["digest"]) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", overlay["digest"])
+        ):
+            raise _Invalid
 
     redactions = _strings(value["redactions"], lambda item: bool(item), empty=True)
     if redactions != sorted(redactions, key=lambda item: (-len(item.encode()), item)):

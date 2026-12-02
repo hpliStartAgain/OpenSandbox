@@ -57,12 +57,12 @@ func (s *fastSandboxPolicyServer) vaultPublicationLocked(subj subject.Subject) *
 
 func (s *fastSandboxPolicyServer) vaultPublicationBusyLocked(subj subject.Subject) bool {
 	d := s.subjectDrain
-	return d != nil && (d.promotionFailures[subj] != "" || s.vaultPublicationLocked(subj) != nil)
+	return s.overlayTx != nil || d != nil && (d.promotionFailures[subj] != "" || s.vaultPublicationLocked(subj) != nil)
 }
 
 func (s *fastSandboxPolicyServer) vaultPublicationUnreadableLocked(subj subject.Subject) bool {
 	p := s.vaultPublicationLocked(subj)
-	return p != nil && p.committing || s.subjectDrain != nil && s.subjectDrain.promotionFailures[subj] != ""
+	return s.overlayTx != nil && s.overlayTx.committing || p != nil && p.committing || s.subjectDrain != nil && s.subjectDrain.promotionFailures[subj] != ""
 }
 
 func (s *fastSandboxPolicyServer) hasVaultPublicationLocked() bool {
@@ -104,11 +104,11 @@ func (s *fastSandboxPolicyServer) stageVaultPublicationLocked(ctx context.Contex
 	if current := s.policies[t.subj]; current != nil {
 		policyEpoch = current.revision
 	}
-	raw, err := credentialvault.MarshalDecisionSnapshot(active, policyEpoch)
-	if err != nil || len(raw) > defaultRevisionMaxSnapshotSize {
+	decision, err := buildSubjectDecision(active, policyEpoch, s.publishedOverlay, d.snapshots[t.subj], false)
+	if err != nil || len(decision.payload) > defaultRevisionMaxSnapshotSize {
 		return nil, http.StatusBadRequest, errors.New("invalid Vault decision snapshot")
 	}
-	p := &vaultPublication{store: store, candidate: candidate, snapshot: freezeSubjectDecision(raw, active, policyEpoch)}
+	p := &vaultPublication{store: store, candidate: candidate, snapshot: decision}
 	if s.vaultFiles != nil {
 		p.file, err = s.vaultFiles.storeFor(t.subj)
 		if err != nil {

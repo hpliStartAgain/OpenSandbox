@@ -38,6 +38,7 @@ type subjectPolicyCutover interface {
 
 type registeredPolicyMutation struct {
 	user, effective *policy.NetworkPolicy
+	publicRevision  int64
 	vault           *credentialvault.PolicySnapshot
 	previous        fastSandboxSubjectACK
 	active          bool
@@ -50,7 +51,7 @@ type registeredPolicyMutation struct {
 
 func (s *fastSandboxPolicyServer) policyPublicationUnreadableLocked(subj subject.Subject) bool {
 	p := s.vaultPublicationLocked(subj)
-	return p != nil && p.policy != nil && p.committing || s.subjectDrain != nil && s.subjectDrain.promotionFailures[subj] != ""
+	return s.overlayTx != nil && s.overlayTx.committing || p != nil && p.policy != nil && p.committing || s.subjectDrain != nil && s.subjectDrain.promotionFailures[subj] != ""
 }
 
 type stagedPolicyWrite struct {
@@ -83,7 +84,7 @@ func (s *fastSandboxPolicyServer) stagePolicyPublication(t *vaultWriteTicket, fe
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, errors.New("policy registration unavailable")
 	}
-	m := &registeredPolicyMutation{user: user, effective: s.reg.EffectiveOf(user), active: state == subject.StateActive, enforcement: enforcement, unseal: unseal}
+	m := &registeredPolicyMutation{user: user, effective: s.reg.EffectiveOf(user), active: state == subject.StateActive, enforcement: enforcement, unseal: unseal, publicRevision: newRev}
 	s.mu.Lock()
 	d := s.subjectDrain
 	if !d.ownsVaultWrite(t) || !s.subjectSnapshotAcknowledgedLocked(t.subj, fence) {
@@ -97,6 +98,7 @@ func (s *fastSandboxPolicyServer) stagePolicyPublication(t *vaultWriteTicket, fe
 		oldRevision = entry.revision
 	}
 	store := s.vaultForLocked(t.subj, fence)
+	prior, overlay := d.snapshots[t.subj], s.publishedOverlay
 	s.mu.Unlock()
 	if store == nil {
 		return nil, http.StatusServiceUnavailable, errors.New("published Vault unavailable")
@@ -109,11 +111,11 @@ func (s *fastSandboxPolicyServer) stagePolicyPublication(t *vaultWriteTicket, fe
 		return nil, http.StatusServiceUnavailable, errors.New("published Vault snapshot unavailable")
 	}
 	active := m.vault.Snapshot()
-	payload, err := credentialvault.MarshalDecisionSnapshot(active, newRev)
-	if err != nil || len(payload) > defaultRevisionMaxSnapshotSize {
+	decision, err := buildSubjectDecision(active, newRev, overlay, prior, true)
+	if err != nil || len(decision.payload) > defaultRevisionMaxSnapshotSize {
 		return nil, http.StatusBadRequest, errors.New("invalid policy decision snapshot")
 	}
-	p := &vaultPublication{policy: m, store: store, snapshot: freezeSubjectDecision(payload, active, newRev)}
+	p := &vaultPublication{policy: m, store: store, snapshot: decision}
 	raw, err := json.Marshal(user)
 	if err != nil {
 		return nil, http.StatusInternalServerError, errors.New("policy serialization failed")
@@ -303,7 +305,7 @@ func (s *fastSandboxPolicyServer) settlePolicyPublication(t *vaultWriteTicket, p
 		d.snapshots[t.subj] = p.snapshot
 		d.refreshHTTPOriginsLocked(t.subj, p.snapshot)
 		s.pendingPolicies[t.subj] = m.user
-		s.policies[t.subj] = &policyEntry{fence: intent.fence, revision: p.snapshot.policyEpoch}
+		s.policies[t.subj] = &policyEntry{fence: intent.fence, revision: m.publicRevision}
 	}
 	delete(d.promotionFailures, t.subj)
 	t.publication = nil

@@ -15,6 +15,8 @@
 package credentialvault
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -26,15 +28,24 @@ import (
 
 var ErrInvalidDecisionSnapshot = errors.New("invalid credential decision snapshot")
 
+// OverlayIdentity identifies the normalized operator configuration within a
+// control-plane process. The receiver's control generation fences restarts.
+type OverlayIdentity struct {
+	Generation int64  `json:"generation"`
+	Digest     string `json:"digest"`
+}
+
 type decisionSnapshot struct {
-	Version                 int             `json:"version"`
-	VaultRevision           int64           `json:"vaultRevision"`
-	EffectivePolicyEpoch    int64           `json:"effectivePolicyEpoch"`
-	InterceptionMode        string          `json:"interceptionMode"`
-	State                   string          `json:"state"`
-	TLSBindingHostSelectors []string        `json:"tlsBindingHostSelectors"`
-	FullRenderedBindings    []ActiveBinding `json:"fullRenderedBindings"`
-	Redactions              []string        `json:"redactions"`
+	Overlay                 *OverlayIdentity `json:"alwaysRules,omitempty"`
+	UserPolicyRevision      *int64           `json:"userPolicyRevision,omitempty"`
+	Version                 int              `json:"version"`
+	VaultRevision           int64            `json:"vaultRevision"`
+	EffectivePolicyEpoch    int64            `json:"effectivePolicyEpoch"`
+	InterceptionMode        string           `json:"interceptionMode"`
+	State                   string           `json:"state"`
+	TLSBindingHostSelectors []string         `json:"tlsBindingHostSelectors"`
+	FullRenderedBindings    []ActiveBinding  `json:"fullRenderedBindings"`
+	Redactions              []string         `json:"redactions"`
 }
 
 // MarshalDecisionSnapshot constructs the exact payload bytes installed through
@@ -42,6 +53,20 @@ type decisionSnapshot struct {
 // decision epoch, and digest; this payload contains the state known before the
 // coordinator allocates that identity. Input errors never expose rendered data.
 func MarshalDecisionSnapshot(snapshot ActiveSnapshot, effectivePolicyEpoch int64) ([]byte, error) {
+	return marshalDecisionSnapshot(snapshot, effectivePolicyEpoch, nil, nil)
+}
+
+// MarshalOverlayDecisionSnapshot binds a Fast Sandbox effective-policy epoch
+// to its public policy revision and operator overlay in the v2 payload.
+func MarshalOverlayDecisionSnapshot(snapshot ActiveSnapshot, effectivePolicyEpoch, userRevision int64, overlay OverlayIdentity) ([]byte, error) {
+	digest, err := hex.DecodeString(overlay.Digest)
+	if err != nil || len(digest) != sha256.Size || overlay.Digest != strings.ToLower(overlay.Digest) || overlay.Generation <= 0 || userRevision < 0 || effectivePolicyEpoch <= 0 {
+		return nil, ErrInvalidDecisionSnapshot
+	}
+	return marshalDecisionSnapshot(snapshot, effectivePolicyEpoch, &userRevision, &overlay)
+}
+
+func marshalDecisionSnapshot(snapshot ActiveSnapshot, effectivePolicyEpoch int64, userRevision *int64, overlay *OverlayIdentity) ([]byte, error) {
 	if effectivePolicyEpoch < 0 || snapshot.Revision < 0 || snapshot.Revision == 0 && len(snapshot.Bindings) > 0 {
 		return nil, ErrInvalidDecisionSnapshot
 	}
@@ -72,8 +97,12 @@ func MarshalDecisionSnapshot(snapshot ActiveSnapshot, effectivePolicyEpoch int64
 	if len(bindings) > 0 {
 		state = "active"
 	}
+	version := 1
+	if overlay != nil {
+		version = 2
+	}
 	return json.Marshal(decisionSnapshot{
-		Version:                 1,
+		Version: version, Overlay: overlay, UserPolicyRevision: userRevision,
 		VaultRevision:           snapshot.Revision,
 		EffectivePolicyEpoch:    effectivePolicyEpoch,
 		InterceptionMode:        "credential-bound",
