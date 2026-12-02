@@ -2473,11 +2473,17 @@ async def _resolve_exchange_bindings(
     fails closed (403/kill) before mutating the request."""
     identity_suffix = _flow_identity_suffix(flow)
     path = CREDENTIAL_RESOLVE_PATH
+    subject_h2 = None
     client_ip: str | None = None
     if live is not None:
         try:
             handle = flow.metadata[FLOW_REQUEST_HANDLE_KEY]
             revision = handle.snapshot.revision
+            if (getattr(handle, "client_stream_id", None) is not None
+                    and getattr(live.registry_for_token(handle.connection), "stream_budget", None) is not None):
+                subject_h2 = live.h2_for(flow.client_conn)
+                if subject_h2 is None or not subject_h2.may_publish_resolve(flow, handle):
+                    raise ValueError("inactive subject stream")
             admission = {
                 "subjectKey": live.resolve_subject_key(handle)
                 if flow.metadata.get(FLOW_SUBJECT_REQUEST_KEY) else "",
@@ -2592,6 +2598,15 @@ async def _resolve_exchange_bindings(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise CredentialResolveError("deadline")
+            if subject_h2 is not None:
+                # Cancellation of this hook or its deadline cannot stop a
+                # running executor call. Charge the physical future until done.
+                if not subject_h2.may_publish_resolve(flow, handle):
+                    raise CredentialResolveError("stream_closed")
+                worker = asyncio.create_task(asyncio.to_thread(
+                    _resolve_exchange_http, socket_path, remaining, path, req_payload))
+                subject_h2.retain_resolver(handle, worker)
+                return await asyncio.wait_for(asyncio.shield(worker), timeout=remaining)
             return await asyncio.wait_for(
                 asyncio.to_thread(
                     _resolve_exchange_http,
@@ -2675,6 +2690,17 @@ async def _resolve_exchange_bindings(
         )
         return
 
+    if subject_h2 is not None:
+        try:
+            # A lifecycle fence may revoke the registration during resolve.
+            live.resolve_subject_key(handle)
+            if not subject_h2.may_publish_resolve(flow, handle):
+                raise ValueError("inactive subject stream")
+        except ValueError:
+            flow.metadata[FLOW_REJECTION_KEY] = True
+            if flow.killable:
+                flow.kill()
+            return
     # Enforce disjoint injected header names across all static and resolved
     # exchange bindings before mutating the request.
     seen_headers: set[str] = set()
