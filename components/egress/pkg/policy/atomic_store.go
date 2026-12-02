@@ -57,6 +57,14 @@ func atomicFileError(phase string, err error) error {
 	return &FileMutationError{Phase: phase, Err: err}
 }
 
+// StagedFile holds a synced replacement in its pinned parent directory. The
+// owner must call Promote or Discard. The first call decides its disposition.
+// Repeated Promote returns the original outcome, or an error after Discard.
+type StagedFile interface {
+	Promote() (FileMutationState, error)
+	Discard() error
+}
+
 // PolicyFileSnapshot is an opaque, exact image of one policy path. It preserves
 // absence, bytes, permission bits and ownership plus SELinux comparison state;
 // it is not a reserialized policy or a copy of integrity attributes.

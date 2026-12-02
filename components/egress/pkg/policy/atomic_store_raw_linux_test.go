@@ -86,3 +86,53 @@ func fileMode(t *testing.T, path string) int {
 	require.NoError(t, err)
 	return int(info.Mode().Perm())
 }
+
+func TestAtomicPolicyFileStageRaw(t *testing.T) {
+	for _, phase := range []string{"promote", "discard", "file-sync", "rename-before", "rename-after", "directory-sync", "directory-close"} {
+		t.Run(phase, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "vault.json")
+			require.NoError(t, os.WriteFile(path, []byte("published"), 0600))
+			store, err := NewAtomicPolicyFile(path)
+			require.NoError(t, err)
+			var calls []string
+			injectAtomicPhase(store, phase, &calls)
+			staged, err := store.StageRaw([]byte("candidate"))
+			assertAtomicFileImage(t, path, []byte("published"), true, 0600)
+			require.NotContains(t, calls, "rename")
+			if phase == "file-sync" {
+				require.ErrorIs(t, err, errAtomicInjected)
+				require.Nil(t, staged)
+				assertNoAtomicTemps(t, dir)
+				return
+			}
+			require.NoError(t, err)
+			if phase == "discard" {
+				require.NoError(t, staged.Discard())
+				require.NoError(t, staged.Discard())
+				state, err := staged.Promote()
+				require.Equal(t, FileUnchanged, state)
+				require.Error(t, err)
+				assertAtomicFileImage(t, path, []byte("published"), true, 0600)
+			} else {
+				state, err := staged.Promote()
+				if phase == "promote" {
+					require.NoError(t, err)
+					require.Equal(t, FileCommitted, state)
+				} else {
+					require.ErrorIs(t, err, errAtomicInjected)
+					require.Equal(t, FileUnknown, state)
+				}
+				stateAgain, errAgain := staged.Promote()
+				require.Equal(t, state, stateAgain)
+				require.Equal(t, err, errAgain)
+				want := "candidate"
+				if phase == "rename-before" {
+					want = "published"
+				}
+				assertAtomicFileImage(t, path, []byte(want), true, 0600)
+			}
+			assertNoAtomicTemps(t, dir)
+		})
+	}
+}
