@@ -86,7 +86,14 @@ func (s *fastSandboxPolicyServer) stageVaultPublicationLocked(ctx context.Contex
 	if s.snapshotExportingLocked(t.subj) {
 		return nil, http.StatusServiceUnavailable, errSubjectExportInProgress
 	}
-	if d.snapshots[t.subj] == nil || d.snapshotFailures[t.subj] || !s.subjectVaultAuthoritativeLocked(t.subj) {
+	entry := s.vaults[t.subj]
+	// A complete v1 mutation can replace a quarantined or rejected v1
+	// file. The admitted candidate still needs its own exact receiver ACK.
+	repair := entry.degraded != "" && entry.fence.Matches(fence) && !entry.vaultStateUnknown &&
+		!entry.vaultStateProtected && !d.promotionFailures[t.subj] && s.vaultFiles != nil
+	published := d.snapshots[t.subj]
+	if d.snapshotFailures[t.subj] || (!repair && (published == nil || !s.subjectVaultAuthoritativeLocked(t.subj))) ||
+		(published == nil && len(d.snapshots) >= fastSandboxRevisionMaxSubjects) {
 		return nil, http.StatusServiceUnavailable, errors.New("published Vault inputs unavailable")
 	}
 	active, err := candidate.ActiveSnapshot(ctx)
@@ -115,11 +122,17 @@ func (s *fastSandboxPolicyServer) stageVaultPublicationLocked(ctx context.Contex
 		if p.beforeExists {
 			data := previous.Data()
 			vf, _, err := credentialvault.DecodeVaultFile(data)
-			if err != nil || vf.Version != credentialvault.VaultFileVersion || vf.Incarnation != fence.RuntimeInstanceID || vf.AttachmentID != fence.AttachmentID || vf.Revision != d.snapshots[t.subj].vaultRevision {
+			var expected int64
+			if repair {
+				expected = entry.fileMeta.revision
+			} else {
+				expected = published.vaultRevision
+			}
+			if err != nil || vf.Version != credentialvault.VaultFileVersion || vf.Incarnation != fence.RuntimeInstanceID || vf.AttachmentID != fence.AttachmentID || vf.Revision != expected {
 				return nil, http.StatusServiceUnavailable, errors.New("published Vault file does not match registration and revision")
 			}
 			p.beforeDigest = sha256.Sum256(data)
-		} else if d.snapshots[t.subj].vaultRevision != 0 {
+		} else if !repair && published.vaultRevision != 0 {
 			return nil, http.StatusServiceUnavailable, errors.New("published Vault file is missing")
 		}
 		if candidate.Exists() {
@@ -236,6 +249,8 @@ func (s *fastSandboxPolicyServer) finishVaultPublication(t *vaultWriteTicket, p 
 				if err == nil {
 					d.snapshots[t.subj] = p.snapshot
 					delete(d.promotionFailures, t.subj)
+					delete(d.unknownVaults, t.subj)
+					s.clearVaultDegradedLocked(t.subj)
 					outcome.ok = true
 					if action == "import" {
 						entry := s.vaults[t.subj]
