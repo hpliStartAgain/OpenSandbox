@@ -343,6 +343,10 @@ Persistent v1 recovery discards orphaned staging files and uses only confirmed p
 
 Acceptance exercises slow validation inside receiver A while B completes a write, lost receipts and caller cancellation, durable promotion crash windows, policy tightening and expansion including live flows, global overlay partial failure, export and seal racing a write, import, and delayed receipt after rebind and address reuse. Include memory-only restart, persistent recovery and admission under queue pressure. Measure queue cost and unrelated-subject latency at increasing subject counts.
 
+#### Paired Actions v1 Vault recovery
+
+The optional Vault authority protocol in [OSEP-0022](./0022-multi-sandbox-egress-control-plane.md#optional-lifecycle-owner-evidence-for-actions-v1) distinguishes initial grants, verified recovery and retirement. The Handler admits empty state when the owner's evidence and local absence agree. An active record requires the exact expected file digest and matching destination fence. Verification failure preserves durable bytes and revokes admission for a previously verified registration. Data-plane readiness still requires the ordinary exact proxy receipt. Template provenance, the external recovery ledger and cross-Pod acceptance require a paired Fastlet.
+
 ### Lifecycle and Revision Semantics
 
 Credential-bound mode uses these states:
