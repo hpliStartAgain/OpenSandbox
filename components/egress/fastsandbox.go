@@ -87,6 +87,7 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	defer closeDrop()
 	nftOptions := fastSandboxNftOptions(upstreamSpec)
 	nftOptions.DropTelemetry = dropRuntime
+	nftOptions.SubjectCutover = interceptionMode.credentialBound && actionsAPIVersion == constants.ActionsAPIVersion && nftOptions.MitmRedirectPort > 0
 	podNft := fastsandboxnft.NewApplier(nil, nftOptions)
 	// Construct the resolver without starting its listener. Seed hostname
 	// containment BEFORE touching the previous generation's kernel table.
@@ -234,6 +235,15 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		} else {
 			log.Infof("upstream proxy: literal endpoint %s:%d (profile-wide sandbox drop)", upstreamSpec.Host, upstreamSpec.Port)
 		}
+	}
+	if nftOptions.SubjectCutover {
+		proxy.SetReplyPermit(func(remote netip.Addr) dnsproxy.ReplyPermit {
+			subj, ok := reg.Resolve(subject.SubjectKey{SourceIP: remote})
+			if !ok {
+				return nil
+			}
+			return podNft.DNSReplyPermit(subj, remote)
+		})
 	}
 	proxy.SetQueryPolicySelector(func(remote netip.Addr) (*dnsproxy.QueryPolicy, string) {
 		s, ok := reg.Resolve(subject.SubjectKey{SourceIP: remote})
