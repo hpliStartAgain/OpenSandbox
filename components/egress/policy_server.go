@@ -109,6 +109,7 @@ func startPolicyServer(
 		liveRevision:      liveRevision,
 		nft:               nft,
 		token:             token,
+		modeReadbackKey:   decodeModeReadbackHex(os.Getenv(constants.EnvModeReadbackKey)),
 		enforcementMode:   enforcementMode,
 		nameserverIPs:     nameserverIPs,
 		policyFile:        strings.TrimSpace(policyFile),
@@ -150,6 +151,7 @@ func startPolicyServer(
 	mux.HandleFunc("/policy", handler.handlePolicy)
 	mux.HandleFunc("/credential-vault", handler.handleCredentialVault)
 	mux.HandleFunc("/credential-vault/", handler.handleCredentialVaultSubresource)
+	mux.HandleFunc("/credential-proxy/interception-mode", handler.handleInterceptionMode)
 	mux.HandleFunc("/healthz", handler.handleHealthz)
 
 	var activeSrv *http.Server
@@ -222,6 +224,7 @@ type policyServer struct {
 	nft               nftApplier
 	server            *http.Server
 	token             string
+	modeReadbackKey   []byte
 	enforcementMode   string
 	nameserverIPs     []netip.Addr
 	policyFile        string     // optional persistence; experimental owner uses atomicPolicyFile
