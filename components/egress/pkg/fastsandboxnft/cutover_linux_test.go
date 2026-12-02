@@ -55,11 +55,27 @@ func TestSubjectCutoverKernelFlows(t *testing.T) {
 	defer cancel()
 	setup := `
 mount -t tmpfs none /run
+mount -t proc proc /proc
+if ! test -e /proc/sys/net/bridge/bridge-nf-call-iptables; then
+	echo 'this fixture requires the br_netfilter kernel module' >&2
+	exit 1
+fi
+sysctl -qw net.bridge.bridge-nf-call-iptables=1
 ip netns add client
 ip netns add peer
 ip link add lan type veth peer name eth0 netns client
 ip link add wan type veth peer name eth0 netns peer
-ip addr add 10.88.0.1/24 dev lan
+ip link add br0 type bridge
+ip link add lanpeer type veth peer name eth1 netns peer
+ip link set lan master br0
+ip link set lanpeer master br0
+ip link set lanpeer up
+ip link set br0 type bridge nf_call_iptables 1
+ip -details link show br0 | grep -q 'nf_call_iptables 1'
+ip link set br0 up
+ip addr add 10.88.0.1/24 dev br0
+ip netns exec peer ip link set eth1 up
+ip netns exec peer ip addr add 10.88.0.4/24 dev eth1
 ip addr add 10.89.0.1/24 dev wan
 ip link set lan up
 ip link set wan up
@@ -70,10 +86,7 @@ ip netns exec client ip route add default via 10.88.0.1
 ip netns exec peer ip link set eth0 up
 ip netns exec peer ip addr add 10.89.0.2/24 dev eth0
 ip netns exec peer ip route add default via 10.89.0.1
-if [ "$(cat /proc/sys/net/ipv4/ip_forward)" != 1 ]; then
-	mount -t proc proc /proc
-	sysctl -qw net.ipv4.ip_forward=1
-fi
+sysctl -qw net.ipv4.ip_forward=1
 nft -f - <<'EOF'
 add table inet test_redirect
 add chain inet test_redirect gateway { type nat hook prerouting priority dstnat; }
@@ -85,7 +98,7 @@ EOF
 	a := NewApplier(nil, Options{SubjectCutover: true, MitmRedirectPort: 18081})
 	s := subject.FromSandboxUID("subject")
 	other := subject.FromSandboxUID("other")
-	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`)
+	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"},{"action":"allow","target":"10.88.0.4"}]}`)
 	require.NoError(t, err)
 	lease := []nftables.ResolvedIP{{Addr: netip.MustParseAddr("10.89.0.2"), TTL: time.Hour}}
 	for st, ip := range map[subject.Subject]string{s: "10.88.0.2", other: "10.88.0.3"} {
@@ -119,8 +132,8 @@ EOF
 	require.Equal(t, "ready", read(listenRemote))
 	_, listenLocal := start("", "listen", "0.0.0.0:18081", "")
 	require.Equal(t, "ready", read(listenLocal))
-	connect := func(source, port string, want string) func(string) {
-		in, sc := start("client", "dial", source, "10.89.0.2:"+port)
+	connectTo := func(source, dst, want string) func(string) {
+		in, sc := start("client", "dial", source, dst)
 		require.Equal(t, want, read(sc))
 		return func(expect string) {
 			_, err := fmt.Fprintln(in, "send")
@@ -128,14 +141,29 @@ EOF
 			require.Equal(t, expect, read(sc))
 		}
 	}
+	connect := func(source, port, want string) func(string) { return connectTo(source, "10.89.0.2:"+port, want) }
+	_, bridgeListener := start("peer", "listen", "10.88.0.4:18080", "")
+	require.Equal(t, "ready", read(bridgeListener))
+	bridged := connectTo("10.88.0.2", "10.88.0.4:18080", "ready")
+	bridged("echo")
 	direct := connect("10.88.0.2", "18080", "ready")
 	redirect := connect("10.88.0.2", "80", "ready")
 	otherDirect := connect("10.88.0.3", "18080", "ready")
 	direct("echo")
 	redirect("echo")
 	otherDirect("echo")
+	// Re-check an already established bridged connection in both directions
+	// against a static allow under br_netfilter. No socket is reopened.
+	retain, err := a.BeginPolicyCutover(ctx, s)
+	require.NoError(t, err)
+	require.NoError(t, a.ApplyPolicyAtCutover(ctx, s, pol, retain))
+	require.NoError(t, a.EndPolicyCutover(ctx, retain))
+	bridged("echo")
+	require.NoError(t, a.AddResolvedIPs(ctx, s, "example.com", lease))
+	direct("echo")
 	gate, err := a.BeginPolicyCutover(ctx, s)
 	require.NoError(t, err)
+	bridged("blocked")
 	direct("blocked")
 	redirect("blocked")
 	otherDirect("echo")
@@ -152,8 +180,9 @@ EOF
 	gateRetry, err := a.BeginPolicyCutover(ctx, s)
 	require.NoError(t, err)
 	require.Same(t, gate, gateRetry)
-	require.NoError(t, a.ApplyPolicy(ctx, s, policy.DefaultDenyPolicy()))
+	require.NoError(t, a.ApplyPolicyAtCutover(ctx, s, policy.DefaultDenyPolicy(), gate))
 	require.NoError(t, a.EndPolicyCutover(ctx, gate))
+	bridged("blocked")
 	direct("blocked")
 	redirect("blocked")
 	otherDirect("echo")

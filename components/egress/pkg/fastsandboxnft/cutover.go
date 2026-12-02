@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 )
 
@@ -108,7 +109,7 @@ func (a *Applier) BeginPolicyCutover(ctx context.Context, s subject.Subject) (*P
 
 // HoldPolicyCutoverForReady preserves deny-first for a registration whose
 // policy is still pending data-plane readiness. Only the lifecycle owner's
-// later ApplyPolicy opens this interval.
+// later scoped apply opens this interval.
 func (a *Applier) HoldPolicyCutoverForReady(gate *PolicyCutover) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -119,11 +120,23 @@ func (a *Applier) HoldPolicyCutoverForReady(gate *PolicyCutover) error {
 	if !ok || inst.gate != gate || !gate.confirmed || inst.pol != nil {
 		return errors.New("deny-first policy cutover changed")
 	}
-	gate.implicit = true
+	inst.gate = &PolicyCutover{subject: gate.subject, implicit: true, confirmed: true}
 	// The explicit gate retired the previous DNS epoch. The gate itself
 	// holds new lookups until the real ready hook successfully applies policy.
 	inst.dns = &dnsEpoch{}
 	a.subjects[gate.subject] = inst
+	return nil
+}
+
+// ReadyPolicyCutover pins the deny-first interval for the lifecycle owner.
+// The caller holds the registration's lifecycle serialization through apply.
+func (a *Applier) ReadyPolicyCutover(s subject.Subject) *PolicyCutover {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	gate := a.subjects[s].gate
+	if gate != nil && gate.implicit {
+		return gate
+	}
 	return nil
 }
 
@@ -137,7 +150,7 @@ func (a *Applier) EndPolicyCutover(ctx context.Context, gate *PolicyCutover) err
 		return errors.New("missing policy cutover")
 	}
 	inst, ok := a.subjects[gate.subject]
-	if !ok || inst.gate != gate || !gate.confirmed || inst.pol == nil {
+	if !ok || inst.gate != gate || gate.implicit || !gate.confirmed || inst.pol == nil {
 		return errors.New("subject policy cutover changed")
 	}
 	var b strings.Builder
@@ -161,6 +174,7 @@ func writeCutoverHeader(b *strings.Builder) {
 	for _, f := range []string{"v4", "v6"} {
 		fmt.Fprintf(b, "add set inet %s cutover_%s { type ip%s_addr; }\n", TableName, f, f)
 		fmt.Fprintf(b, "add map inet %s reviewed_%s { type ip%s_addr : verdict; }\n", TableName, f, f)
+		fmt.Fprintf(b, "add map inet %s forward_review_%s { type ip%s_addr : verdict; }\n", TableName, f, f)
 	}
 	// Before DNAT and after conntrack lookup. Local DNS/MITM replies do
 	// not traverse PREROUTING and need the same checks on OUTPUT.
@@ -179,15 +193,29 @@ func writeCutoverHeader(b *strings.Builder) {
 // reply leg. Restrict local delivery to intercepted TCP. The gateway DNS
 // service has its own policy dispatcher.
 func writeReviewedEstablished(b *strings.Builder, chain, condition string) {
-	for _, f := range []struct{ expr, family string }{{"ip", "v4"}, {"ip6", "v6"}} {
-		fmt.Fprintf(b, "add rule inet %s %s %sct state established,related ct original %s saddr vmap @reviewed_%s\n",
-			TableName, chain, condition, f.expr, f.family)
+	table := "reviewed"
+	if chain == dispatchChain {
+		table = "forward_review"
 	}
+	for _, f := range []struct{ expr, family string }{{"ip", "v4"}, {"ip6", "v6"}} {
+		fmt.Fprintf(b, "add rule inet %s %s %sct state established,related ct original %s saddr vmap @%s_%s\n",
+			TableName, chain, condition, f.expr, table, f.family)
+	}
+}
+
+// FORWARD can drop or return to its bridge hook. An explicit accept from
+// a jumped INPUT verdict chain is only appropriate for local delivery.
+func writeForwardReview(b *strings.Builder, s subject.Subject, pol *policy.NetworkPolicy) {
+	chain := subjectChain(s) + "_review"
+	fmt.Fprintf(b, "add chain inet %s %s\nflush chain inet %s %s\n", TableName, chain, TableName, chain)
+	writeOriginalDestinationRules(b, s, pol, chain, "return")
 }
 
 func writeCutoverMember(b *strings.Builder, s subject.Subject, inst installedSubject) {
 	f := cutoverFamily(inst.att.IP)
 	if inst.reviewEstablished {
+		writeForwardReview(b, s, inst.pol)
+		fmt.Fprintf(b, "add element inet %s forward_review_%s { %s : jump %s_review }\n", TableName, f, inst.att.IP, subjectChain(s))
 		fmt.Fprintf(b, "add element inet %s reviewed_%s { %s : jump %s }\n", TableName, f, inst.att.IP, subjectChainIn(s))
 	}
 	if inst.gate != nil {
@@ -206,6 +234,8 @@ func writeRemoveCutover(b *strings.Builder, s subject.Subject, inst installedSub
 	if inst.reviewEstablished {
 		// The first gate installation itself may have returned an uncertain error.
 		writeCutoverMember(b, s, inst)
+		fmt.Fprintf(b, "delete element inet %s forward_review_%s { %s }\n", TableName, cutoverFamily(inst.att.IP), inst.att.IP)
+		fmt.Fprintf(b, "delete chain inet %s %s_review\n", TableName, subjectChain(s))
 		fmt.Fprintf(b, "delete element inet %s reviewed_%s { %s }\n", TableName, cutoverFamily(inst.att.IP), inst.att.IP)
 		if inst.gate != nil {
 			writeOpenCutover(b, inst.att.IP)
