@@ -32,6 +32,9 @@ func (*AtomicPolicyFile) Snapshot() (*PolicyFileSnapshot, error) {
 func (*AtomicPolicyFile) Save(*NetworkPolicy) (FileMutationState, error) {
 	return FileUnchanged, atomicPolicyPlatformError()
 }
+func (*AtomicPolicyFile) StageRaw([]byte) (StagedFile, error) {
+	return nil, atomicPolicyPlatformError()
+}
 func (*AtomicPolicyFile) SaveRaw([]byte) (FileMutationState, error) {
 	return FileUnchanged, atomicPolicyPlatformError()
 }

@@ -223,6 +223,57 @@ func (s *AtomicPolicyFile) SaveRaw(data []byte) (FileMutationState, error) {
 	})
 }
 
+// StageRaw syncs and validates exact replacement bytes without changing the
+// authoritative path. As with SaveRaw, the caller owns the directory. It must
+// serialize competing writes and recheck its subject fence before promotion.
+func (s *AtomicPolicyFile) StageRaw(data []byte) (StagedFile, error) {
+	dir, err := s.ops.openDir(s.dir)
+	if err != nil {
+		return nil, atomicFileError("validate-directory", err)
+	}
+	current, err := s.ops.snapshot(dir, s.name, s.path)
+	if err != nil {
+		err = atomicFileError("snapshot", err)
+	} else {
+		var name string
+		name, err = s.prepareTemp(dir, data, current)
+		if err == nil {
+			return &stagedAtomicFile{store: s, dir: dir, name: name}, nil
+		}
+	}
+	_, err = s.closeDirectory(dir, FileUnchanged, err)
+	return nil, err
+}
+
+type stagedAtomicFile struct {
+	store     *AtomicPolicyFile
+	dir       *os.File
+	name      string
+	once      sync.Once
+	discarded bool
+	state     FileMutationState
+	err       error
+}
+
+func (f *stagedAtomicFile) Promote() (FileMutationState, error) {
+	f.once.Do(func() {
+		state, err := f.store.publishTemp(f.dir, f.name)
+		f.state, f.err = f.store.closeDirectory(f.dir, state, err)
+	})
+	if f.discarded {
+		return FileUnchanged, errors.Join(atomicFileError("promote", errors.New("staged file discarded")), f.err)
+	}
+	return f.state, f.err
+}
+
+func (f *stagedAtomicFile) Discard() error {
+	f.once.Do(func() {
+		f.discarded = true
+		_, f.err = f.store.closeDirectory(f.dir, FileUnchanged, f.store.removeTemp(f.dir, f.name))
+	})
+	return f.err
+}
+
 // SaveRawNonDurable publishes exact bytes by rename without any durability
 // barrier: no temporary-file sync, no security/IMA finalize, no directory
 // sync. The three-state classification still describes the namespace effect
@@ -359,21 +410,32 @@ func (s *AtomicPolicyFile) withDirectory(fn func(*os.File) (FileMutationState, e
 	if err != nil {
 		return FileUnchanged, atomicFileError("validate-directory", err)
 	}
-	defer func() {
-		if closeErr := s.ops.closeDir(dir); closeErr != nil {
-			if state == FileCommitted {
-				state = FileUnknown
-			}
-			err = errors.Join(err, atomicFileError("directory-close", closeErr))
-		}
-	}()
+	defer func() { state, err = s.closeDirectory(dir, state, err) }()
 	return fn(dir)
 }
 
-func (s *AtomicPolicyFile) replace(dir *os.File, data []byte, metadata *PolicyFileSnapshot) (state FileMutationState, err error) {
+func (s *AtomicPolicyFile) closeDirectory(dir *os.File, state FileMutationState, err error) (FileMutationState, error) {
+	if closeErr := s.ops.closeDir(dir); closeErr != nil {
+		if state == FileCommitted {
+			state = FileUnknown
+		}
+		err = errors.Join(err, atomicFileError("directory-close", closeErr))
+	}
+	return state, err
+}
+
+func (s *AtomicPolicyFile) replace(dir *os.File, data []byte, metadata *PolicyFileSnapshot) (FileMutationState, error) {
+	name, err := s.prepareTemp(dir, data, metadata)
+	if err != nil {
+		return FileUnchanged, err
+	}
+	return s.publishTemp(dir, name)
+}
+
+func (s *AtomicPolicyFile) prepareTemp(dir *os.File, data []byte, metadata *PolicyFileSnapshot) (name string, err error) {
 	temp, err := s.ops.create(dir)
 	if err != nil {
-		return FileUnchanged, atomicFileError("create", err)
+		return "", atomicFileError("create", err)
 	}
 	tempName := temp.Name()
 	closed := false
@@ -383,9 +445,9 @@ func (s *AtomicPolicyFile) replace(dir *os.File, data []byte, metadata *PolicyFi
 				err = errors.Join(err, atomicFileError("temporary-close", closeErr))
 			}
 		}
-		if tempName != "" {
-			if removeErr := s.ops.remove(dir, tempName); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
-				err = errors.Join(err, atomicFileError("temporary-cleanup", removeErr))
+		if err != nil {
+			if cleanupErr := s.removeTemp(dir, tempName); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
 			}
 		}
 	}()
@@ -393,43 +455,57 @@ func (s *AtomicPolicyFile) replace(dir *os.File, data []byte, metadata *PolicyFi
 		if writeErr == nil {
 			writeErr = io.ErrShortWrite
 		}
-		return FileUnchanged, atomicFileError("write", writeErr)
+		return "", atomicFileError("write", writeErr)
 	}
 	mode := fs.FileMode(0o600)
 	if metadata.exists {
 		// Chown can clear set-id bits, so apply mode after ownership.
 		if err := temp.Chown(metadata.uid, metadata.gid); err != nil {
-			return FileUnchanged, atomicFileError("ownership", err)
+			return "", atomicFileError("ownership", err)
 		}
 		mode = metadata.mode
 	}
 	if err := temp.Chmod(mode); err != nil {
-		return FileUnchanged, atomicFileError("mode", err)
+		return "", atomicFileError("mode", err)
 	}
 	if err := temp.Sync(); err != nil {
-		return FileUnchanged, atomicFileError("file-sync", err)
+		return "", atomicFileError("file-sync", err)
 	}
 	var expected unix.Stat_t
 	if err := unix.Fstat(int(temp.Fd()), &expected); err != nil {
-		return FileUnchanged, atomicFileError("temporary-identity", err)
+		return "", atomicFileError("temporary-identity", err)
 	}
 	closed = true
 	if err := temp.Close(); err != nil {
-		return FileUnchanged, atomicFileError("file-close", err)
+		return "", atomicFileError("file-close", err)
 	}
 	// IMA may regenerate a digest on last close-for-write. Reopen the same
 	// inode read-only, inspect final kernel-managed metadata and fsync again
 	// before publication. This never copies old signatures or security labels.
 	if err := s.finalizePolicyTemp(dir, tempName, expected, metadata); err != nil {
-		return FileUnchanged, err
+		return "", err
 	}
+	return tempName, nil
+}
+
+func (s *AtomicPolicyFile) removeTemp(dir *os.File, name string) error {
+	if err := s.ops.remove(dir, name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return atomicFileError("temporary-cleanup", err)
+	}
+	return nil
+}
+
+func (s *AtomicPolicyFile) publishTemp(dir *os.File, tempName string) (FileMutationState, error) {
 	// From the first publication attempt onward an error is never classified as
 	// unchanged. In particular, remote filesystems can report a failed rename
 	// after the server has already committed it.
 	if err := s.ops.rename(dir, tempName, s.name); err != nil {
-		return FileUnknown, atomicFileError("rename", err)
+		err = atomicFileError("rename", err)
+		if cleanupErr := s.removeTemp(dir, tempName); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
+		return FileUnknown, err
 	}
-	tempName = ""
 	if err := s.ops.syncDir(dir); err != nil {
 		return FileUnknown, atomicFileError("directory-sync", err)
 	}
