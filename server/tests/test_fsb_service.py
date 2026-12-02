@@ -1524,10 +1524,10 @@ def test_mixed_list_globally_filters_sorts_and_pages(persisted_fsb, monkeypatch)
     assert first["pagination"]["hasNextPage"] is True
     assert second["pagination"]["hasNextPage"] is False
 
-    legacy.get_sandbox.return_value = base.model_copy(update={"id": "legacy-new"})
+    legacy.get_sandbox_detail.return_value = (base.model_copy(update={"id": "legacy-new"}), None)
     assert client.get("/v1/sandboxes/legacy-new").status_code == 200
     assert client.get("/v1/sandboxes/fsb-missing").status_code == 404
-    legacy.get_sandbox.assert_called_once_with("legacy-new")
+    legacy.get_sandbox_detail.assert_called_once_with("legacy-new")
 
 
 @pytest.mark.parametrize(
