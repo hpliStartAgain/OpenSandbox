@@ -28,6 +28,7 @@ type vaultWriteTicket struct {
 	subj                    subject.Subject
 	epoch                   *fastSandboxSubjectEpoch
 	registration, authority uint64
+	publication             *vaultPublication
 	next                    *vaultWriteTicket
 	turn                    chan struct{}
 	cancelled               chan struct{}
@@ -75,7 +76,7 @@ func (s *fastSandboxPolicyServer) admitVaultWrite(ctx context.Context, subj subj
 		s.mu.Unlock()
 		return nil, 0
 	}
-	if current, ok := d.fences[subj]; !ok || !current.Matches(fence) || d.registrations[subj] == 0 || d.current == nil || d.current.ctx.Err() != nil {
+	if current, ok := d.fences[subj]; d.promotionFailures[subj] || !ok || !current.Matches(fence) || d.registrations[subj] == 0 || d.current == nil || d.current.ctx.Err() != nil {
 		s.mu.Unlock()
 		return nil, http.StatusServiceUnavailable
 	}
@@ -115,35 +116,4 @@ func (s *fastSandboxPolicyServer) admitVaultWrite(ctx context.Context, subj subj
 		return nil, http.StatusServiceUnavailable
 	}
 	return t, 0
-}
-
-// The receiver owns reconciliation after the request stops waiting. Settle
-// the active ticket and grant its successor before any HTTP response write.
-func (s *fastSandboxPolicyServer) waitVaultTicket(ctx context.Context, t *vaultWriteTicket, intent fastSandboxSubjectIntent) bool {
-	result := make(chan bool, 1)
-	d := s.subjectDrain
-	go func() {
-		var ok bool
-		if intent.snapshot != nil && intent.epoch == t.epoch {
-			select {
-			case ok = <-intent.writeACK:
-			case <-t.epoch.ctx.Done():
-			case <-t.cancelled:
-			case <-d.done:
-			}
-		}
-		s.mu.Lock()
-		ok = ok && d.ownsVaultWrite(t) && d.snapshots[t.subj] == intent.snapshot && s.subjectSnapshotAcknowledgedLocked(t.subj, intent.fence)
-		d.releaseVaultWrite(t)
-		s.mu.Unlock()
-		result <- ok
-	}()
-	wait, cancel := context.WithTimeout(ctx, subjectLifecycleDeadline)
-	defer cancel()
-	select {
-	case ok := <-result:
-		return ok
-	case <-wait.Done():
-		return false
-	}
 }

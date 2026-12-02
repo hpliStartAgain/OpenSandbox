@@ -224,6 +224,11 @@ func (s *fastSandboxPolicyServer) handlePolicyRelayWrite(w http.ResponseWriter, 
 		http.Error(w, "unknown subject", http.StatusNotFound)
 		return
 	}
+	if err := s.checkSnapshotMutationLocked(subj); err != nil {
+		s.mu.Unlock()
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	entry := s.policies[subj]
 	if entry != nil && entry.sealed {
 		s.mu.Unlock()

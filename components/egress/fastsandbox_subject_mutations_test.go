@@ -241,6 +241,24 @@ func TestFastSandboxCredentialBoundVaultWriteACK(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("Vault delete did not return after the receiver answered")
 			}
+			if tc.rejected && !tc.strict {
+				rec := doVault(t, s, http.MethodGet, uid, "", "")
+				require.Equal(t, 200, rec.Code)
+				var state relayVaultRevision
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &state))
+				require.EqualValues(t, 1, state.Revision)
+				subj := subject.FromSandboxUID(uid)
+				file, err := s.vaultFiles.storeFor(subj)
+				require.NoError(t, err)
+				image, err := file.Snapshot()
+				require.NoError(t, err)
+				require.True(t, image.Exists())
+				s.mu.Lock()
+				ready := s.subjectSnapshotAcknowledgedLocked(subj, s.subjFence[subj])
+				s.mu.Unlock()
+				require.True(t, ready, "rejected Prepare retains the installed revision")
+			}
+
 			if !tc.rejected {
 				s.mu.Lock()
 				ack := s.subjectDrain.acked[subject.FromSandboxUID(uid)]
@@ -248,6 +266,200 @@ func TestFastSandboxCredentialBoundVaultWriteACK(t *testing.T) {
 				require.Greater(t, ack.identity.DecisionEpoch, before.DecisionEpoch)
 				require.Zero(t, ack.identity.VaultRevision)
 			}
+		})
+	}
+}
+
+func TestFastSandboxCredentialBoundVaultStagedPublication(t *testing.T) {
+	s, _, _ := fastSandboxTestServer(t)
+	mutationPersistence(t, s)
+	o := subjectTestOwner(t)
+	launch, configs := subjectAddonLauncher(t, o)
+	_, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+	require.NoError(t, err)
+	h := (*configs)[0].SubjectRevisionIPC
+	fault, proxy := startSnapshotFaultForUID(t, h, testUID, "internal_error", "vault-publication")
+	proxy.TLSAdmission = true
+	client, err := revision.NewSubjectLifecycleClient(proxy.SocketPath, proxy.SessionToken, proxy.ControlGeneration)
+	require.NoError(t, err)
+	readinessDrain(t, s)
+	s.publishSubjectClient(client, proxy)
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA)
+	subj := subject.FromSandboxUID(testUID)
+	file, err := s.vaultFiles.storeFor(subj)
+	require.NoError(t, err)
+	exists := func() bool {
+		image, err := file.Snapshot()
+		require.NoError(t, err)
+		return image.Exists()
+	}
+	wait := func(ch <-chan struct{}) {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Vault write did not reach IPC boundary")
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	request := httptest.NewRequest(http.MethodPost, constants.VaultRelayPathPrefix+testUID, strings.NewReader(vaultCredential())).WithContext(ctx)
+	done := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		s.handleVaultRelay(w, request)
+		done <- w.Code
+	}()
+	wait(fault.retryReached)
+	require.Equal(t, 404, doVault(t, s, http.MethodGet, testUID, "", "").Code)
+	require.False(t, exists())
+	staged, err := filepath.Glob(filepath.Join(s.vaultFiles.dir, policy.AtomicTempPrefix+"*"+policy.AtomicTempSuffix))
+	require.NoError(t, err)
+	require.Len(t, staged, 1)
+	info, err := os.Stat(staged[0])
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0600), info.Mode().Perm())
+	close(fault.retryRelease)
+	wait(fault.reached) // receiver committed; the reply is lost and readback is held
+	require.Equal(t, 503, doVault(t, s, http.MethodGet, testUID, "", "").Code)
+	require.False(t, exists())
+	s.mu.Lock()
+	ready := s.subjectSnapshotAcknowledgedLocked(subj, s.subjFence[subj])
+	s.mu.Unlock()
+	require.False(t, ready)
+	cancel()
+	require.Equal(t, 503, <-done)
+	close(fault.release)
+	require.Eventually(t, func() bool {
+		return doVault(t, s, http.MethodGet, testUID, "", "").Code == 200
+	}, 5*time.Second, time.Millisecond*10)
+	require.True(t, exists())
+	require.NoFileExists(t, staged[0])
+	require.EqualValues(t, 1, checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA).VaultRevision)
+	require.Equal(t, 204, doVault(t, s, http.MethodDelete, testUID, "", "").Code)
+	require.False(t, exists())
+	require.Equal(t, 404, doVault(t, s, http.MethodDelete, testUID, "", "").Code)
+}
+
+func TestFastSandboxCredentialBoundVaultRepairsQuarantinedV1File(t *testing.T) {
+	s, _, _ := fastSandboxTestServer(t)
+	mutationPersistence(t, s)
+	path := filepath.Join(s.vaultFiles.dir, testUID+".json")
+	require.NoError(t, os.WriteFile(path, []byte("{corrupt"), 0600))
+	h := attachMutationReceiver(t, s)
+	s.mu.Lock()
+	s.subjectDrain.tlsAdmission = true
+	s.mu.Unlock()
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	require.Contains(t, mustStatus(t, s).DegradedVaults, testUID)
+	require.NoFileExists(t, path)
+	response := doVault(t, s, http.MethodPost, testUID, vaultCredential(), testFenceR)
+	require.Equal(t, http.StatusCreated, response.Code, response.Body.String())
+	require.EqualValues(t, 1, checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA).VaultRevision)
+	require.NotContains(t, mustStatus(t, s).DegradedVaults, testUID)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	vault, _, err := credentialvault.DecodeVaultFile(data)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, vault.Revision)
+	require.Equal(t, testFenceR, vault.Incarnation)
+}
+
+func TestFastSandboxCredentialBoundVaultRepairsRetainedRevision(t *testing.T) {
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			s, _, _ := fastSandboxTestServer(t)
+			mutationPersistence(t, s)
+			var body credentialvault.VaultFileBody
+			require.NoError(t, json.Unmarshal([]byte(strings.ReplaceAll(vaultCredential(), "api.example.com", "old.example.com")), &body))
+			data, err := credentialvault.EncodeVaultFile(testFenceR, testFenceA, 8, body)
+			require.NoError(t, err)
+			path := filepath.Join(s.vaultFiles.dir, testUID+".json")
+			require.NoError(t, os.WriteFile(path, data, 0600))
+			h := attachMutationReceiver(t, s)
+			s.mu.Lock()
+			s.subjectDrain.tlsAdmission = true
+			s.mu.Unlock()
+			require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+			require.Contains(t, mustStatus(t, s).DegradedVaults, testUID)
+			require.Equal(t, 409, doVault(t, s, http.MethodPost, testUID, vaultCredential(), testFenceR).Code)
+			put := func(rev string) string {
+				return strings.TrimSuffix(vaultPut(rev), "}") + `,"callerSuppliedExpectedRevision":true}`
+			}
+			require.Equal(t, 412, doVault(t, s, http.MethodPut, testUID, put("7"), testFenceR).Code)
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, data, got)
+			if method == http.MethodDelete {
+				require.Equal(t, 204, doVault(t, s, method, testUID, "", testFenceR).Code)
+				require.NoFileExists(t, path)
+				require.EqualValues(t, 0, checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA).VaultRevision)
+			} else {
+				result := doVault(t, s, method, testUID, put("8"), testFenceR)
+				require.Equal(t, 200, result.Code, result.Body.String())
+				require.EqualValues(t, 9, checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA).VaultRevision)
+				got, err = os.ReadFile(path)
+				require.NoError(t, err)
+				repaired, _, err := credentialvault.DecodeVaultFile(got)
+				require.NoError(t, err)
+				require.EqualValues(t, 9, repaired.Revision)
+			}
+			require.NotContains(t, mustStatus(t, s).DegradedVaults, testUID)
+		})
+	}
+}
+
+type uncertainVaultDelete struct {
+	*policy.AtomicPolicyFile
+	allowSync bool
+}
+
+func (f *uncertainVaultDelete) Delete() (policy.FileMutationState, error) {
+	if _, err := f.AtomicPolicyFile.Delete(); err != nil {
+		return policy.FileUnknown, err
+	}
+	return policy.FileUnknown, errors.New("injected directory sync failure")
+}
+
+func (f *uncertainVaultDelete) Restore(image *policy.PolicyFileSnapshot) (policy.FileMutationState, error) {
+	if !f.allowSync {
+		return policy.FileUnknown, errors.New("injected persistent sync failure")
+	}
+	return f.AtomicPolicyFile.Restore(image)
+}
+
+func TestFastSandboxCredentialBoundVaultUncertainPromotion(t *testing.T) {
+	for _, allowSync := range []bool{true, false} {
+		t.Run(fmt.Sprintf("recover-%t", allowSync), func(t *testing.T) {
+			s, _, _ := fastSandboxTestServer(t)
+			mutationPersistence(t, s)
+			s.vaultFiles.newFile = func(path string) (vaultFileStore, error) {
+				file, err := policy.NewAtomicPolicyFile(path)
+				return &uncertainVaultDelete{file, allowSync}, err
+			}
+			readinessDrain(t, s)
+			h := readinessReceiver(t, s)
+			s.mu.Lock()
+			s.subjectDrain.tlsAdmission = true
+			s.mu.Unlock()
+			require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+			checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA)
+			require.Equal(t, 201, doVault(t, s, http.MethodPost, testUID, vaultCredential(), "").Code)
+			result := doVault(t, s, http.MethodDelete, testUID, "", "")
+			if allowSync {
+				require.Equal(t, 204, result.Code)
+				require.Equal(t, 404, doVault(t, s, http.MethodGet, testUID, "", "").Code)
+				return
+			}
+			require.Equal(t, 503, result.Code)
+			require.Contains(t, s.subjectLifecycleDegraded(), "vault_promotion_unconfirmed")
+			readinessReceiver(t, s)
+			require.Equal(t, 503, doVault(t, s, http.MethodGet, testUID, "", "").Code)
+			require.Equal(t, 503, doVault(t, s, http.MethodPost, testUID, vaultCredential(), "").Code)
+			s.mu.Lock()
+			queued := s.subjectDrain.queue.installs[subject.FromSandboxUID(testUID)]
+			s.mu.Unlock()
+			require.Nil(t, queued)
 		})
 	}
 }

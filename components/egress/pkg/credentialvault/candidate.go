@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"sync"
 
@@ -90,17 +91,39 @@ func (v *Store) PreparePatch(req MutationRequest, pol *policy.NetworkPolicy) (*M
 func (v *Store) PrepareReplace(req ReplaceRequest, pol *policy.NetworkPolicy) (*MutationCandidate, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
+	return v.prepareReplaceLocked(req, pol, v.revision, v.exists)
+}
+
+// PrepareRetainedMutation prepares a whole-file repair after a v1 file could
+// be decoded but its contents failed policy validation. The caller must verify
+// the durable revision and fence before publication. A nil replacement deletes it.
+func (v *Store) PrepareRetainedMutation(revision int64, req *ReplaceRequest, pol *policy.NetworkPolicy) (*MutationCandidate, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if revision <= 0 || (v.exists && v.revision != revision) {
+		return nil, ErrRevisionConflict
+	}
+	if req == nil {
+		return v.prepareDeleteLocked(), nil
+	}
+	return v.prepareReplaceLocked(*req, pol, revision, true)
+}
+
+func (v *Store) prepareReplaceLocked(req ReplaceRequest, pol *policy.NetworkPolicy, revision int64, exists bool) (*MutationCandidate, error) {
 	expected, err := req.precondition()
 	if err != nil {
 		return nil, err
 	}
-	created := !v.exists
-	if expected != nil && (created || *expected != v.revision) {
-		return nil, fmt.Errorf("%w: expectedRevision %d does not match current revision %d", ErrRevisionConflict, *expected, v.revision)
+	created := !exists
+	if expected != nil && (created || *expected != revision) {
+		return nil, fmt.Errorf("%w: expectedRevision %d does not match current revision %d", ErrRevisionConflict, *expected, revision)
 	}
 	next := int64(1)
 	if !created {
-		next = v.revision + 1
+		if revision == math.MaxInt64 {
+			return nil, ErrRevisionConflict
+		}
+		next = revision + 1
 	}
 	credentials, bindings, err := v.buildCreate(req.CreateRequest, pol, next)
 	if err != nil {
@@ -118,9 +141,13 @@ func (v *Store) PrepareDelete() (*MutationCandidate, error) {
 	if !v.exists {
 		return nil, ErrNotFound
 	}
+	return v.prepareDeleteLocked(), nil
+}
+
+func (v *Store) prepareDeleteLocked() *MutationCandidate {
 	candidate := v.newCandidate(false, 0, make(map[string]record), make(map[string]Binding))
 	candidate.snapshot = &ActiveSnapshot{}
-	return candidate, nil
+	return candidate
 }
 
 func (v *Store) newCandidate(

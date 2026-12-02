@@ -724,6 +724,10 @@ func (s *fastSandboxPolicyServer) applyLifecycleHook(env *actionhandler.Envelope
 		// a stale Hook must never activate the successor.
 		s.mu.Lock()
 		stale := !s.fenceMatchesLocked(subj, fence)
+		if !stale && s.vaultPublicationBusyLocked(subj) {
+			s.mu.Unlock()
+			return http.StatusServiceUnavailable, errVaultPublicationPending
+		}
 		pol := s.pendingPolicies[subj]
 		acknowledged := s.subjectSnapshotAcknowledgedLocked(subj, fence)
 		var checkedEpoch *fastSandboxSubjectEpoch

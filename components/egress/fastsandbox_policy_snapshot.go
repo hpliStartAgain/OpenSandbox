@@ -79,10 +79,20 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 	s.policyCommitMu.Lock()
 	s.mu.Lock()
 	snap, status, err := s.policyExportSourceImageLocked(subj, fence, regFence, registered)
+	var registration uint64
+	if err == nil {
+		registration, err = s.reserveSnapshotExportLocked(subj)
+		if err != nil {
+			status = http.StatusServiceUnavailable
+		}
+	}
 	s.mu.Unlock()
 	s.policyCommitMu.Unlock()
 	if err != nil {
 		return status, err
+	}
+	if registration != 0 {
+		defer s.releaseSnapshotExport(subj, registration)
 	}
 
 	// Phase 2: no lock held across the driver-owned write. A relay commit
@@ -109,6 +119,9 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 	defer s.policyCommitMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if registration != 0 && s.subjectDrain.registrations[subj] != registration {
+		return http.StatusConflict, errors.New("subject registration changed during snapshot export")
+	}
 	live, status, err := s.policyExportSourceImageLocked(subj, fence, regFence, registered)
 	if err != nil {
 		return status, err
@@ -165,6 +178,9 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 func (s *fastSandboxPolicyServer) policyExportSourceImageLocked(subj subject.Subject, fence subject.Fencing, regFence subject.Fencing, registered bool) (*policy.PolicyFileSnapshot, int, error) {
 	if s.subjectRebindingLocked(subj) {
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress")
+	}
+	if s.vaultPublicationBusyLocked(subj) {
+		return nil, http.StatusServiceUnavailable, errVaultPublicationPending
 	}
 	if !registered {
 		return nil, http.StatusNotFound, fmt.Errorf("policy export for unknown subject %s", subj)
@@ -268,6 +284,10 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope)
 	if s.subjectRebindingLocked(subj) {
 		s.mu.Unlock()
 		return http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress")
+	}
+	if err := s.checkSnapshotMutationLocked(subj); err != nil {
+		s.mu.Unlock()
+		return http.StatusServiceUnavailable, err
 	}
 	// The latch freezes every policy file mutation; only a restart
 	// reconciles (relay-write parity).

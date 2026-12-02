@@ -25,13 +25,12 @@
 // keeping last-good. Shares the per-subject store with the mitm addon's
 // active-vault socket.
 //
-// With persistence enabled (OSEP-0022 stage 2) every write runs the commit
-// protocol — persist → apply → ack — so the ack means durable AND applied
-// (see fastsandbox_vault_persist.go). Credential-bound mode also waits for the
-// proxy to confirm installation before replying with success.
+// Actions v1 credential-bound writes stage the Vault, confirm the exact proxy
+// installation, then publish the durable file and in-memory revision.
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -145,13 +144,9 @@ func (req relayVaultReplace) hasCallerRevision() bool {
 // go through it) by dribbling bytes — the listener read timeouts are the
 // second line of defense.
 //
-// The rest of the mutation holds s.mu, serializing per-subject writers and
-// fencing rebind/terminal purges. Validation runs on a prepared candidate
-// before any durable effect: a rejected request never touches memory or file
-// (last-good kept, never half-open). With persistence enabled the protocol is
-// persist → apply → ack, so acked ⇒ durable and applied. Persistence
-// failures answer only the retryable classification (500, or 503 while
-// latched); detailed I/O errors stay in the log — they carry host paths.
+// Validation and staging run under the mutation locks. A v1 credential-bound
+// transaction waits for the receiver outside them and checks its registration
+// again before publishing. Transport and persistence errors omit host paths.
 func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r *http.Request, subj subject.Subject) func() {
 	var (
 		createReq  credentialvault.CreateRequest
@@ -237,16 +232,16 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				http.Error(w, "subject vault is sealed (paused); the bundle copy is already taken", http.StatusConflict)
 			}
 		}
-		if entry, ok := s.vaults[subj]; ok {
-			if entry.vaultStateUnknown {
-				return func() { http.Error(w, "vault state is unknown; refusing mutation", http.StatusServiceUnavailable) }
-			}
-			if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
-				return func() {
-					http.Error(w, "v2 vault state is read-only until lineage-aware writes are supported", http.StatusConflict)
-				}
+		entry := s.vaults[subj]
+		if entry.vaultStateUnknown {
+			return func() { http.Error(w, "vault state is unknown; refusing mutation", http.StatusServiceUnavailable) }
+		}
+		if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
+			return func() {
+				http.Error(w, "v2 vault state is read-only until lineage-aware writes are supported", http.StatusConflict)
 			}
 		}
+		retained := ticket != nil && entry.degraded != "" && !entry.vaultStateProtected && entry.fileMeta.version == credentialvault.VaultFileVersion && entry.fileMeta.revision > 0
 		pol := effective
 
 		var (
@@ -256,6 +251,9 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		)
 		switch r.Method {
 		case http.MethodPost:
+			if retained {
+				return func() { writeVaultRelayError(w, credentialvault.ErrExists) }
+			}
 			candidate, err = store.PrepareCreate(createReq, pol)
 		case http.MethodPut:
 			if s.patchRequiresRevisionLocked() && !replaceReq.hasCallerRevision() {
@@ -263,16 +261,45 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 					http.Error(w, "credential-bound PATCH requires caller-supplied expectedRevision", http.StatusBadRequest)
 				}
 			}
-			candidate, err = store.PrepareReplace(replaceReq.ReplaceRequest, pol)
+			if retained {
+				candidate, err = store.PrepareRetainedMutation(entry.fileMeta.revision, &replaceReq.ReplaceRequest, pol)
+			} else {
+				candidate, err = store.PrepareReplace(replaceReq.ReplaceRequest, pol)
+			}
 			created = candidate.Created()
 		case http.MethodDelete:
-			candidate, err = store.PrepareDelete()
+			if retained {
+				candidate, err = store.PrepareRetainedMutation(entry.fileMeta.revision, nil, pol)
+			} else {
+				candidate, err = store.PrepareDelete()
+			}
 			if errors.Is(err, credentialvault.ErrNotFound) {
 				return s.vaultDeleteNotFoundResponseLocked(w, subj, fence)
 			}
 		}
 		if err != nil {
 			return func() { writeVaultRelayError(w, err) }
+		}
+		if ticket != nil {
+			wait, code, err := s.stageVaultPublicationLocked(r.Context(), ticket, fence, store, candidate, r.Method, created)
+			if err != nil {
+				candidate.Discard()
+				return func() { http.Error(w, err.Error(), code) }
+			}
+			transferred = true
+			return func() {
+				ctx, cancel := context.WithTimeout(r.Context(), subjectLifecycleDeadline)
+				defer cancel()
+				select {
+				case outcome := <-wait:
+					if outcome.ok {
+						writeVaultRelayWriteResponse(w, r, outcome.state, created)
+						return
+					}
+				case <-ctx.Done():
+				}
+				http.Error(w, vaultProxyInstallationNotConfirmed, http.StatusServiceUnavailable)
+			}
 		}
 		defer candidate.Discard()
 
@@ -291,8 +318,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				return func() { writeVaultRelayError(w, commitErr) }
 			}
 			logVaultCommitted(subj, vaultMutationAction(r.Method, created), state, 0)
-			transferred = true
-			return s.vaultWriteResponseLocked(w, r, subj, fence, ticket, func() { writeVaultRelayWriteResponse(w, r, state, created) })
+			return s.vaultWriteResponseLocked(w, r, subj, fence, func() { writeVaultRelayWriteResponse(w, r, state, created) })
 		}
 
 		// Persistence enabled: encode the candidate — stamped with the owning
@@ -340,18 +366,16 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		}
 		if r.Method == http.MethodDelete {
 			logVaultCommitted(subj, "delete", credentialvault.State{}, 0)
-			transferred = true
-			return s.vaultWriteResponseLocked(w, r, subj, fence, ticket, func() { w.WriteHeader(http.StatusNoContent) })
+			return s.vaultWriteResponseLocked(w, r, subj, fence, func() { w.WriteHeader(http.StatusNoContent) })
 		}
 		logVaultCommitted(subj, vaultMutationAction(r.Method, created), state, 0)
-		transferred = true
-		return s.vaultWriteResponseLocked(w, r, subj, fence, ticket, func() { writeVaultRelayWriteResponse(w, r, state, created) })
+		return s.vaultWriteResponseLocked(w, r, subj, fence, func() { writeVaultRelayWriteResponse(w, r, state, created) })
 	}()
 }
 
 // Capture the exact install while publishing the local mutation. Only the
 // response callback waits, after releasing the commit locks.
-func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter, r *http.Request, subj subject.Subject, fence subject.Fencing, ticket *vaultWriteTicket, success func()) func() {
+func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter, r *http.Request, subj subject.Subject, fence subject.Fencing, success func()) func() {
 	d := s.subjectDrain
 	if d == nil || !d.tlsAdmission {
 		s.recordSubjectSnapshotLocked(subj, fence)
@@ -359,13 +383,7 @@ func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter
 	}
 	intent := s.enqueueSubjectSnapshotLocked(subj, fence, make(chan bool, 1))
 	return func() {
-		var confirmed bool
-		if ticket != nil {
-			confirmed = s.waitVaultTicket(r.Context(), ticket, intent)
-		} else {
-			confirmed = s.awaitVaultWriteACK(r.Context(), intent)
-		}
-		if confirmed {
+		if s.awaitVaultWriteACK(r.Context(), intent) {
 			success()
 			return
 		}
@@ -511,6 +529,9 @@ func (s *fastSandboxPolicyServer) readRelayVault(r *http.Request, subj subject.S
 	}
 	if inc := strings.TrimSpace(r.Header.Get(constants.EgressVaultIncarnationHeader)); inc != "" && inc != fence.RuntimeInstanceID {
 		return relayVaultRevision{}, http.StatusPreconditionFailed, "expectedIncarnation mismatch", nil
+	}
+	if s.vaultPublicationUnreadableLocked(subj) {
+		return relayVaultRevision{}, http.StatusServiceUnavailable, "Vault publication is being confirmed", nil
 	}
 	if s.vaultSealedLocked(subj) {
 		return relayVaultRevision{}, http.StatusConflict, "subject vault is sealed (paused); the bundle copy is already taken", nil
