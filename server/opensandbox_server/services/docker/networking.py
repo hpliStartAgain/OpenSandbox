@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -49,6 +50,13 @@ from opensandbox_server.services.docker.port_allocator import (
 from opensandbox_server.services.endpoint_auth import (
     build_egress_auth_headers,
     merge_endpoint_headers,
+)
+from opensandbox_server.services.interception_mode import (
+    MODE_ENTRYPOINT,
+    MODE_KEY_ENV,
+    ModeReadbackTarget,
+    new_mode_readback_key,
+    read_interception_mode,
 )
 from opensandbox_server.services.helpers import (
     forward_mode_egress_env,
@@ -573,7 +581,13 @@ class DockerNetworkingMixin:
             sidecar_env.append(f"{key}={value}")
         for key, value in forward_mode_egress_env(self.app_config.egress).items():
             sidecar_env.append(f"{key}={value}")
+        bound_mode = (
+            credential_proxy_enabled
+            and self.app_config.egress.credential_proxy_interception_mode == "credential-bound"
+        )
+        mode_key = new_mode_readback_key() if credential_proxy_enabled else None
         if credential_proxy_enabled:
+            sidecar_env.append(f"{MODE_KEY_ENV}={mode_key}")
             sidecar_env.append(f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true")
 
         if extra_env:
@@ -631,6 +645,7 @@ class DockerNetworkingMixin:
                 with self._docker_operation("create egress sidecar", sandbox_id):
                     sidecar_resp = self.docker_client.api.create_container(
                         image=egress_image,
+                        **({"entrypoint": [MODE_ENTRYPOINT]} if bound_mode else {}),
                         name=sidecar_name,
                         host_config=sidecar_host_config,
                         labels=sidecar_labels,
@@ -653,6 +668,7 @@ class DockerNetworkingMixin:
                 with self._docker_operation("create egress sidecar", sandbox_id):
                     sidecar_resp = self.docker_client.api.create_container(
                         image=egress_image,
+                        **({"entrypoint": [MODE_ENTRYPOINT]} if bound_mode else {}),
                         name=sidecar_name,
                         host_config=sidecar_host_config,
                         labels=sidecar_labels,
@@ -674,7 +690,19 @@ class DockerNetworkingMixin:
             sidecar_container = self.docker_client.containers.get(sidecar_container_id)
             with self._docker_operation("start egress sidecar", sandbox_id):
                 sidecar_container.start()
-            if egress_api_host_port is not None:
+            if bound_mode:
+                host = self._resolve_proxy_host()
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                if egress_api_host_port is None or not mode_key:
+                    raise ValueError("credential-bound startup requires the published egress management port")
+                target = ModeReadbackTarget(f"{host}:{egress_api_host_port}", mode_key)
+                deadline = time.monotonic() + self.app_config.egress.readiness_timeout_seconds
+                while asyncio.run(read_interception_mode(target)) is None:
+                    if time.monotonic() >= deadline:
+                        raise ValueError("egress sidecar did not confirm credential-bound interception before startup")
+                    time.sleep(0.1)
+            elif egress_api_host_port is not None:
                 self._wait_for_egress_sidecar_ready(
                     sandbox_id,
                     egress_api_host_port,

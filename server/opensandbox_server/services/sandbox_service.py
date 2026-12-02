@@ -30,6 +30,7 @@ from opensandbox_server.api.schema import (
     RenewSandboxExpirationResponse,
     Sandbox,
 )
+from opensandbox_server.services.interception_mode import ModeReadbackTarget
 from opensandbox_server.services.diagnostics import DiagnosticContext, DiagnosticResult
 from opensandbox_server.services.validators import (
     RESERVED_METADATA_LABEL_PREFIXES,
@@ -38,6 +39,9 @@ from opensandbox_server.services.validators import (
 
 
 class SandboxService(ABC):
+
+    def get_sandbox_detail(self, sandbox_id: str) -> tuple[Sandbox, Optional[ModeReadbackTarget]]:
+        return self.get_sandbox(sandbox_id), None
 
     def set_tenant_provider(self, provider: object) -> None:
         """Inject tenant provider (no-op for non-K8s implementations)."""

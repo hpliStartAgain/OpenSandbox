@@ -21,6 +21,7 @@ so multiple container runtimes (docker, kubernetes, etc.) can reuse them.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import re
@@ -43,6 +44,7 @@ from opensandbox_server.services.constants import (
     EGRESS_UPSTREAM_EXTRA_CA_PATH,
     OPENSANDBOX_EGRESS_DNS_UPSTREAM,
     OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE,
+    OPENSANDBOX_EGRESS_MITMPROXY_EXTRA_PORTS,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA,
     OPENSANDBOX_EGRESS_UPSTREAM_PROXY,
@@ -349,6 +351,30 @@ def apply_execd_isolation_config(
 def _is_truthy(value: Optional[str]) -> bool:
     """Mirror the egress component's constants.IsTruthy."""
     return bool(value) and value.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def credential_proxy_mode_env(
+    config: Optional[EgressConfig],
+    credential_proxy_enabled: bool,
+    request_env: dict[str, Optional[str]],
+) -> dict[str, str]:
+    mode = config.credential_proxy_interception_mode if config else None
+    if mode is None:
+        return {}
+    if not credential_proxy_enabled:
+        if mode == "credential-bound" and _is_truthy(request_env.get(OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT)):
+            raise ValueError("credential-bound interception requires credentialProxy.enabled to enable transparent MITM")
+        return {}
+    if mode == "all":
+        return {"OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME": "false"}
+    if request_env.get(OPENSANDBOX_EGRESS_MITMPROXY_EXTRA_PORTS):
+        raise ValueError("credential-bound interception does not support extra interception ports")
+    env = {"OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME": "true"}
+    if config.credential_proxy_passthrough_hosts is not None:
+        env["OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"] = json.dumps(
+            config.credential_proxy_passthrough_hosts, ensure_ascii=False, separators=(",", ":")
+        )
+    return env
 
 
 def upstream_proxy_egress_env(

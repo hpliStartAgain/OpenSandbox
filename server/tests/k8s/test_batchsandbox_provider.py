@@ -1055,8 +1055,11 @@ spec:
     )
     def test_create_workload_template_drop_changes_only_administrator_restrictions(
         self, mock_k8s_client, tmp_path, has_network_policy, credential_proxy_enabled,
-        baseline_context, expected_drop
+        baseline_context, expected_drop, monkeypatch
     ):
+        monkeypatch.setattr(
+            "opensandbox_server.services.k8s.egress_helper.new_mode_readback_key", lambda: "ab" * 32
+        )
         baseline_file = tmp_path / "baseline.yaml"
         baseline_file.write_text("spec: {}\n")
         template_file = tmp_path / "template.yaml"

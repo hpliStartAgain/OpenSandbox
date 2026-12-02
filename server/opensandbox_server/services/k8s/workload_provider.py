@@ -57,6 +57,7 @@ class EgressWorkloadSettings:
     dns_upstreams: Optional[List[str]] = None
     sandbox_namespace: Optional[str] = None
     tenant_name: Optional[str] = None
+    require_credential_bound: bool = False
 
 
 class WorkloadProvider(ABC):

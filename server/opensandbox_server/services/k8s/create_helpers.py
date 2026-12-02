@@ -35,6 +35,7 @@ from opensandbox_server.services.constants import (
 )
 from opensandbox_server.services.helpers import (
     apply_execd_isolation_config,
+    credential_proxy_mode_env,
     is_egress_forward_mode,
     split_egress_env,
     validate_forward_identity_value,
@@ -107,6 +108,7 @@ def _build_create_workload_context(
         resource_requests = request.resource_requests.root
 
     sandbox_env, egress_env = split_egress_env(request.env)
+    egress_env.update(credential_proxy_mode_env(app_config.egress, credential_proxy_enabled, egress_env))
     apply_execd_isolation_config(sandbox_env, app_config.runtime.execd_isolation_config)
     if request.lifecycle is not None and request.lifecycle.has_hooks:
         # Transport hooks only. idlePolicy/renewalPolicy are control-plane
@@ -175,6 +177,7 @@ def _build_create_workload_context(
             mode=egress_config.mode,
             auth_token=egress_auth_token,
             credential_proxy_enabled=credential_proxy_enabled,
+            require_credential_bound=credential_proxy_enabled and egress_config.credential_proxy_interception_mode == "credential-bound",
             env=egress_env,
             disable_ipv6=egress_config.disable_ipv6,
             resource_requests=egress_config.requests,

@@ -476,7 +476,13 @@ export interface AllocationSummary extends Record<string, unknown> {
   state: "allocated";
 }
 
+export interface CredentialProxyStatus {
+  readonly interceptionMode: string;
+}
+
 export interface SandboxInfo extends Record<string, unknown> {
+  /** Current mode confirmed by the live sidecar. Absence means unknown. */
+  readonly credentialProxy?: CredentialProxyStatus;
   id: SandboxId;
   image?: ImageSpec;
   snapshotId?: string;

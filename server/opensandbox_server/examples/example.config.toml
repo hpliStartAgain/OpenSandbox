@@ -101,6 +101,9 @@ seccomp_profile = ""
 mode = "direct"
 
 [egress]
+# Docker / Kubernetes sidecars with credentialProxy.enabled. Requires a compatible egress image and mode = "dns+nft".
+# credential_proxy_interception_mode = "credential-bound"
+# credential_proxy_passthrough_hosts = ["status.example.com"]
 image = "opensandbox/egress:v1.1.7"
 mode = "dns"
 readiness_timeout_seconds = 30.0

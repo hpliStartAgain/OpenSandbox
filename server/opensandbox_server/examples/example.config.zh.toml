@@ -92,6 +92,9 @@ seccomp_profile = ""
 mode = "direct"
 
 [egress]
+# 仅作用于启用 credentialProxy 的 Docker / Kubernetes sidecar，需使用兼容的 egress 镜像和 dns+nft 模式。
+# credential_proxy_interception_mode = "credential-bound"
+# credential_proxy_passthrough_hosts = ["status.example.com"]
 image = "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/egress:v1.1.7"
 mode = "dns"
 readiness_timeout_seconds = 30.0

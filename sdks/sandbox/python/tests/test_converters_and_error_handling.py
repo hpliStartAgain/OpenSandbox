@@ -1008,7 +1008,20 @@ def test_sandbox_model_converter_preserves_missing_metadata_default() -> None:
     converted = SandboxModelConverter.to_sandbox_info(api_sandbox)
     assert converted.metadata == {}
     assert converted.extensions is None
+    assert converted.credential_proxy is None
     assert converted.allocation is None
+
+
+def test_sandbox_detail_decodes_confirmed_mode() -> None:
+    from opensandbox.api.lifecycle.models.sandbox import Sandbox
+
+    payload = {
+        "id": "sandbox", "entrypoint": [], "createdAt": "2026-11-01T00:00:00Z",
+        "status": {"state": "Running"}, "credentialProxy": {"interceptionMode": "credential-bound"},
+    }
+    detail = SandboxModelConverter.to_sandbox_info(Sandbox.from_dict(payload))
+    assert detail.credential_proxy is not None
+    assert detail.credential_proxy.interception_mode == "credential-bound"
 
 
 def test_sandbox_model_converter_maps_allocation() -> None:

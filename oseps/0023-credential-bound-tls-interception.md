@@ -188,7 +188,7 @@ At the time of the original proposal, none of these changes derived a TLS decryp
 
 ### Public Configuration
 
-**Current status:** the public `interceptionMode` field is deferred. This operator-owned mode rollout does not add a public field to specs, server, SDKs, or CLI; the unchanged-server 1.2.2 target was historical. Mode will not be exposed through SDKs; any future public configuration is limited at most to server-level configuration and requires a separate design. Fast Sandbox mode is an operator-owned Pool/profile setting. Sidecar behavior remains unchanged and its internal revision experiment continues to use only `OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME`.
+**Current status:** mode selection belongs to the operator. The sandbox detail response and SDK information models expose a read-only effective mode when a live sidecar confirms it. Fast Sandbox retains its operator-owned Pool/profile setting. Docker and dedicated Kubernetes sandboxes support the operator-owned `egress.credential_proxy_interception_mode` setting. Credential-bound creation requires a matching image and verified live admission before the workload starts. The unset setting preserves the existing image behavior.
 
 **Future design (not implemented or accepted for this rollout):** the original lifecycle schema sketch is retained below for reference:
 
@@ -206,13 +206,17 @@ CredentialProxyConfig:
   additionalProperties: false
 ```
 
-The schema sketch does not authorize generated-client or handwritten SDK changes. Existing clients continue sending only `enabled`; no new mode field is exposed through SDKs in this rollout. Existing servers may ignore unknown nested fields, so the sketch must not be treated as an available API.
+Existing clients continue sending only `enabled` on creation. The schema sketch describes a future request option. Existing servers may ignore unknown nested fields.
 
 Fast Sandbox takes the effective mode from operator-owned Pool/profile configuration, not a sandbox request or a new subject binding field. Sandbox request `env` cannot override it. The first Fast Sandbox release explicitly supports only HTTP/1.1 in the Actions v1 domain; it does not wait for HTTP/2 or sidecar public enablement. Unsupported configuration must fail startup instead of silently degrading.
 
 ### Effective Mode Verification
 
-**Current status:** R18 and the response-verification design below apply only if a public mode field is introduced by a later design. They are not prerequisites for the operator-owned Fast Sandbox rollout and do not add SDK behavior or server changes to 1.2.2. The following paragraphs retain the future public-field design for reference.
+The experimental sidecar launcher verifies the runtime privately at bootstrap. Its authenticated Unix IPC readback must identify a live credential-bound receiver and match the committed bootstrap revision, including the digest. A replaced child must confirm its own bootstrap. See [sidecar startup](../docs/architecture/network/egress.md#transparent-tls-interception-l7).
+
+A current lifecycle server can read this mode during `GET /v1/sandboxes/{sandboxId}` for a running Docker or Kubernetes sidecar. It obtains a dedicated challenge key from the managed sidecar configuration, checks the signed response, and publishes only `credentialProxy.interceptionMode`. Old components, unconfirmed runtimes and shared or host PID namespaces omit the field. See [the compatibility guide](../docs/guides/credential-vault.md#reading-the-effective-interception-mode).
+
+The following paragraphs describe the deferred design for caller-requested modes and create-time verification.
 
 Keep the existing create route. Add `credentialProxy.interceptionMode` to create and sandbox-get responses as a runtime-confirmed effective value, not a copy of the request. The server obtains it from the egress runtime after mode initialization and readiness; unsupported or unconfirmed runtime configuration must fail creation rather than echo the requested value.
 

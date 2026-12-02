@@ -64,6 +64,7 @@ from opensandbox_server.services.k8s.client import (
 )
 from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
+    provision_mode_readback,
     validate_forward_mode_pod_spec,
 )
 from opensandbox_server.services.k8s.workload_mapper import (
@@ -581,6 +582,11 @@ class BatchSandboxProvider(WorkloadProvider):
         )
         merged_spec = batchsandbox.get("spec") or {}
         merged_pod_spec = merged_spec.get("template", {}).get("spec", {})
+        if merged_spec.get("poolRef") or merged_spec.get("shardPatches"):
+            if egress_settings and egress_settings.require_credential_bound:
+                raise ValueError("credential-bound startup requires a dedicated sidecar without shard patches")
+        else:
+            provision_mode_readback(merged_pod_spec, egress_settings)
         ensure_egress_runtime_compatible(
             egress_settings.network_policy if egress_settings is not None else None,
             effective_runtime_class=merged_pod_spec.get("runtimeClassName"),

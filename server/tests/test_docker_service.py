@@ -1319,8 +1319,11 @@ async def test_egress_sidecar_injection_and_capabilities(mock_docker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selection,confirmed", [(None, None), ("all", None), ("credential-bound", True), ("credential-bound", False)])
 @patch("opensandbox_server.services.docker.docker_service.docker")
-async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_proxy(mock_docker):
+async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_proxy(
+    mock_docker, selection, confirmed
+):
     mock_client = MagicMock()
     mock_client.containers.list.return_value = []
 
@@ -1337,7 +1340,10 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
 
     cfg = _app_config()
     cfg.docker.network_mode = "bridge"
-    cfg.egress = EgressConfig(image="egress:latest", mode="dns+nft")
+    cfg.egress = EgressConfig(
+        image="egress:latest", mode="dns+nft",
+        credential_proxy_interception_mode=selection, readiness_timeout_seconds=0.001,
+    )
     service = DockerSandboxService(config=cfg)
 
     req = CreateSandboxRequest(
@@ -1351,6 +1357,11 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
         credentialProxy=CredentialProxyConfig(enabled=True),
     )
 
+    async def check_confirmation(target):
+        assert target.key and target.endpoint.endswith(":18080")
+        assert mock_client.api.create_container.call_count == 1
+        return object() if confirmed else None
+
     with (
         patch("opensandbox_server.services.docker.docker_service.generate_egress_token", return_value="egress-token"),
         patch(
@@ -1363,9 +1374,23 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
         ),
         patch.object(service, "_ensure_image_available"),
         patch.object(service, "_prepare_sandbox_runtime"),
-        patch.object(service, "_wait_for_egress_sidecar_ready"),
+        patch.object(service, "_wait_for_egress_sidecar_ready") as health,
+        patch(
+            "opensandbox_server.services.docker.networking.read_interception_mode",
+            side_effect=check_confirmation,
+        ) as check_mode,
     ):
+        if confirmed is False:
+            with pytest.raises(HTTPException) as failed:
+                await service.create_sandbox(req)
+            assert failed.value.detail["code"] == SandboxErrorCodes.CONTAINER_START_FAILED
+            assert mock_client.api.create_container.call_count == 1
+            assert check_mode.await_count >= 1
+            health.assert_not_called()
+            return
         await service.create_sandbox(req)
+    assert bool(check_mode.await_count) is (selection == "credential-bound")
+    assert health.called is (selection != "credential-bound")
 
     sidecar_kwargs = mock_client.api.create_container.call_args_list[0].kwargs
     main_kwargs = mock_client.api.create_container.call_args_list[1].kwargs
@@ -1376,6 +1401,9 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
     assert sidecar_kwargs["host_config"]["binds"] == [expected_runtime_bind]
 
     forwarded_env = main_kwargs["environment"]
+    readback_key = "OPENSANDBOX_EGRESS_MODE_READBACK_KEY="
+    assert len([value for value in sidecar_kwargs["environment"] if value.startswith(readback_key)]) == 1
+    assert not any(value.startswith(readback_key) for value in forwarded_env)
     assert "SSL_CERT_FILE=/custom.pem" in forwarded_env
     assert f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true" in forwarded_env
     assert expected_runtime_bind in main_kwargs["host_config"]["binds"]

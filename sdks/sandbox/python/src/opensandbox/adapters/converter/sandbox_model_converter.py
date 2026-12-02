@@ -50,6 +50,7 @@ from opensandbox.api.lifecycle.types import Unset
 from opensandbox.models.sandboxes import (
     CreateSnapshotRequest,
     CredentialProxyConfig,
+    CredentialProxyStatus,
     IdlePolicy,
     NetworkPolicy,
     NetworkRule,
@@ -615,6 +616,12 @@ class SandboxModelConverter:
                 }
             )
 
+        api_proxy = getattr(api_sandbox, "credential_proxy", None)
+        credential_proxy = (
+            CredentialProxyStatus(interception_mode=api_proxy.interception_mode)
+            if api_proxy is not None and not isinstance(api_proxy, Unset)
+            else None
+        )
         allocation: SandboxAllocation | None = None
         api_allocation = getattr(api_sandbox, "allocation", None)
         if not isinstance(api_allocation, Unset) and api_allocation is not None:
@@ -640,6 +647,7 @@ class SandboxModelConverter:
                 else getattr(api_sandbox, "snapshot_id", None)
             ),
             platform=platform,
+            credential_proxy=credential_proxy,
             allocation=allocation,
             created_at=api_sandbox.created_at,
             expires_at=expires_at,

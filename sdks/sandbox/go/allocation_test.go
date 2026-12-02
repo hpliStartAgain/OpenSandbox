@@ -63,6 +63,7 @@ func TestLifecycleClientAllocationInGetAndListResponses(t *testing.T) {
 				"id":"sbx-pooled",
 				"status":{"state":"Running"},
 				"createdAt":"2026-07-10T00:00:00Z",
+				"credentialProxy":{"interceptionMode":"credential-bound"},
 				"allocation":{"mode":"pool","poolRef":"pool-runc","state":"allocated"}
 			}`))
 		case "/sandboxes":
@@ -82,6 +83,7 @@ func TestLifecycleClientAllocationInGetAndListResponses(t *testing.T) {
 
 	info, err := client.GetSandbox(context.Background(), "sbx-pooled")
 	require.NoErrorf(t, err, "get sandbox")
+	require.Equal(t, &CredentialProxyStatus{InterceptionMode: "credential-bound"}, info.CredentialProxy)
 	require.NotNil(t, info.Allocation, "get allocation")
 	require.Equal(t, "pool-runc", info.Allocation.PoolRef, "get allocation pool ref")
 
