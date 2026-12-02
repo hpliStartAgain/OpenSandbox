@@ -15,6 +15,7 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -54,7 +55,8 @@ type fastSandboxSubjectDrain struct {
 	// so growth is limited by action rate; stale intents are dropped before send.
 	// Child publication replaces the queue with the current replay set.
 	vaultWriters         map[subject.Subject]*vaultWriteTicket
-	queue                []fastSandboxSubjectIntent
+	queue                subjectIntentQueue
+	installOutages       map[revision.SubjectTarget]bool
 	degraded             map[string]bool
 	unknownVaults        map[subject.Subject]bool // live Vaults invalidated under the current registered fence
 	snapshotFailures     map[subject.Subject]bool // current committed inputs could not produce a replayable snapshot
@@ -139,7 +141,7 @@ func (s *fastSandboxPolicyServer) setSubjectVaultEntryLocked(subj subject.Subjec
 	d.revokeVaultWrites(subj)
 	d.authorityGenerations[subj]++ // also invalidate an install already outside s.mu
 	delete(d.acked, subj)
-	d.queue = append(d.queue, fastSandboxSubjectIntent{subj: subj, fence: fence, target: target, suspend: true, epoch: d.current, registration: d.registrations[subj]})
+	d.queue.push(fastSandboxSubjectIntent{subj: subj, fence: fence, target: target, suspend: true, epoch: d.current, registration: d.registrations[subj]})
 	d.signal()
 }
 
@@ -251,18 +253,19 @@ func (s *fastSandboxPolicyServer) publishSubjectClient(client *revision.SubjectL
 	}
 	d.current = &fastSandboxSubjectEpoch{client: client, handoff: handoff, ctx: ctx, cancel: cancel}
 	d.acked = make(map[subject.Subject]fastSandboxSubjectACK)
-	d.queue = nil // old process intents cannot apply to the new sequence owner
+	d.queue = subjectIntentQueue{} // old process intents cannot apply to the new sequence owner
 	d.degraded = make(map[string]bool)
+	clear(d.installOutages)
 	subjects := make([]subject.Subject, 0, len(d.fences))
 	for subj := range d.fences {
 		subjects = append(subjects, subj)
 	}
 	sort.Slice(subjects, func(i, j int) bool { return subjects[i] < subjects[j] })
 	for _, subj := range subjects {
-		queued := len(d.queue)
+		prior := d.queue.fifo.Back()
 		s.recordSubjectIntentLocked(subj, d.fences[subj], false)
-		for i := queued; i < len(d.queue); i++ {
-			d.queue[i].replay = true
+		if entry := d.queue.fifo.Back(); entry != nil && entry != prior {
+			entry.Value.(*fastSandboxSubjectIntent).replay = true
 		}
 		if snapshot := d.snapshots[subj]; snapshot != nil && s.subjectVaultAuthoritativeLocked(subj) {
 			d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: subj, fence: d.fences[subj], target: mustSubjectTarget(subj, d.fences[subj]), epoch: d.current, snapshot: snapshot, registration: d.registrations[subj], replay: true})
@@ -282,7 +285,7 @@ func (s *fastSandboxPolicyServer) detachSubjectClient(client *revision.SubjectLi
 		d.current.cancel()
 		d.current = nil
 		d.acked = nil
-		d.queue = nil
+		d.queue = subjectIntentQueue{}
 		d.signal()
 	}
 }
@@ -340,7 +343,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			intent.sourceAddresses = []netip.Addr{address}
 		}
 	}
-	d.queue = append(d.queue, intent)
+	d.queue.push(intent)
 	d.signal()
 }
 
@@ -452,36 +455,25 @@ func (d *fastSandboxSubjectDrain) markSnapshotFailureLocked(subj subject.Subject
 }
 
 func (d *fastSandboxSubjectDrain) dropInstallsLocked(target revision.SubjectTarget) {
-	kept := d.queue[:0]
-	for _, intent := range d.queue {
-		if intent.snapshot == nil || intent.target != target {
-			kept = append(kept, intent)
-		} else {
-			intent.finishWrite(false)
-		}
+	entry := d.queue.installs[subject.Subject(target.SubjectKey)]
+	if entry != nil && entry.Value.(*fastSandboxSubjectIntent).target == target {
+		d.queue.remove(entry).finishWrite(false)
 	}
-	clear(d.queue[len(kept):])
-	d.queue = kept
 }
 
 func (d *fastSandboxSubjectDrain) enqueueInstallLocked(next fastSandboxSubjectIntent) fastSandboxSubjectIntent {
 	next.authorityGeneration = d.authorityGenerations[next.subj]
-	for i, intent := range d.queue {
-		if intent.snapshot == nil || intent.subj != next.subj {
-			continue
-		}
+	if entry := d.queue.installs[next.subj]; entry != nil {
+		intent := entry.Value.(*fastSandboxSubjectIntent)
+		intent.finishWrite(false)
 		if intent.target == next.target && intent.epoch == next.epoch && intent.registration == next.registration {
-			intent.finishWrite(false)
-			d.queue[i] = next // same registration and child: preserve FIFO position
+			*intent = next
 			d.signal()
 			return next
 		}
-		// At most one generation per subject has queued installs: a
-		// generation change drops the old target first, so one drop suffices.
-		d.dropInstallsLocked(intent.target)
-		break // different registration/epoch: append after its Register
+		d.queue.remove(entry)
 	}
-	d.queue = append(d.queue, next)
+	d.queue.push(next)
 	d.signal()
 	return next
 }
@@ -541,6 +533,9 @@ func (s *fastSandboxPolicyServer) subjectLifecycleDegraded() []string {
 	var reasons []string
 	if len(s.subjectDrain.unknownVaults) != 0 {
 		reasons = append(reasons, "vault_state_unknown")
+	}
+	if len(s.subjectDrain.installOutages) != 0 && !s.subjectDrain.degraded["subject_ipc_unavailable"] {
+		reasons = append(reasons, "subject_ipc_unavailable")
 	}
 	for reason := range s.subjectDrain.degraded {
 		reasons = append(reasons, reason)
@@ -660,6 +655,45 @@ func (d *fastSandboxSubjectDrain) recordResultLocked(ctx context.Context, s *fas
 	d.degradeLocked(reason)
 }
 
+// The receiver admits four concurrent IPC requests. Reserve one for lifecycle
+// commands. A subject uses one slot through Apply and exact readback.
+const subjectInstallSlots = 3
+
+type subjectInstallResultEvent struct {
+	target revision.SubjectTarget
+	keep   bool
+}
+
+// Lifecycle commands share one child-wide sequence. Installations may pass a
+// blocked lifecycle command only for subjects with no earlier queued command.
+func (q *subjectIntentQueue) runnable(busy map[subject.Subject]bool) *list.Element {
+	if len(busy) == 0 {
+		return q.fifo.Front()
+	}
+	var behindLifecycle map[subject.Subject]bool
+	for entry := q.fifo.Front(); entry != nil; entry = entry.Next() {
+		intent := entry.Value.(*fastSandboxSubjectIntent)
+		if intent.snapshot != nil {
+			if len(busy) < subjectInstallSlots && !busy[intent.subj] && !behindLifecycle[intent.subj] {
+				return entry
+			}
+			// A later lifecycle command for this subject must not pass its install.
+			if !busy[intent.subj] && len(busy) == subjectInstallSlots {
+				return nil
+			}
+			continue
+		}
+		if !busy[intent.subj] && behindLifecycle == nil {
+			return entry
+		}
+		if behindLifecycle == nil {
+			behindLifecycle = make(map[subject.Subject]bool)
+		}
+		behindLifecycle[intent.subj] = true
+	}
+	return nil
+}
+
 func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyServer) {
 	defer close(d.done)
 	defer func() {
@@ -673,63 +707,74 @@ func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyS
 	installers := make(map[revision.SubjectTarget]*fastSandboxSubjectInstaller)
 	retired := make(map[revision.SubjectTarget]bool)
 	epochs := make(map[subject.Subject]*int64)
-	defer func() {
+	busy := make(map[subject.Subject]bool)
+	finished := make(chan subjectInstallResultEvent, subjectInstallSlots)
+	finish := func(result subjectInstallResultEvent) {
+		delete(busy, subject.Subject(result.target.SubjectKey))
+		if !result.keep {
+			installers[result.target].coordinator.Close()
+			delete(installers, result.target)
+			retired[result.target] = true
+		}
+	}
+	closeWorkers := func() {
+		for len(busy) != 0 {
+			finish(<-finished)
+		}
 		for _, installer := range installers {
 			installer.coordinator.Close()
 		}
-	}()
+		clear(installers)
+		clear(retired)
+		clear(epochs)
+	}
+	defer closeWorkers()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		select {
+		case result := <-finished:
+			finish(result)
+		default:
+		}
 		s.mu.Lock()
 		epoch := d.current
-		if epoch == nil || len(d.queue) == 0 {
+		if epoch != owner {
 			s.mu.Unlock()
-			if owner != epoch {
-				for _, installer := range installers {
-					installer.coordinator.Close()
-				}
-				installers = make(map[revision.SubjectTarget]*fastSandboxSubjectInstaller)
-				retired = make(map[revision.SubjectTarget]bool)
-				epochs = make(map[subject.Subject]*int64)
-				owner = epoch
-			}
+			// Publication/detach already cancelled the outgoing epoch.
+			closeWorkers()
+			owner = epoch
+			continue
+		}
+		entry := d.queue.runnable(busy)
+		if epoch == nil || entry == nil {
+			s.mu.Unlock()
 			select {
 			case <-ctx.Done():
 				return
+			case result := <-finished:
+				finish(result)
 			case <-d.wake:
 			}
 			continue
 		}
-		intent := d.queue[0]
-		d.queue[0] = fastSandboxSubjectIntent{}
-		d.queue = d.queue[1:]
+		intent := d.queue.remove(entry)
 		valid := s.subjectIntentCurrentLocked(intent) && (intent.epoch == nil || intent.epoch == epoch)
 		if !valid && !intent.unload {
 			d.dropInstallsLocked(intent.target)
 		}
 		s.mu.Unlock()
-		if owner != epoch {
-			for _, installer := range installers {
-				installer.coordinator.Close()
-			}
-			installers = make(map[revision.SubjectTarget]*fastSandboxSubjectInstaller)
-			retired = make(map[revision.SubjectTarget]bool)
-			epochs = make(map[subject.Subject]*int64)
-			owner = epoch
-		}
 		if !valid {
 			intent.finishWrite(false)
 			continue
 		}
 		if intent.snapshot != nil {
 			if installer := installers[intent.target]; installer != nil && !retired[intent.target] {
-				if !d.install(ctx, s, epoch, intent, installer) {
-					installer.coordinator.Close()
-					delete(installers, intent.target)
-					retired[intent.target] = true
-				}
+				busy[intent.subj] = true
+				go func() {
+					finished <- subjectInstallResultEvent{target: intent.target, keep: d.install(ctx, s, epoch, intent, installer)}
+				}()
 			} else {
 				intent.finishWrite(false)
 			}
@@ -792,11 +837,13 @@ func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyS
 		if intent.unload && err == nil {
 			s.mu.Lock()
 			if d.current == epoch {
+				delete(d.installOutages, intent.target)
 				_, registered := d.fences[intent.subj]
 				// Rebind can still be between old Unload and new publication.
 				// Its token and queued Register also reserve the counter.
 				registered = registered || s.rebinds[intent.subj] != nil
-				for _, queued := range d.queue {
+				for entry := d.queue.fifo.Front(); entry != nil; entry = entry.Next() {
+					queued := entry.Value.(*fastSandboxSubjectIntent)
 					if queued.subj == intent.subj && !queued.unload && queued.snapshot == nil && (queued.epoch == nil || queued.epoch == epoch) {
 						registered = true
 						break
@@ -850,7 +897,7 @@ func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyS
 	}
 }
 
-// Only the drain goroutine uses these fields. The wrapper preserves the generic
+// One installation worker at a time owns these fields. The wrapper preserves the generic
 // Coordinator's conservative sidecar semantics while exposing v2 confirmed
 // rejections to this installation-only owner. After rejection, Abort is local:
 // no further command may target that failed generation during this transaction.
@@ -946,7 +993,7 @@ func subjectInstallReason(installer *fastSandboxSubjectInstaller, err error) str
 }
 
 // install returns false only for confirmed failure. An uncertain operation owns
-// the FIFO until exact Readback/Abort reconciliation or child cancellation; it
+// its subject until exact Readback/Abort reconciliation or child cancellation; it
 // never resends an unconfirmed attempt. Only a confirmed Abort permits a fresh
 // Apply with the same payload and a new decision epoch.
 func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPolicyServer, epoch *fastSandboxSubjectEpoch, intent fastSandboxSubjectIntent, installer *fastSandboxSubjectInstaller) bool {
@@ -988,9 +1035,14 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 				acknowledged = true
 			}
 			if installed || terminal {
-				delete(d.degraded, "subject_ipc_unavailable")
+				delete(d.installOutages, intent.target)
 			}
-			if err != nil && (reason == "subject_ipc_unavailable" || s.subjectIntentCurrentLocked(intent)) {
+			if err != nil && reason == "subject_ipc_unavailable" {
+				if d.installOutages == nil {
+					d.installOutages = make(map[revision.SubjectTarget]bool)
+				}
+				d.installOutages[intent.target] = true
+			} else if err != nil && s.subjectIntentCurrentLocked(intent) {
 				d.degradeLocked(reason)
 			}
 			if terminal {
@@ -1062,10 +1114,10 @@ func (d *fastSandboxSubjectDrain) retryInstallLocked(s *fastSandboxPolicyServer,
 	if d.current != epoch || !s.subjectIntentCurrentLocked(intent) {
 		return false
 	}
-	for _, queued := range d.queue {
-		if queued.snapshot != nil && queued.target == intent.target && queued.epoch == intent.epoch {
-			return false
-		}
+	entry := d.queue.installs[intent.subj]
+	if entry == nil {
+		return true
 	}
-	return true
+	queued := entry.Value.(*fastSandboxSubjectIntent)
+	return queued.target != intent.target || queued.epoch != intent.epoch
 }
