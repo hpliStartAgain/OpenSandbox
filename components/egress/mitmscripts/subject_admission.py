@@ -17,11 +17,14 @@ outside this index.
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 import threading
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 
+from h2_transport_owner import H2TransportOwner, _H2_OWNERSHIP_EXIT_CODE
 from static_passthrough import StaticPassthrough
 from tls_decision import _classify, compile_view
 from tls_registry import (
@@ -30,6 +33,7 @@ from tls_registry import (
 
 # Same cadence as the sidecar drain thread; the page size is the registry maximum.
 _DRAIN_INTERVAL_SECONDS = 0.5
+_CONNECTION_SAMPLE_SECONDS = 5
 _DRAIN_PAGE_LIMIT = 128
 # Lifecycle teardown waits at most this long for confirmed disconnects; the
 # Go lifecycle command deadline is 2s and includes the IPC round trip.
@@ -55,6 +59,16 @@ class _Member:
     target: object
     registry: object = field(repr=False)
     doomed: bool = False
+    http_origin: tuple | None = None
+    http_revision: object = None
+
+
+@dataclass(slots=True)
+class _H2Fault:
+    deadline: float
+    # Without a current physical owner we cannot prove disposal from a later
+    # empty map. Hold those adapters for replacement of the child.
+    unverified: set = field(default_factory=set)
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -66,13 +80,73 @@ class Teardown:
     everything: bool
 
 
+class SubjectStreamBudget:
+    """One process budget, including retired registrations of the same subject."""
+
+    def __init__(self, subject_limit, process_limit):
+        if any(type(n) is not int or not 1 <= n <= 1 << 20 for n in (subject_limit, process_limit)):
+            raise ValueError("invalid subject H2 stream limits")
+        self.subject_limit = subject_limit
+        self.process_limit = process_limit
+        self._lock = threading.Lock()
+        self._counts = {}
+        self._occupied = 0
+        self._connections = {}
+
+    def reserve(self, subject, token, stream_id):
+        with self._lock:
+            count = self._counts.get(subject, 0)
+            if self._occupied >= self.process_limit or count >= self.subject_limit:
+                return False
+            entry = self._connections.get(id(token))
+            if entry is None:
+                entry = (token, subject, set())
+                self._connections[id(token)] = entry
+            if entry[0] is not token or entry[1] != subject or stream_id in entry[2]:
+                return False
+            entry[2].add(stream_id)
+            self._occupied += 1
+            self._counts[subject] = count + 1
+            return True
+
+    def holds(self, token, stream_id):
+        with self._lock:
+            entry = self._connections.get(id(token))
+            return entry is not None and entry[0] is token and stream_id in entry[2]
+
+    def finish(self, token, stream_id=None):
+        # Whole-connection release is called only by the proven terminal owner.
+        with self._lock:
+            entry = self._connections.get(id(token))
+            if entry is None or entry[0] is not token:
+                return
+            _, subject, streams = entry
+            if stream_id is None:
+                released = len(streams)
+                del self._connections[id(token)]
+            elif stream_id in streams:
+                released = 1
+                streams.remove(stream_id)
+                if not streams:
+                    del self._connections[id(token)]
+            else:
+                return
+            self._occupied -= released
+            self._counts[subject] -= released
+            if not self._counts[subject]:
+                del self._counts[subject]
+
+
 class SubjectRegistry(BoundConnectionRegistry):
     """One entry lifetime; invalidation never releases a live transport token."""
 
-    def __init__(self, *, capacity, accounting, static_passthrough,
+    def __init__(self, *, capacity, accounting, static_passthrough, subject_key=None, stream_budget=None,
                  drain_timeout_seconds=DEFAULT_DRAIN_TIMEOUT_SECONDS):
         super().__init__(capacity=capacity, accounting=accounting,
+                         request_capacity=capacity if stream_budget is None else max(capacity, stream_budget.subject_limit),
                          drain_timeout_seconds=drain_timeout_seconds)
+        self.subject_key = subject_key
+        self.stream_budget = stream_budget
         self._static_config = StaticPassthrough(static_passthrough)
         self._dispatch_revision = None
         self._dispatch_snapshot = None
@@ -83,13 +157,22 @@ class SubjectRegistry(BoundConnectionRegistry):
         # an equal but distinct tuple must still take the validation path.
         return self._static_config.selectors
 
-    def publish_dispatch(self, snapshot):
+    def release(self, token):
+        released = super().release(token)
+        if released and self.stream_budget is not None:
+            self.stream_budget.finish(token)
+        return released
+
+    def publish_dispatch(self, snapshot, view=None):
         revision = None if snapshot is None else snapshot.revision
         with self._lock:
             if self._closed or revision == self._dispatch_revision:
                 return
         # Compilation is on the install writer, before the short registry lock.
-        view = None if snapshot is None else compile_view(snapshot)
+        if view is None and snapshot is not None:
+            view = compile_view(snapshot)
+        elif view is not None and view.revision != revision:
+            raise ValueError("dispatch revision mismatch")
         with self._lock:
             # Compilation ran outside the lock; another writer or shutdown may
             # have published in the meantime. Keep the publication-time check.
@@ -128,6 +211,14 @@ class SubjectRegistry(BoundConnectionRegistry):
         # Never consult receiver installation state or source-IP pull caches.
         return self._dispatch_snapshot
 
+    def draining_connections(self) -> int:
+        with self._lock:
+            if self._closed:
+                return len(self._entries)
+            draining = self._request_fenced.union(self._connection_deadlines)
+            draining.update(self._requests[serial].connection.serial for serial in self._request_deadlines)
+            return len(draining)
+
     def budget_observations(self):
         with self._lock, self._accounting._lock:
             return (("process", self._accounting.occupied, self._accounting.capacity),
@@ -149,7 +240,7 @@ def admit_source(owner, address, sni, *, ech_hidden=False, destination_port=None
     ), registry
 
 
-class SubjectAdmissionRuntime:
+class SubjectAdmissionRuntime(H2TransportOwner):
     """Connection ownership stays pinned to the handshake registry across IP reuse.
 
     Requests consume these exact (registry, token, client) memberships. No
@@ -161,14 +252,19 @@ class SubjectAdmissionRuntime:
     exact members and never lets a client inherit a later Register.
     """
 
-    def __init__(self, owner):
+    def __init__(self, owner, origin_client=None):
         self.owner = owner
+        self.origin_client = origin_client
         self._lock = threading.Lock()
+        self._init_h2_transports()
+        self.h2_enabled = False
         self._connections = {}
         self._tokens = {}
         self._clients = {}
         self._by_source = {}
         self._by_target = {}
+        self._h2_faults = {}
+        self._h2_repairs = {}
         self._fenced = {}
         self._fence_all = 0
         self._changed = threading.Condition(self._lock)
@@ -182,24 +278,42 @@ class SubjectAdmissionRuntime:
         """Fix the connecting source identity; reject it while that source is fenced."""
         self._capture_transport()
         address = _source(client)
+        origin = None if self.origin_client is None else self.origin_client.capture.take(client, self._transport[1])
         with self._lock:
             if id(client) in self._clients:
                 return
-            if self._fence_all or self._fenced.get(address):
+            # The lifecycle owner publishes revoked routing before taking this lock.
+            dispatch = None if address is None else self.owner.lookup_source(address)
+            if (self._fence_all or self._fenced.get(address)
+                    or (dispatch is not None and dispatch.registry in self._h2_faults)):
                 rejected = True
             else:
                 rejected = False
-                # Lock-free index read under our lock: a lifecycle fence
-                # publishes the revoked index before it takes this lock.
-                dispatch = None if address is None else self.owner.lookup_source(address)
                 member = _Member(client, address, None if dispatch is None else dispatch.target,
                                  None if dispatch is None else dispatch.registry)
+                if self.origin_client is not None and dispatch is not None and dispatch.snapshot is not None:
+                    member.http_origin = origin
+                    if member.http_origin is not None:
+                        member.http_revision = dispatch.snapshot.revision
                 self._clients[id(client)] = member
                 self._by_source.setdefault(address, {})[id(client)] = member
                 self._by_target.setdefault(member.target, {})[id(client)] = member
         if rejected:
             # mitmproxy closes a client whose connect hook sets an error.
             client.error = "connection fenced"
+
+    def http_request(self, client):
+        """A plaintext socket may only use its originally installed decision."""
+        with self._lock:
+            member = self._clients.get(id(client))
+            if (member is None or member.client is not client or member.doomed
+                    or member.http_origin is None or member.registry is None):
+                return None
+            dispatch = self.owner.lookup_source(member.address)
+            if (dispatch is None or dispatch.target != member.target or dispatch.registry is not member.registry
+                    or dispatch.snapshot is None or dispatch.snapshot.revision != member.http_revision):
+                return None
+            return member, dispatch.snapshot
 
     def admit_tls(self, client, sni, *, ech_hidden=False, destination_port=None):
         with self._lock:
@@ -239,18 +353,37 @@ class SubjectAdmissionRuntime:
             item = self._connections.get(id(client))
             return None if item is None or item[2] is not client else item[1]
 
-    def h2_for(self, client):
-        return None
+    def _connection_for_token(self, token):
+        with self._lock:
+            item = self._tokens.get(id(token))
+            return None if item is None or item[1] is not token else item[2]
 
-    def acquire_request(self, token):
+    def registry_for_token(self, token):
+        with self._lock:
+            item = self._tokens.get(id(token))
+            return None if item is None or item[1] is not token else item[0]
+
+    @property
+    def _loop(self):
+        return self._transport[0]
+
+    @property
+    def _proxyserver(self):
+        return self._transport[1]
+
+    @property
+    def _closed(self):
+        return self._drain_stop.is_set()
+
+    def acquire_request(self, token, *, client_stream_id=None):
         with self._lock:
             item = self._tokens.get(id(token))
             if item is None or item[1] is not token:
                 return RequestAdmission("deny", "invalid_token")
             member = self._clients.get(id(item[2]))
-            if member is not None and member.doomed:
+            if member is None or member.doomed:
                 return RequestAdmission("deny", "connection_fenced")
-            return item[0].acquire_request(token)
+            return item[0].acquire_request(token, client_stream_id=client_stream_id)
 
     def resolve_subject_key(self, handle):
         """Return the admitted connection's subject key without address lookup."""
@@ -280,6 +413,15 @@ class SubjectAdmissionRuntime:
                 ctx.log.warn(f"credential proxy: tls-budget-v1 {scope} {occupied} {capacity}")
 
     def client_disconnected(self, client):
+        # A downstream disconnect fences requests immediately. Its source and
+        # registry membership stay pinned until all owned H2 transports settle.
+        with self._lock:
+            member = self._clients.get(id(client))
+            if member is not None and member.client is client:
+                member.doomed = True
+        super().client_disconnected(client)
+
+    def _release_client(self, client):
         with self._lock:
             member = self._clients.get(id(client))
             if member is not None and member.client is client:
@@ -289,6 +431,10 @@ class SubjectAdmissionRuntime:
                     del members[id(client)]
                     if not members:
                         del index[key]
+                if (member.registry in self._h2_faults
+                        and not any(other.registry is member.registry
+                                    for other in self._by_target.get(member.target, {}).values())):
+                    del self._h2_faults[member.registry]
                 self._changed.notify_all()
             item = self._connections.get(id(client))
             if item is None or item[2] is not client:
@@ -298,6 +444,105 @@ class SubjectAdmissionRuntime:
         registry, token, _ = item
         registry.release(token)
         self._observe(registry)
+
+    def _fence_h2_fault(self, adapter, *, unverified):
+        client = adapter.context.client
+        with self._lock:
+            entry = self._connections.get(id(client))
+            member = self._clients.get(id(client))
+            attached = self._h2.get(id(client))
+            if (entry is None or entry[2] is not client or entry[1] is not adapter.token
+                    or member is None or member.client is not client or member.registry is not entry[0]
+                    or attached is None or attached[0] is not client or attached[1] is not adapter):
+                return False
+            registry = member.registry
+            fault = self._h2_faults.get(registry)
+            if fault is not None:
+                if unverified:
+                    fault.unverified.add(adapter)
+                return True
+            fault = _H2Fault(time.monotonic() + TEARDOWN_TIMEOUT_SECONDS)
+            if unverified:
+                fault.unverified.add(adapter)
+            self._h2_faults[registry] = fault
+            members = [other for other in self._by_target[member.target].values()
+                       if other.registry is registry]
+            for other in members:
+                other.doomed = True
+        loop, proxyserver = self._transport
+        for other in members:
+            with suppress(Exception):
+                loop.call_soon_threadsafe(self._close_denied_in_loop, proxyserver, other.client)
+        return True
+
+    def _block_h2_cleanup(self, adapter):
+        if not self._fence_h2_fault(adapter, unverified=True):
+            super()._block_h2_cleanup(adapter)
+
+    def _h2_task_done(self, item, completed):
+        if item not in self._h2_repairs:
+            super()._h2_task_done(item, completed)
+
+    def _h2_open_writer(self, item, current):
+        # The shared owner verified the current handler, dependency graph, task
+        # and consumed close on this loop. Close exactly the writer it observed.
+        if current is not item.close_io or not self._fence_h2_fault(item.adapter, unverified=False):
+            self._block_h2_cleanup(item.adapter)
+            return
+        writer = current.writer
+        try:
+            writer.close()
+            task = self._loop.create_task(self._confirm_h2_writer(item, current, writer))
+            self._h2_repairs[item] = task
+        except Exception:
+            self._block_h2_cleanup(item.adapter)
+
+    async def _confirm_h2_writer(self, item, current, writer):
+        from mitmproxy.connection import ConnectionState
+
+        try:
+            await writer.wait_closed()
+            registered = self._proxyserver.connections.get(item.client.id)
+            observed = item.handler.transports.get(item.connection)
+            retired = registered is None and id(item.client) in self._h2_disconnected
+            if (not (registered is item.handler or retired)
+                    or self._h2_transports.get(item.task) is not item
+                    or self.h2_for(item.client) is not item.adapter
+                    or self.token_for(item.client) is not item.token
+                    or self._connection_for_token(item.token) is not item.client
+                    or (observed is not None and observed is not current)
+                    or current.handler is not item.task or current.writer is not writer
+                    or not writer.is_closing() or item.connection.state is not ConnectionState.CLOSED):
+                self._block_h2_cleanup(item.adapter)
+                return
+            item.confirmed_writer = writer
+            item.terminal = True
+            self.prune_h2_transports(item.adapter)
+            self._release_h2_if_terminal(item.adapter)
+        except Exception:
+            self._block_h2_cleanup(item.adapter)
+        finally:
+            self._h2_repairs.pop(item, None)
+
+    def _release_h2_if_terminal(self, adapter):
+        with self._lock:
+            member = self._clients.get(id(adapter.context.client))
+            fault = None if member is None else self._h2_faults.get(member.registry)
+            if fault is not None and adapter in fault.unverified:
+                return
+        super()._release_h2_if_terminal(adapter)
+
+    def _expire_h2_faults(self):
+        # The process drain thread also enforces this bound if the mitmdump
+        # loop stops dispatching. Repeated reports never extend a deadline.
+        with self._lock:
+            if self._h2_exit_started or not self._h2_faults:
+                return
+            now = time.monotonic()
+            if not any(fault.deadline <= now for fault in self._h2_faults.values()):
+                return
+            self._h2_exit_started = True
+        os._exit(_H2_OWNERSHIP_EXIT_CODE)
 
     # -- Lifecycle teardown --------------------------------------------------
 
@@ -392,6 +637,9 @@ class SubjectAdmissionRuntime:
                 handler.close_connection(client)
 
     # -- Handshake deny ------------------------------------------------------
+
+    def _close_established(self, client):
+        return self.terminate_handshake(client)
 
     def terminate_handshake(self, client):
         """Close exactly this denied handshake's transport (Fast Sandbox).
@@ -491,15 +739,20 @@ class SubjectAdmissionRuntime:
             thread.join(timeout=2)
 
     def _drain_loop(self):
+        next_sample = 0
         while not self._drain_stop.wait(_DRAIN_INTERVAL_SECONDS):
             try:
-                self.drain_sweep_once()
+                now = time.monotonic()
+                sample = now >= next_sample
+                if sample:
+                    next_sample = now + _CONNECTION_SAMPLE_SECONDS
+                self.drain_sweep_once(sample=sample)
             except Exception:  # noqa: BLE001 - diagnostics must never kill the loop
                 with suppress(Exception):
                     from mitmproxy import ctx
                     ctx.log.warn("credential proxy: subject drain error")
 
-    def drain_sweep_once(self):
+    def drain_sweep_once(self, *, sample=False):
         """Request closure of every held transport whose retirement expired.
 
         Only registries that still hold a runtime membership are inspected,
@@ -509,10 +762,14 @@ class SubjectAdmissionRuntime:
         sweep retries it. Inspection never refreshes a deadline. A scheduled
         close is not a release; only client_disconnected frees the budget.
         """
+        self._expire_h2_faults()
         with self._lock:
             registries = {id(item[0]): item[0] for item in self._connections.values()}
         attempts = 0
+        draining = 0
         for registry in registries.values():
+            if sample:
+                draining += registry.draining_connections()
             cursor = 0
             while True:
                 tokens = registry.expired_connections(after_serial=cursor, limit=_DRAIN_PAGE_LIMIT)
@@ -523,6 +780,12 @@ class SubjectAdmissionRuntime:
                         attempts += 1
                 if len(tokens) < _DRAIN_PAGE_LIMIT:
                     break
+        if sample:
+            # Slots may move between registries during the sweep. Anchor the
+            # approximate split to one authoritative process occupancy reading.
+            occupied = self.owner.occupied_tls_slots()
+            draining = min(draining, occupied)
+            logging.getLogger(__name__).warning("credential proxy: tls-connections-v1 %d %d", occupied - draining, draining)
         return attempts
 
     def _member_client(self, registry, token):

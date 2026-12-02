@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -96,6 +97,9 @@ func (s *fastSandboxPolicyServer) actionStatusResponse() fastSandboxActionStatus
 		DegradedPolicies:    s.degradedPolicyUIDs(),
 		DegradedVaults:      degraded,
 		TemplateStateExport: true,
+	}
+	if s.requireVaultAuthority {
+		resp.SubjectAuthorityVersion = actionhandler.SubjectAuthorityVersion
 	}
 	if s.mitmGate != nil {
 		resp.MitmCaFingerprint = s.mitmGate.CAFingerprint()
@@ -412,11 +416,11 @@ func (s *fastSandboxPolicyServer) dispatchAction(ctx context.Context, env *actio
 	case actionhandler.OperationVaultExport:
 		return s.applyVaultExport(env)
 	case actionhandler.OperationVaultImport:
-		return s.applyVaultImport(env)
+		return s.applyVaultImport(ctx, env)
 	case actionhandler.OperationPolicyExport:
 		return s.applyPolicyExport(env)
 	case actionhandler.OperationPolicyImport:
-		return s.applyPolicyImport(env)
+		return s.applyPolicyImport(ctx, env)
 	case actionhandler.OperationSetBinding:
 		if !env.Binding.IsRemoval() {
 			input, err := env.Binding.InputString()
@@ -437,6 +441,17 @@ func (s *fastSandboxPolicyServer) dispatchAction(ctx context.Context, env *actio
 		return http.StatusServiceUnavailable, fmt.Errorf("action canceled: %w", err)
 	}
 	defer release()
+	if env.Operation == actionhandler.OperationSetBinding || env.Operation == actionhandler.OperationRemoveBinding {
+		proof := env.SubjectAuthority
+		if s.requireVaultAuthority {
+			if proof == nil || proof.HandlerInstanceID != s.instanceID || proof.Sequence <= s.authoritySequence {
+				return http.StatusPreconditionFailed, fmt.Errorf("current Vault authority delivery required")
+			}
+			s.authoritySequence = proof.Sequence
+		} else if proof != nil {
+			return http.StatusConflict, fmt.Errorf("Vault authority capability is unavailable")
+		}
+	}
 	switch env.Operation {
 	case actionhandler.OperationSetBinding:
 		return s.applySetBinding(ctx, env, pol)
@@ -457,8 +472,17 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 	s.policyCommitMu.Lock()
 	defer s.policyCommitMu.Unlock()
 	old, registered := s.reg.Fence(subj)
+	if s.requireVaultAuthority {
+		fresh := env.SubjectAuthority.Kind == "confirmed-fresh" || env.SubjectAuthority.Kind == "known-empty-template"
+		if registered && (!old.Matches(fence) || fresh) || env.Binding.IsRemoval() && !registered {
+			return http.StatusConflict, fmt.Errorf("Vault authority does not match registration")
+		}
+	}
 	oldState, _ := s.reg.Get(subj)
 	if stale, ok := s.reg.Resolve(subject.SubjectKey{SourceIP: att.IP}); ok && stale != subj {
+		if s.requireVaultAuthority {
+			return http.StatusConflict, fmt.Errorf("prior source registration requires retirement")
+		}
 		s.mu.Lock()
 		status, purgeErr := s.vaultPurgeStatusLocked(stale)
 		s.mu.Unlock()
@@ -471,6 +495,13 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 	if err := s.actionCanceled(ctx); err != nil {
 		s.mu.Unlock()
 		return http.StatusServiceUnavailable, fmt.Errorf("action canceled: %w", err)
+	}
+	// A new or replayed membership waits for the overlay cut. A genuine
+	// rebind may retire its predecessor; its new registration remains
+	// deny-first until the overlay owner has included it.
+	if s.overlayTx != nil && !env.Binding.IsRemoval() && (!registered || old.Matches(fence)) {
+		s.mu.Unlock()
+		return http.StatusServiceUnavailable, errors.New("operator policy publication pending")
 	}
 	oldAtt, knownNetwork := s.subjAtt[subj]
 	knownNetwork = knownNetwork && oldAtt.IP.IsValid()
@@ -590,7 +621,13 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		if seed == nil {
 			seed = pol
 		}
-		s.rehydrateVaultReload(subj, fence, seed, policyDegraded)
+		if s.requireVaultAuthority {
+			if code, err := s.verifyVaultAuthority(subj, fence, seed, policyDegraded, env.SubjectAuthority); err != nil {
+				return code, err
+			}
+		} else {
+			s.rehydrateVaultReload(subj, fence, seed, policyDegraded)
+		}
 	}
 	setBindingStarted := time.Now()
 	installStarted := time.Now()
@@ -724,6 +761,10 @@ func (s *fastSandboxPolicyServer) applyLifecycleHook(env *actionhandler.Envelope
 		// a stale Hook must never activate the successor.
 		s.mu.Lock()
 		stale := !s.fenceMatchesLocked(subj, fence)
+		if !stale && s.vaultPublicationBusyLocked(subj) {
+			s.mu.Unlock()
+			return http.StatusServiceUnavailable, errVaultPublicationPending
+		}
 		pol := s.pendingPolicies[subj]
 		acknowledged := s.subjectSnapshotAcknowledgedLocked(subj, fence)
 		var checkedEpoch *fastSandboxSubjectEpoch
@@ -746,7 +787,7 @@ func (s *fastSandboxPolicyServer) applyLifecycleHook(env *actionhandler.Envelope
 			return http.StatusServiceUnavailable, fmt.Errorf("subject snapshot not acknowledged")
 		}
 		applyStarted := time.Now()
-		if err := s.applyPolicy(subj, pol); err != nil {
+		if err := s.applyPolicyForState(subj, pol, true); err != nil {
 			return http.StatusInternalServerError, fmt.Errorf("policy apply: %w", err)
 		}
 		// Child publication/detach and worker failures do not take policyCommitMu.

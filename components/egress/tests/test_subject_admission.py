@@ -238,6 +238,30 @@ class SubjectAdmissionTest(unittest.TestCase):
             self.assertEqual(registry.pending_requests(), ())
         self.assertEqual(runtime.acquire_request(None).reason, "invalid_token")
 
+    def test_overlapping_subject_serials_pin_stream_high_water_to_original_registry(self):
+        runtime, first, token_a, registry_a = self.runtime_connection()
+        self.install(f.B)
+        second = types.SimpleNamespace(peername=("192.0.2.2", 2345))
+        runtime.client_connected(second)
+        self.addCleanup(runtime.client_disconnected, second)
+        token_b = runtime.admit_tls(second, "api.example.com", destination_port=443).token
+        registry_b = self.owner.lookup_source("192.0.2.2").registry
+        self.assertEqual(token_a.serial, token_b.serial)
+        self.assertIsNot(registry_a, registry_b)
+        with patch.object(self.owner, "lookup_source", side_effect=AssertionError("no source lookup")):
+            self.assertIs(runtime.registry_for_token(token_a), registry_a)
+            self.assertIs(runtime.registry_for_token(token_b), registry_b)
+            self.assertIs(runtime._connection_for_token(token_b), second)
+            a = runtime.acquire_request(token_a, client_stream_id=3)
+            b = runtime.acquire_request(token_b, client_stream_id=1)
+            self.assertEqual((a.action, b.action), ("allow", "allow"))
+            self.assertEqual(registry_a.drain_state(token_a).max_admitted_stream_id, 3)
+            self.assertEqual(registry_b.drain_state(token_b).max_admitted_stream_id, 1)
+            runtime.client_disconnected(first)
+            self.assertIsNone(runtime.registry_for_token(token_a))
+            self.assertEqual(registry_b.request_count, 1)
+            runtime.finish_request(b.handle)
+
     def test_requests_deny_fenced_deactivated_and_missing_snapshot(self):
         for state in ("fenced", "deactivated", "missing"):
             with self.subTest(state=state):
@@ -333,8 +357,7 @@ class SubjectAdmissionTest(unittest.TestCase):
         registry = self.owner.lookup_source("192.0.2.1").registry
         with patch.object(subject_admission, "compile_view", wraps=subject_admission.compile_view) as compile:
             self.install(f.B, epoch=2)
-            self.assertEqual(compile.call_count, 1)  # A is unchanged when B republishes the index.
-            compile.reset_mock()
+            compile.assert_not_called()  # Live dispatch reuses the prepared immutable selector view.
             snapshot = registry._dispatch_snapshot
             registry.publish_dispatch(snapshot)
             registry.deactivate()
@@ -495,6 +518,68 @@ class SubjectDrainTest(unittest.TestCase):
     def registry(self, address="192.0.2.1"):
         return self.owner.lookup_source(address).registry
 
+    def test_connection_gauge_samples_live_and_draining_subjects(self):
+        def expect(active, draining):
+            with self.assertLogs("subject_admission", level="WARNING") as captured:
+                self.runtime.drain_sweep_once(sample=True)
+            self.assertEqual([record.getMessage() for record in captured.records],
+                             [f"credential proxy: tls-connections-v1 {active} {draining}"])
+
+        self.publish()
+        self.publish(target=f.B)
+        a, token = self.connect()
+        b, _ = self.connect("192.0.2.2")
+        expect(2, 0)
+        old = self.runtime.acquire_request(token)
+        self.publish(policy=2)
+        expect(1, 1)
+        self.runtime.finish_request(old.handle)
+        expect(2, 0)
+        self.owner.lifecycle("unload", f.command(3, f.B))
+        expect(1, 1)
+        self.runtime.client_disconnected(b)
+        expect(1, 0)
+        self.runtime.client_disconnected(a)
+        expect(0, 0)
+
+    def test_connection_gauge_caps_draining_during_cross_registry_churn(self):
+        self.publish(f.A)
+        self.publish(f.B)
+        first, _ = self.connect()
+        self.connect("192.0.2.2")
+        self.publish(f.A, host=None)
+        first_registry = self.registry()
+        inspect_expired = first_registry.expired_connections
+
+        # Move the only retiring connection from A to B between registry samples.
+        def churn(**page):
+            self.runtime.client_disconnected(first)
+            self.publish(f.B, host=None)
+            return inspect_expired(**page)
+
+        with patch.object(first_registry, "expired_connections", side_effect=churn):
+            with self.assertLogs("subject_admission", level="WARNING") as captured:
+                self.runtime.drain_sweep_once(sample=True)
+        self.assertEqual([record.getMessage() for record in captured.records],
+                         ["credential proxy: tls-connections-v1 0 1"])
+
+    def test_connection_gauge_includes_slots_admitted_after_sweep_started(self):
+        self.publish(f.A)
+        self.publish(f.B)
+        self.connect()
+        first_registry = self.registry()
+        inspect_expired = first_registry.expired_connections
+
+        def admit_in_other_registry(**page):
+            self.connect("192.0.2.2")
+            return inspect_expired(**page)
+
+        with patch.object(first_registry, "expired_connections", side_effect=admit_in_other_registry):
+            with self.assertLogs("subject_admission", level="WARNING") as captured:
+                self.runtime.drain_sweep_once(sample=True)
+        self.assertEqual([record.getMessage() for record in captured.records],
+                         ["credential proxy: tls-connections-v1 2 0"])
+
     def test_last_binding_removal_fences_before_commit_receipt(self):
         self.publish()
         client, token = self.connect()
@@ -505,8 +590,8 @@ class SubjectDrainTest(unittest.TestCase):
         order = []
         publish = registry.publish_dispatch
 
-        def observed(snapshot):
-            publish(snapshot)
+        def observed(snapshot, view):
+            publish(snapshot, view)
             # Fence is published while addresses still expose the old immutable view.
             order.append(("fence", self.owner.lookup_source("192.0.2.1") is old_view,
                           self.runtime.acquire_request(token).reason))

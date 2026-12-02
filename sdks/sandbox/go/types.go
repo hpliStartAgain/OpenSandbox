@@ -387,18 +387,24 @@ type AllocationSummary struct {
 	State   AllocationState `json:"state"`
 }
 
+// CredentialProxyStatus describes the runtime's confirmed interception mode.
+type CredentialProxyStatus struct {
+	InterceptionMode string `json:"interceptionMode"`
+}
+
 type SandboxInfo struct {
-	ID         string             `json:"id"`
-	Image      *ImageSpec         `json:"image,omitempty"`
-	SnapshotID string             `json:"snapshotId,omitempty"`
-	Status     SandboxStatus      `json:"status"`
-	Metadata   map[string]string  `json:"metadata,omitempty"`
-	Extensions map[string]string  `json:"extensions,omitempty"`
-	Entrypoint []string           `json:"entrypoint"`
-	ExpiresAt  *time.Time         `json:"expiresAt,omitempty"`
-	CreatedAt  time.Time          `json:"createdAt"`
-	Platform   *PlatformSpec      `json:"platform,omitempty"`
-	Allocation *AllocationSummary `json:"allocation,omitempty"`
+	CredentialProxy *CredentialProxyStatus `json:"credentialProxy,omitempty"`
+	ID              string                 `json:"id"`
+	Image           *ImageSpec             `json:"image,omitempty"`
+	SnapshotID      string                 `json:"snapshotId,omitempty"`
+	Status          SandboxStatus          `json:"status"`
+	Metadata        map[string]string      `json:"metadata,omitempty"`
+	Extensions      map[string]string      `json:"extensions,omitempty"`
+	Entrypoint      []string               `json:"entrypoint"`
+	ExpiresAt       *time.Time             `json:"expiresAt,omitempty"`
+	CreatedAt       time.Time              `json:"createdAt"`
+	Platform        *PlatformSpec          `json:"platform,omitempty"`
+	Allocation      *AllocationSummary     `json:"allocation,omitempty"`
 }
 
 type SnapshotState string
@@ -778,9 +784,9 @@ type CredentialBindingMutationSet struct {
 	Delete  []string            `json:"delete,omitempty"`
 }
 
-// CredentialVaultPatchRequest atomically mutates credentials and bindings. If
-// ExpectedRevision is set, the sidecar applies it as an optimistic concurrency
-// guard.
+// CredentialVaultPatchRequest atomically mutates credentials and bindings.
+// Credential-bound mode requires ExpectedRevision from the last
+// Vault read (400 if omitted, 412 if stale). In "all" mode callers may omit it.
 type CredentialVaultPatchRequest struct {
 	ExpectedRevision *int                          `json:"expectedRevision,omitempty"`
 	Credentials      *CredentialMutationSet        `json:"credentials,omitempty"`

@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"net/http"
@@ -30,12 +31,19 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
+	"github.com/alibaba/opensandbox/egress/pkg/fastsandboxnft"
 	"github.com/alibaba/opensandbox/egress/pkg/iptables"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	"github.com/alibaba/opensandbox/internal/safego"
+)
+
+var (
+	errVaultPublicationPending = errors.New("subject vault publication pending")
+	errSubjectExportInProgress = errors.New("subject snapshot export in progress")
 )
 
 // fastSandboxNftApplier is the per-subject nft surface used by the fast-sandbox control plane
@@ -82,8 +90,9 @@ type fastSandboxPolicyServer struct {
 	mu      sync.Mutex
 	rebinds map[subject.Subject]*subjectRebind
 	// Keep pending policy outside the registry so DNS denies until data-plane-ready activates it.
-	pendingPolicies map[subject.Subject]*policy.NetworkPolicy
-	vaults          map[subject.Subject]vaultEntry
+	pendingPolicies   map[subject.Subject]*policy.NetworkPolicy
+	vaults            map[subject.Subject]vaultEntry
+	staticPassthrough mitmpassthrough.Config
 	// subjAtt records the latest validated registration attempt, including
 	// failed enforcement, for same-fence comparison and old-IP cleanup.
 	subjAtt map[subject.Subject]actionhandler.NetworkAttachment
@@ -95,6 +104,8 @@ type fastSandboxPolicyServer struct {
 	subjFence map[subject.Subject]subject.Fencing
 	// Set once during attach, then read-only; nil outside experimental subject mode.
 	subjectDrain *fastSandboxSubjectDrain
+	// A credential-bound export holds its registration across the unlocked bundle copy.
+	snapshotExports map[subject.Subject]uint64
 
 	// vaultFiles owns the per-subject vault files; nil keeps the vault
 	// memory-only (the default, and the sidecar posture).
@@ -116,7 +127,13 @@ type fastSandboxPolicyServer struct {
 	// policyCommitMu serializes policy file-commit operations process-wide
 	// (relay writers from different server replicas do not serialize with
 	// each other or with a concurrent SET_BINDING commit).
-	policyCommitMu sync.Mutex
+	policyCommitMu sync.RWMutex
+	// A receiver epoch change may cancel waits immediately. It serializes
+	// with the short local enforcement/publication interval after receipt.
+	policyPublishEpoch sync.RWMutex
+	overlayMu          sync.Mutex // serializes operator reload attempts, never acquired on the request path
+	publishedOverlay   credentialvault.OverlayIdentity
+	overlayTx          *subjectOverlayReload // membership and visibility guarded by mu
 
 	// Under gwMu, publish gateway ownership only after nft replacement succeeds so failed cleanup stays retryable.
 	// appliedGateways caches the last gateway set committed to the kernel; nil means unknown/ambiguous
@@ -149,7 +166,9 @@ type fastSandboxPolicyServer struct {
 	// instanceID identifies this Handler process incarnation; a changed value
 	// makes the Fastlet invalidate Binding readiness and replay SET_BINDING
 	// followed by the reached Hooks (restart recovery).
-	instanceID string
+	instanceID            string
+	requireVaultAuthority bool
+	authoritySequence     uint64 // serialized by the Actions gate
 	// actionsAPIVersion is one protocol for the whole shared Fastlet domain.
 	// V2 is explicit and default-off; in that mode v1 action and relay routes
 	// are not mounted, so older senders fail closed.
@@ -492,6 +511,9 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 	if !registered || !s.fenceMatchesLocked(subj, fence) || s.subjAtt[subj].IP != ip {
 		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
 	}
+	if s.vaultPublicationUnreadableLocked(subj) {
+		return vaultAccessResult{err: &vaultAccessError{http.StatusServiceUnavailable, errVaultPublicationPending.Error()}}
+	}
 	store := s.vaultForLocked(subj, fence)
 	if s.vaultSealedLocked(subj) {
 		return vaultAccessResult{err: &vaultAccessError{http.StatusConflict, "subject vault is sealed"}}
@@ -586,15 +608,30 @@ func (s *fastSandboxPolicyServer) resolveAdmittedVaultAccess(admission credentia
 // hot-reloads atomically (reloadAlwaysRules), so kernel and DNS never
 // disagree about a subject.
 func (s *fastSandboxPolicyServer) applyPolicy(subj subject.Subject, pol *policy.NetworkPolicy) error {
+	return s.applyPolicyForState(subj, pol, false)
+}
+
+func (s *fastSandboxPolicyServer) applyPolicyForState(subj subject.Subject, pol *policy.NetworkPolicy, ready bool) error {
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
+	s.replaceHTTPOrigins(subj)
 	eff := s.reg.EffectiveOf(pol)
 	// Bounded (policyApplyTimeout): every applyPolicy caller runs under
 	// policyCommitMu, so one slow nft transaction would head-of-line-block
 	// every subject's writes.
 	nftCtx, cancel := context.WithTimeout(s.ctx, policyApplyTimeout)
 	defer cancel()
-	if err := s.nft.ApplyPolicy(nftCtx, subj, eff); err != nil {
+	var err error
+	if gated, ok := s.nft.(interface {
+		ReadyPolicyCutover(subject.Subject) *fastsandboxnft.PolicyCutover
+		ApplyPolicyAtCutover(context.Context, subject.Subject, *policy.NetworkPolicy, *fastsandboxnft.PolicyCutover) error
+	}); ready && ok {
+		gate := gated.ReadyPolicyCutover(subj)
+		err = gated.ApplyPolicyAtCutover(nftCtx, subj, eff, gate)
+	} else {
+		err = s.nft.ApplyPolicy(nftCtx, subj, eff)
+	}
+	if err != nil {
 		return fmt.Errorf("nft policy apply: %w", err)
 	}
 	if err := s.reg.ApplyPolicy(subj, pol); err != nil {
@@ -651,7 +688,30 @@ func (s *fastSandboxPolicyServer) reloadAlwaysRules() (bool, error) {
 	if s.alwaysLoader == nil {
 		return false, nil
 	}
-	_, _, changed, err := s.alwaysLoader.RefreshIfDueWithApply(time.Now(), s.applyAlwaysOverlay)
+	// Finish any already admitted cut even when a subsequent edit made
+	// the operator files unreadable or restored their old metadata.
+	s.overlayMu.Lock()
+	s.mu.Lock()
+	pending := s.overlayTx
+	s.mu.Unlock()
+	if pending != nil {
+		driver := s.nft.(overlayCutoverDriver) // required to create pending
+		if err := s.advanceOverlay(pending, driver); err != nil {
+			s.overlayMu.Unlock()
+			return false, err
+		}
+	}
+	s.overlayMu.Unlock()
+	deny, allow, changed, err := s.alwaysLoader.RefreshIfDueWithApply(time.Now(), s.applyAlwaysOverlay)
+	if !changed && err == nil {
+		s.mu.Lock()
+		published := s.publishedOverlay
+		s.mu.Unlock()
+		if published.Generation != 0 && published.Digest != policy.AlwaysRulesDigest(deny, allow) {
+			err = s.applyRegisteredOverlay(deny, allow)
+			changed = err == nil
+		}
+	}
 	return changed, err
 }
 
@@ -664,11 +724,24 @@ func (s *fastSandboxPolicyServer) reloadAlwaysRules() (bool, error) {
 // subject the applier holds deny-first stays deny-first via the reload's
 // inst.pol guard even if it raced the snapshot.
 func (s *fastSandboxPolicyServer) applyAlwaysOverlay(deny, allow []policy.EgressRule) error {
+	s.mu.Lock()
+	transactional := s.publishedOverlay.Generation != 0
+	s.mu.Unlock()
+	if transactional {
+		return s.applyRegisteredOverlay(deny, allow)
+	}
 	s.policyCommitMu.Lock()
 	defer s.policyCommitMu.Unlock()
+	s.mu.Lock()
+	busy := s.hasVaultPublicationLocked()
+	s.mu.Unlock()
+	if busy {
+		return errVaultPublicationPending
+	}
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
 
+	s.replaceOverlayHTTPOrigins()
 	pols := make(map[subject.Subject]*policy.NetworkPolicy)
 	for _, subj := range s.reg.List() {
 		if state, ok := s.reg.Get(subj); !ok || state != subject.StateActive {
@@ -740,6 +813,10 @@ type vaultFileMetadata struct {
 	initializationID string
 }
 
+func (s *fastSandboxPolicyServer) newSubjectStore() *credentialvault.Store {
+	return credentialvault.NewSubjectStoreWithStaticPassthrough(s.staticPassthrough)
+}
+
 // vaultFor returns nil for absent or rebinding subjects. Otherwise the vault
 // is created on first use (rehydrated
 // from its persisted file at registration, OSEP-0022 stage 2).
@@ -779,7 +856,7 @@ func (s *fastSandboxPolicyServer) vaultForLocked(subj subject.Subject, fence sub
 		}
 		delete(s.vaults, subj)
 	}
-	v := credentialvault.NewSubjectStore()
+	v := s.newSubjectStore()
 	e := vaultEntry{store: v, fence: fence, lazyVaultProbe: true}
 	s.inspectLazyVaultStateLocked(subj, &e)
 	if s.vaultFiles != nil && s.vaultFiles.isSealed(subj) {
@@ -1101,6 +1178,7 @@ func (s *fastSandboxPolicyServer) pendingPolicy(subj subject.Subject) *policy.Ne
 // sandbox must be fully blocked again). nft commits before the registry
 // state, so the transition stays fail-closed.
 func (s *fastSandboxPolicyServer) revertToDenyFirst(subj subject.Subject, att actionhandler.NetworkAttachment) error {
+	s.replaceHTTPOrigins(subj)
 	nftCtx, cancel := context.WithTimeout(s.ctx, policyApplyTimeout)
 	defer cancel()
 	if err := s.nft.ApplyDenyFirst(nftCtx, subj, att); err != nil {

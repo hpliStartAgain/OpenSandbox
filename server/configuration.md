@@ -221,6 +221,8 @@ Egress sidecar image and enforcement mode. The sidecar is only attached to sandb
 |-----|------|---------|-------------|
 | `image` | string \| omitted | `null` | Egress sidecar OCI image. **Required** when clients send `networkPolicy`. |
 | `mode` | string | `"dns"` | **`dns`** — DNS-proxy enforcement (CIDR/IP rules not enforced); **`dns+nft`** — adds nftables for CIDR/IP enforcement where available; **`forward`** — relay every sandbox TCP connection to `upstream_proxy` via `CONNECT` (Docker bridge & Kubernetes non-pooled, see below). |
+| `credential_proxy_interception_mode` | string or omitted | `null` | `credential-bound` verifies live interception before starting credential-enabled workloads. Requires a compatible egress image and `dns+nft`. Kubernetes also requires a dedicated single-replica BatchSandbox and a controller that supports Pod UID binding. `all` selects legacy interception; omission retains the image default. |
+| `credential_proxy_passthrough_hosts` | list or omitted | `null` | Static TLS/443 passthrough in credential-bound mode. Accepts exact hosts and leading `*.` selectors, up to 256 entries. |
 | `dns_upstreams` | list \| omitted | `null` | `forward` only: policy DNS resolver(s), literal IP with optional `:port`. `REFUSED` is final and there is no fallback resolver. |
 | `disable_ipv6` | bool | `true` | IPv6 egress is incomplete (esp. Kubernetes); set `false` only deliberately. |
 | `otlp_endpoint` | string \| omitted | `null` | OTLP/**HTTP** endpoint for sidecar metrics (both runtimes). Infrastructure config — not settable per request. |

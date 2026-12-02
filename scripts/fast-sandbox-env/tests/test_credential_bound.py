@@ -23,6 +23,7 @@ Nothing here proves the KVM behavior; that evidence comes only from the
 integration workflow.
 """
 
+import hashlib
 import json
 import os
 import shlex
@@ -174,6 +175,100 @@ cat "$GEN_DIR/$POOL_PROFILE.yaml"
 
 def pool_mode_for(profile):
     return "legacy" if profile == "firecracker-egress-pool" else "resource-aware"
+
+
+@unittest.skipUnless(HAVE_JQ, "jq required")
+class PrivateH2FixtureTest(ShellCase):
+    IMAGE = "localhost/opensandbox/egress:t17-h2-acceptance"
+
+    def test_only_the_fixture_image_selects_h2(self):
+        self.assertEqual(self.sourced("cb_h2_fixture", check=False).returncode, 1)
+        self.sourced("cb_h2_fixture", EGRESS_IMAGE=self.IMAGE)
+        rejected = self.sourced('credential_bound_stage native tpl native', check=False,
+                                EGRESS_IMAGE=self.IMAGE, EGRESS_INTERCEPTION_MODE="all")
+        self.assertNotEqual(rejected.returncode, 0)
+
+    def test_response_requires_peer_stream_identity_and_origin_credential(self):
+        receipt = {"ok": True, "verified": True, "connects": 1, "leaf_sha256": "a" * 64,
+                   "alpn": "h2", "socket_id": "guest", "local_port": 5000,
+                   "last": {"status": 200, "stream_id": 1, "origin": {
+                       "tag": "h2-a", "cred": "code-a", "credential_headers": ["x-api-key"]}}}
+        script = ('source "$SCRIPT_DIR/verify/credential-bound.sh"\n'
+                  'CB_RC=0; CB_ORIGIN_LEAF=origin; CB_RESULT="$RECEIPT"\n'
+                  'cb_h2_require_response "$CODE" "$STREAM" h2-a')
+        for code, stream, socket_id, good in [("code-a", "1", "guest", True), ("code-b", "1", "guest", False),
+                                               ("code-a", "3", "guest", False), ("code-a", "1", "", False)]:
+            receipt["socket_id"] = socket_id
+            with self.subTest(code=code, stream=stream, socket_id=socket_id):
+                proc = self.sourced(script, check=False, RECEIPT=json.dumps(receipt), CODE=code, STREAM=stream)
+                self.assertEqual(proc.returncode == 0, good, proc.stderr)
+
+    def test_confirmed_receiver_projection_rejects_unknown_or_ambiguous_receipts(self):
+        parent = "/run/opensandbox/egress-revisions"
+        subject = parent + "/subject-one"
+        listener = subject + "/receiver.sock"
+        os.makedirs(self.tmp + parent)
+        os.makedirs(self.tmp + "/proc/net")
+        receipt = {"capability": "bound-h2-v1", "subjectStreams": 2, "processStreams": 3,
+                   "imageSourceRevision": "a" * 40, "imageDockerfileSHA256": "b" * 64,
+                   "controlGenerationSHA256": "c" * 64,
+                   "socketPathSHA256": hashlib.sha256(listener.encode()).hexdigest()}
+        # Run the collector's shell program and redirect its two filesystem
+        # reads into a local fixture. Only the sibling receipt is present.
+        script = r'''
+kubectl() {
+    shift 7
+    [[ "$1 $2" == "sh -ec" ]] || return 1
+    sh -ec 'awk() { command awk "$1" "$FIXTURE$2"; }
+        cat() { command cat "$FIXTURE$1"; }
+        '"$3" "$4" "$5"
+}
+cb_h2_confirmed_receipt pod
+'''
+        for sockets, records, good in [
+            ([listener], [dict(receipt, extra="omit")], True), ([], [receipt], False),
+            ([listener, parent + "/subject-two/receiver.sock"], [receipt], False),
+            ([listener], [], False), ([listener], [receipt, receipt], False),
+            ([listener], [dict(receipt, socketPathSHA256="d" * 64)], False),
+            ([listener], [dict(receipt, processStreams=2)], False),
+            ([listener], [dict(receipt, imageSourceRevision="unknown")], False),
+        ]:
+            with self.subTest(sockets=sockets, records=records):
+                with open(self.tmp + "/proc/net/unix", "w") as f:
+                    for path in sockets:
+                        f.write("0000: 00000002 00000000 00010000 0001 01 123 %s\n" % path)
+                with open(self.tmp + subject + ".h2-acceptance.json", "w") as f:
+                    f.write("\n".join(json.dumps(r) for r in records))
+                proc = self.sourced(script, check=False, FIXTURE=self.tmp)
+                self.assertEqual(proc.returncode == 0, good, proc.stderr)
+                self.assertNotIn(listener, proc.stdout + proc.stderr)
+                if good:
+                    self.assertEqual(json.loads(proc.stdout), receipt)
+                else:
+                    self.assertEqual(proc.stdout, "")
+
+    def test_missing_wire_or_reuse_evidence_fails_the_lane(self):
+        for lane, records, expected in [
+            ("native", [{"h2": "PASS"}], "NOT_RUN"),
+            ("overlaybd", [{"ac6": "PASS"}], "NOT_RUN"),
+            ("native", [{"h2": "PASS"}, {"ac6": "PASS"}], "NOT_RUN"),
+            ("native", [{"guestZipapp": {"runnerSHA256": "a" * 64}}, {"h2": "PASS", "confirmedReceiver": {"subjectStreams": 2}},
+                        {"ac6": "PASS", "observedLeafSHA256": "b" * 64}], "PASS"),
+        ]:
+            with self.subTest(lane=lane, records=records):
+                lines = "\n".join(json.dumps(row) for row in records)
+                proc = self.sourced(
+                    'cb_h2_report_begin "$LANE" tpl\n'
+                    'echo "$CB_H2_REPORT" > "$WORK/report-path"\n'
+                    'printf "%s\\n" "$RECORDS" >> "$CB_H2_REPORT"\ncb_h2_finish "$LANE"',
+                    check=False, EGRESS_IMAGE=self.IMAGE, LANE=lane, RECORDS=lines)
+                self.assertEqual(proc.returncode == 0, expected == "PASS", proc.stderr)
+                with open(os.path.join(self.work, "report-path")) as handle:
+                    path = handle.read().strip()
+                with open(path) as handle:
+                    rows = [json.loads(line) for line in handle]
+                self.assertEqual(rows[0]["lane"], lane)
+                self.assertEqual(rows[-1]["status"], expected)
 
 
 class RenderPoolTest(ShellCase):

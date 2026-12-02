@@ -42,7 +42,7 @@ import (
 // unset. A missing or unloadable pinned CA fails the MITM addon closed — the
 // error is returned (the caller keeps egress serving) and the gate carries the
 // explicit addon-down reason; mitmdump is never allowed to generate a CA.
-func startFastSandboxMitmproxyIfEnabled(gate *mitmproxy.HealthGate) (*mitmTransparent, error) {
+func startFastSandboxMitmproxyIfEnabled(gate *mitmproxy.HealthGate, mode fastSandboxInterceptionMode) (*mitmTransparent, error) {
 	if !constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
 		return nil, nil
 	}
@@ -71,8 +71,7 @@ func startFastSandboxMitmproxyIfEnabled(gate *mitmproxy.HealthGate) (*mitmTransp
 		ScriptPaths: parseScriptPaths(os.Getenv(constants.EnvMitmproxyScript)),
 	}
 	// Keep the legacy launch path byte-for-byte when the experiment is off.
-	subjectOwner, err := newFastSandboxSubjectLaunchOwner(
-		constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime)), int(mpUID), int(mpGID))
+	subjectOwner, err := newFastSandboxSubjectLaunchOwner(mode, defaultRevisionSessionParent, int(mpUID), int(mpGID))
 	if err != nil {
 		return nil, fmt.Errorf("configure subject receiver: %w", err)
 	}
@@ -151,9 +150,9 @@ func startFastSandboxActiveSocket(ctx context.Context, srv *fastSandboxPolicySer
 		log.Fatalf("lookup credential proxy user %q: %v (ensure this user exists in the image)", mitmproxy.RunAsUser, err)
 	}
 	socketPath := fastSandboxActiveSocketPath()
-	activeSrv, cleanup, err := credentialvault.StartActiveSocketServerRequestAware(
+	activeSrv, cleanup, err := credentialvault.StartFastSandboxActiveSocketServer(
 		srv.handleCredentialVaultActive,
-		credentialvault.NewResolveHandler(srv.resolveVaultAccess),
+		credentialvault.NewResolveHandler(srv.resolveVaultAccess), srv.httpOriginHandler(),
 		socketPath, int(mitmGID))
 	if err != nil {
 		log.Fatalf("credential vault active socket: %v", err)

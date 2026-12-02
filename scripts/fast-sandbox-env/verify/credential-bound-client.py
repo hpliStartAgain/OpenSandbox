@@ -13,10 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""HTTP/1.1-over-TLS probe for the credential-bound verify stage (OSEP-0023).
+"""TLS probe for the credential-bound verify stage (OSEP-0023).
 
 Runs inside the guest (and, for the origin self-check, in a container on the
-kind network). Standard library only; compatible with Python 3.6+.
+kind network). The HTTP/1.1 modes use the standard library; the two HTTP/2
+modes use python3-h2 packaged with the verifier.
 
 The client never carries a credential itself and never reconnects: every
 mode opens exactly one TCP connection, verifies the server certificate
@@ -29,6 +30,8 @@ Modes:
   hold  one connection: request 1 -> <dir>/r1.json, wait for <dir>/go, then
         request 2 on the SAME socket -> <dir>/r2.json. A failure on request 2
         is classified (eof/reset/tls_closed/timeout/...) instead of retried.
+  h2-continue  hold across streams 1 and 3 on one verified H2 transport.
+  h2-goaway  after stream 1, read GOAWAY from the wire into r2.json.
 
 Bench modes (credential-bound-bench.sh only; the single-connection guard
 above still applies to once/hold):
@@ -218,6 +221,88 @@ class Connection(object):
                 pass
 
 
+class H2Probe(Connection):
+    def connect(self):
+        # Keep the ordinary H1 guest and origin self-check dependency-free.
+        try:
+            import h2.config
+            import h2.connection
+            import h2.events
+        except ImportError as exc:
+            raise ProbeError("connect", "missing_h2") from exc
+        self.events = h2.events
+        self.h2 = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True))
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        if self.args.cafile:
+            self.ctx.load_verify_locations(cafile=self.args.cafile)
+        else:
+            self.ctx.load_default_certs()
+        self.ctx.set_alpn_protocols(["h2"])
+        super().connect()
+        if self.info["alpn"] != "h2":
+            raise ProbeError("handshake", "h2_not_negotiated")
+        self.h2.initiate_connection()
+        self.flush()
+
+    def flush(self):
+        data = self.h2.data_to_send()
+        if data:
+            self.sock.sendall(data)
+
+    def request(self, tag, seq):
+        stream_id = self.h2.get_next_available_stream_id()
+        self.h2.send_headers(stream_id, [
+            (":method", "GET"), (":scheme", "https"), (":authority", self.args.host),
+            (":path", "/cbv?tag=%s&seq=%d" % (tag, seq)), ("accept", "application/json"),
+        ], end_stream=True)
+        self.flush()
+        return self.receive(stream_id, self.args.request_timeout)
+
+    def receive(self, stream_id, timeout):
+        """Read one response or, when idle, the peer's GOAWAY."""
+        deadline = time.monotonic() + timeout
+        status, body = None, bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProbeError("recv", "timeout")
+            self.sock.settimeout(remaining)
+            data = self.sock.recv(16384)
+            if not data:
+                raise ProbeError("recv", "eof")
+            ended = False
+            for event in self.h2.receive_data(data):
+                if isinstance(event, self.events.ConnectionTerminated):
+                    self.info["goaway"] = {"error_code": int(event.error_code), "last_stream_id": event.last_stream_id}
+                    if stream_id is not None:
+                        raise ProbeError("recv", "premature_goaway")
+                    if event.error_code != 0 or event.last_stream_id != 1:
+                        raise ProbeError("recv", "unexpected_goaway")
+                    return
+                if isinstance(event, (self.events.ResponseReceived, self.events.DataReceived,
+                                      self.events.StreamEnded, self.events.StreamReset)):
+                    if event.stream_id != stream_id:
+                        raise ProbeError("recv", "unexpected_stream")
+                    if isinstance(event, self.events.ResponseReceived):
+                        status = int(dict(event.headers)[b":status"])
+                    elif isinstance(event, self.events.DataReceived):
+                        body.extend(event.data)
+                        if len(body) > MAX_BODY_BYTES:
+                            raise ProbeError("recv", "body_too_large")
+                        self.h2.acknowledge_received_data(event.flow_controlled_length, stream_id)
+                    elif isinstance(event, self.events.StreamReset):
+                        raise ProbeError("recv", "stream_reset")
+                    else:
+                        ended = True
+            self.flush()
+            if ended:
+                origin = json.loads(body.decode("utf-8"))
+                if not isinstance(origin, dict) or origin.get("tag") != self.args.tag:
+                    raise ProbeError("recv", "unexpected_origin")
+                return origin_response({"http_version": "HTTP/2", "stream_id": stream_id,
+                                        "status": status, "origin": origin})
+
+
 def result(conn, responses, error):
     out = {"v": PROTOCOL_VERSION, "ok": error is None, "connects": Connection.connects}
     out.update(conn.info)
@@ -257,19 +342,20 @@ def run_once(args):
 def run_hold(args):
     if not os.path.isdir(args.dir):
         os.makedirs(args.dir)
-    conn = Connection(args)
+    h2_mode = args.mode in ("h2-continue", "h2-goaway")
+    conn = H2Probe(args) if h2_mode else Connection(args)
     error = None
     try:
         conn.connect()
         first = conn.request(args.tag, 1)
-    except ProbeError as exc:
-        write_json(os.path.join(args.dir, "r1.json"), result(conn, [], exc))
+    except Exception as exc:  # classify TLS and H2 protocol failures without peer text
+        write_json(os.path.join(args.dir, "r1.json"), result(conn, [], classify("request", exc)))
         conn.close()
         return 3
     write_json(os.path.join(args.dir, "r1.json"), result(conn, [first], None))
     deadline = time.time() + args.wait_timeout
     go = os.path.join(args.dir, "go")
-    while not os.path.exists(go):
+    while args.mode != "h2-goaway" and not os.path.exists(go):
         if time.time() >= deadline:
             error = ProbeError("wait", "go_timeout")
             break
@@ -277,9 +363,12 @@ def run_hold(args):
     responses = []
     if error is None:
         try:
-            responses.append(conn.request(args.tag, 2))
-        except ProbeError as exc:
-            error = exc
+            if args.mode == "h2-goaway":
+                conn.receive(None, args.wait_timeout)
+            else:
+                responses.append(conn.request(args.tag, 2))
+        except Exception as exc:
+            error = classify("recv", exc)
     conn.close()
     write_json(os.path.join(args.dir, "r2.json"), result(conn, responses, error))
     return 0 if error is None else 3
@@ -460,7 +549,7 @@ def run_hold_many(args):
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("mode", choices=("once", "hold", "handshake-bench", "hold-many", "version"))
+    parser.add_argument("mode", choices=("once", "hold", "h2-continue", "h2-goaway", "handshake-bench", "hold-many", "version"))
     parser.add_argument("--host", default="")
     parser.add_argument("--ip", default="")
     parser.add_argument("--port", type=int, default=443)
@@ -483,7 +572,7 @@ def parse_args(argv):
             parser.error("--tag must be [A-Za-z0-9._-]")
         if args.count < 1 or args.count > 10:
             parser.error("--count must be 1..10")
-        if args.mode in ("hold", "hold-many") and not args.dir:
+        if args.mode in ("hold", "h2-continue", "h2-goaway", "hold-many") and not args.dir:
             parser.error("%s requires --dir" % args.mode)
         if not 1 <= args.samples <= MAX_BENCH_CONNECTIONS:
             parser.error("--samples must be 1..%d" % MAX_BENCH_CONNECTIONS)

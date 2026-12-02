@@ -16,6 +16,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query, Request, status
 from fastapi.responses import Response
+from starlette.concurrency import run_in_threadpool
 
 from opensandbox_server.extensions import validate_extensions, validate_renew_policy_conflict
 from opensandbox_server.config import get_config
@@ -45,6 +46,7 @@ from opensandbox_server.services.constants import (
     SANDBOX_ORIGIN_TEMPLATE,
     SandboxErrorCodes,
 )
+from opensandbox_server.services.interception_mode import read_interception_mode
 from opensandbox_server.services.factory import create_sandbox_service
 from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
 from opensandbox_server.services.snapshot_service import create_snapshot_service
@@ -160,8 +162,9 @@ def list_sandboxes(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def get_sandbox(
+async def get_sandbox(
     sandbox_id: str,
+    response: Response,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Sandbox:
     """
@@ -170,7 +173,11 @@ def get_sandbox(
     Returns the complete sandbox information including image specification,
     status, metadata, and timestamps.
     """
-    return sandbox_service.get_sandbox(sandbox_id)
+    sandbox, target = await run_in_threadpool(sandbox_service.get_sandbox_detail, sandbox_id)
+    if target is not None:
+        response.headers["Cache-Control"] = "no-store"
+        sandbox.credential_proxy = await read_interception_mode(target)
+    return sandbox
 
 
 @router.patch(

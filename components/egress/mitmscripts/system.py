@@ -131,6 +131,7 @@ FLOW_REJECTION_KEY = "opensandbox_credential_rejected"
 FLOW_SUBJECT_KEY = "opensandbox_credential_subject"
 FLOW_SUBJECT_REQUEST_KEY = "opensandbox_subject_request"
 FLOW_REQUEST_HANDLE_KEY = "opensandbox_credential_request_handle"
+FLOW_HTTP_AUTHORITY_KEY = "opensandbox_credential_http_authority"
 FLOW_H2_AUTHORITY_KEY = "opensandbox_credential_h2_authority"
 HEADER_SUBSTITUTION_DENYLIST = {
     "host",
@@ -505,9 +506,16 @@ def tls_clienthello(data: ClientHelloData) -> None:
             pass
 
 
+def _h2_runtime() -> Any:
+    subject = _subject_admission_runtime()
+    if subject is not None:
+        return subject if getattr(subject, "h2_enabled", False) else None
+    return _live_runtime
+
+
 def next_layer(data: Any) -> None:
     """Install a fixed-version H2 instance before the selected HttpLayer starts."""
-    live = _live_runtime
+    live = _h2_runtime()
     client = data.context.client
     if live is None or getattr(client, "alpn", None) != b"h2":
         return
@@ -552,25 +560,25 @@ def next_layer(data: Any) -> None:
 
 
 def server_connect(data: Any) -> None:
-    live = _live_runtime
+    live = _h2_runtime()
     if live is not None:
         live.server_connect(data)
 
 
 def server_connect_error(data: Any) -> None:
-    live = _live_runtime
+    live = _h2_runtime()
     if live is not None:
         live.server_connect_error(data)
 
 
 def server_connected(data: Any) -> None:
-    live = _live_runtime
+    live = _h2_runtime()
     if live is not None:
         live.server_connected(data)
 
 
 def server_disconnected(data: Any) -> None:
-    live = _live_runtime
+    live = _h2_runtime()
     if live is not None:
         live.server_disconnected(data)
 
@@ -1285,7 +1293,7 @@ def _resolve_exchange_http(
 def _request_host(flow: http.HTTPFlow) -> str:
     # H2 Request.authority/pretty_host decodes IDNA. Bindings use ASCII names;
     # use the already validated raw authority without rewriting the target.
-    verified = flow.metadata.get(FLOW_H2_AUTHORITY_KEY)
+    verified = flow.metadata.get(FLOW_H2_AUTHORITY_KEY) or flow.metadata.get(FLOW_HTTP_AUTHORITY_KEY)
     if verified is not None:
         return verified
     host = flow.request.pretty_host or flow.request.host or ""
@@ -1926,7 +1934,7 @@ def _connection_sni(flow: http.HTTPFlow) -> str | None:
 _H1_AUTHORITY_FORBIDDEN_RE = re.compile(r"[\x00-\x20\x7f,@/\\?#%]")
 
 
-def _parse_h1_authority(value: Any) -> tuple[str, int] | None:
+def _parse_h1_authority(value: Any, default_port: int = 443) -> tuple[str, int] | None:
     """Parse one Host/absolute-target authority into (normalized host, port).
 
     Strict HTTP/1 identity semantics for the live credential-bound mode: no
@@ -1942,7 +1950,7 @@ def _parse_h1_authority(value: Any) -> tuple[str, int] | None:
     if value.count(":") > 1:
         return None
     host, separator, port_text = value.partition(":")
-    port = 443
+    port = default_port
     if separator:
         if (
             not port_text
@@ -1964,12 +1972,12 @@ def _parse_h1_authority(value: Any) -> tuple[str, int] | None:
     return host, port
 
 
-def _live_h1_authority(flow: http.HTTPFlow) -> str | None:
+def _live_h1_authority(flow: http.HTTPFlow, port: int = 443) -> str | None:
     """Validate the HTTP/1 identity of one decrypted live request.
 
     Returns the normalized authority host, or None when the request must be
     denied: a non-HTTP/1 version (H2 has a separate raw-identity gate),
-    CONNECT authority-form inside a decrypted stream, a non-443 target,
+    CONNECT authority-form, a noncanonical destination port,
     missing/duplicate/malformed Host, or an absolute-target authority that
     disagrees with Host. Transparent-mode ``data.host`` may be an IP, so the
     transport destination is never compared here — only HTTP identity.
@@ -1980,7 +1988,7 @@ def _live_h1_authority(flow: http.HTTPFlow) -> str | None:
         return None
     if (request.method or "").upper() == "CONNECT":
         return None
-    if int(request.port or 0) != 443:
+    if int(request.port or 0) != port:
         return None
     try:
         hosts = request.headers.get_all("host")
@@ -1988,11 +1996,11 @@ def _live_h1_authority(flow: http.HTTPFlow) -> str | None:
         return None
     if not isinstance(hosts, (list, tuple)) or len(hosts) != 1:
         return None
-    parsed = _parse_h1_authority(hosts[0])
+    parsed = _parse_h1_authority(hosts[0], port)
     if parsed is None:
         return None
-    host, port = parsed
-    if port != 443:
+    host, authority_port = parsed
+    if authority_port != port:
         return None
     # Prefer the raw wire authority bytes: request.authority applies IDNA
     # decoding, which would turn valid ASCII punycode into Unicode before
@@ -2012,7 +2020,7 @@ def _live_h1_authority(flow: http.HTTPFlow) -> str | None:
         authority = getattr(request, "authority", None)
     if authority:
         try:
-            absolute = _parse_h1_authority(authority)
+            absolute = _parse_h1_authority(authority, port)
         except Exception:  # noqa: BLE001 - an unparseable authority denies
             return None
         if absolute is None or absolute != (host, port):
@@ -2212,7 +2220,9 @@ async def requestheaders(flow: http.HTTPFlow) -> None:
         flow.metadata[FLOW_SUBJECT_REQUEST_KEY] = True
         client = getattr(flow, "client_conn", None)
         version = (flow.request.http_version or "").upper()
-        if (getattr(client, "alpn", None) == b"h2"
+        is_h2 = getattr(client, "alpn", None) == b"h2" and version in ("HTTP/2", "HTTP/2.0")
+        permitted_h2 = is_h2 and getattr(subject, "h2_enabled", False)
+        if not permitted_h2 and (getattr(client, "alpn", None) == b"h2"
                 or version in ("HTTP/2", "HTTP/2.0")
                 or ((flow.request.scheme or "").lower() == "https" and version != "HTTP/1.1")):
             flow.metadata[FLOW_REJECTION_KEY] = True
@@ -2223,7 +2233,11 @@ async def requestheaders(flow: http.HTTPFlow) -> None:
                 f"{_flow_identity_suffix(flow)}"
             )
             return
-        deferred = _requestheaders_live(subject, flow)
+        if (flow.request.scheme or "").lower() == "http":
+            await _plain_http_request(subject, flow)
+            deferred = None
+        else:
+            deferred = _requestheaders_live(subject, flow)
         if deferred is not None:
             await deferred
         if _flow_rejected(flow):
@@ -2245,11 +2259,73 @@ async def requestheaders(flow: http.HTTPFlow) -> None:
         await deferred
 
 
+def _plain_http_authority(flow: http.HTTPFlow, destination: tuple[str, int]) -> str | None:
+    request, client, server = flow.request, flow.client_conn, flow.server_conn
+    wire = getattr(request, "_opensandbox_http_wire", None)
+    if (wire is None or client.tls or server.tls or getattr(server, "via", None) is not None
+            or request.scheme != "http" or server.address != destination
+            or (request.host, request.port) != destination
+            or (server.peername is not None and server.peername[:2] != destination)
+            or "upgrade" in request.headers or getattr(client, "sni", None)):
+        return None
+    scheme, authority, host = wire
+    if (scheme, bool(authority)) not in ((b"", False), (b"http", True)):
+        return None
+    if request.data.authority != authority or request.headers.get_all("host") != [host]:
+        return None
+    return _live_h1_authority(flow, 80)
+
+
+async def _plain_http_request(runtime: Any, flow: http.HTTPFlow, *, sidecar=False) -> None:
+    # Only the socket's original registration supplies a snapshot. Unknown
+    # connections and ordinary HTTP without an explicit match carry no secret.
+    current = runtime.http_request(flow.client_conn)
+    if current is None and not sidecar:
+        return
+    # An unverified Host may deny an explicitly bound request, never authorize it.
+    snapshot = current[1] if current is not None else runtime.current_http_snapshot()
+    if snapshot is None:
+        return
+    try:
+        vault = _live_snapshot_vault(snapshot)
+    except ActiveVaultLookupError:
+        _reject_request(flow, b"credential proxy unavailable\n", status_code=503)
+        return
+    if vault is None or not any("http" in (b.get("match") or {}).get("schemes", ()) for b in vault.bindings):
+        return
+    host = None if current is None else _plain_http_authority(flow, current[0].http_origin[0])
+    if host is None:
+        if sidecar and _select_bindings(flow, vault):
+            _reject_request(flow, b"credential origin unavailable\n")
+        return
+    member = current[0]
+    flow.metadata[FLOW_HTTP_AUTHORITY_KEY] = host
+    bindings = _select_bindings(flow, vault)
+    if not bindings:
+        return
+    if _reject_ambiguous_binding_path(flow, vault):
+        return
+    # Exchange requires independently verified TLS SNI under OSEP-0025.
+    if any("exchange" in binding for binding in bindings):
+        _reject_request(flow, b"credential resolution unavailable\n", status_code=407)
+        return
+    if not await runtime.origin_client.allows(member, snapshot.revision, host):
+        _reject_request(flow, b"credential origin unavailable\n")
+        return
+    if (runtime.http_request(flow.client_conn) != current
+            or _plain_http_authority(flow, member.http_origin[0]) != host
+            or _select_bindings(flow, vault) != bindings):
+        _reject_request(flow, b"credential origin unavailable\n")
+        return
+    # One admission covers this request, including its existing body and
+    # response redaction phases. Keep the destination's IP dial unchanged.
+    _commit_bindings(flow, vault, bindings, {})
+
+
 def _requestheaders_live(live: Any, flow: http.HTTPFlow) -> Awaitable[None] | None:
     """Authorize one request against the admitted revision snapshot.
 
-    Only HTTPS carries live admission; plain HTTP receives no injected
-    credentials. Tracked H2 must first validate raw identity even if transparent
+    Tracked H2 must first validate raw identity even if transparent
     rewriting changed the visible scheme. Every request on a decrypted connection
     must acquire request admission; a fenced connection (removed host, drained
     revision) is rejected and never falls back to the retired snapshot.
@@ -2269,6 +2345,8 @@ def _requestheaders_live(live: Any, flow: http.HTTPFlow) -> Awaitable[None] | No
             return
         return _requestheaders_live_h2(live, flow)
     if (flow.request.scheme or "").lower() != "https":
+        if (flow.request.scheme or "").lower() == "http" and live.origin_client is not None:
+            return _plain_http_request(live, flow, sidecar=True)
         return
     # Per-request defense: insecure upstream verification must never be
     # effective in live mode. Deny instead of injecting into or tunneling a
@@ -2473,11 +2551,17 @@ async def _resolve_exchange_bindings(
     fails closed (403/kill) before mutating the request."""
     identity_suffix = _flow_identity_suffix(flow)
     path = CREDENTIAL_RESOLVE_PATH
+    subject_h2 = None
     client_ip: str | None = None
     if live is not None:
         try:
             handle = flow.metadata[FLOW_REQUEST_HANDLE_KEY]
             revision = handle.snapshot.revision
+            if (getattr(handle, "client_stream_id", None) is not None
+                    and getattr(live.registry_for_token(handle.connection), "stream_budget", None) is not None):
+                subject_h2 = live.h2_for(flow.client_conn)
+                if subject_h2 is None or not subject_h2.may_publish_resolve(flow, handle):
+                    raise ValueError("inactive subject stream")
             admission = {
                 "subjectKey": live.resolve_subject_key(handle)
                 if flow.metadata.get(FLOW_SUBJECT_REQUEST_KEY) else "",
@@ -2592,6 +2676,15 @@ async def _resolve_exchange_bindings(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise CredentialResolveError("deadline")
+            if subject_h2 is not None:
+                # Cancellation of this hook or its deadline cannot stop a
+                # running executor call. Charge the physical future until done.
+                if not subject_h2.may_publish_resolve(flow, handle):
+                    raise CredentialResolveError("stream_closed")
+                worker = asyncio.create_task(asyncio.to_thread(
+                    _resolve_exchange_http, socket_path, remaining, path, req_payload))
+                subject_h2.retain_resolver(handle, worker)
+                return await asyncio.wait_for(asyncio.shield(worker), timeout=remaining)
             return await asyncio.wait_for(
                 asyncio.to_thread(
                     _resolve_exchange_http,
@@ -2675,6 +2768,17 @@ async def _resolve_exchange_bindings(
         )
         return
 
+    if subject_h2 is not None:
+        try:
+            # A lifecycle fence may revoke the registration during resolve.
+            live.resolve_subject_key(handle)
+            if not subject_h2.may_publish_resolve(flow, handle):
+                raise ValueError("inactive subject stream")
+        except ValueError:
+            flow.metadata[FLOW_REJECTION_KEY] = True
+            if flow.killable:
+                flow.kill()
+            return
     # Enforce disjoint injected header names across all static and resolved
     # exchange bindings before mutating the request.
     seen_headers: set[str] = set()
@@ -2893,6 +2997,8 @@ def client_connected(client_conn: Any) -> None:
             subject.client_connected(client_conn)
         except Exception:  # noqa: BLE001 - an unindexed client must not proceed
             client_conn.error = "connection fenced"
+    elif _live_runtime is not None:
+        _live_runtime.client_connected(client_conn)
 
 
 def client_disconnected(client_conn: Any) -> None:

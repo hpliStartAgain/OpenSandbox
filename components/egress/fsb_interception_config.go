@@ -12,20 +12,26 @@ import (
 	"strings"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"gopkg.in/yaml.v3"
 )
 
 type fastSandboxInterceptionMode struct {
-	installReceiver bool
-	credentialBound bool
-	deprecatedAlias bool
-	explicit        bool
+	staticPassthrough mitmpassthrough.Config
+	installReceiver   bool
+	credentialBound   bool
+	deprecatedAlias   bool
+	explicit          bool
 }
 
-// Published once by main, before profile dispatch. A nil value retains the
-// existing constructor seam for callers that do not run process startup.
-var startupFSBInterceptionMode *fastSandboxInterceptionMode
+func fastSandboxStaticPassthrough(credentialBound bool, actionsVersion string) (mitmpassthrough.Config, error) {
+	raw, present := os.LookupEnv(constants.EnvMitmproxyPassthroughHosts)
+	if present && (!credentialBound || actionsVersion != constants.ActionsAPIVersion) {
+		return mitmpassthrough.Config{}, fmt.Errorf("%w: requires Fast Sandbox credential-bound with Actions v1", mitmpassthrough.ErrInvalid)
+	}
+	return mitmpassthrough.Parse(raw, present)
+}
 
 // This is the only parser for the Fast Sandbox switch and its legacy aliases.
 // Never rewrite operator environment: in particular the disabled launch must
@@ -92,6 +98,13 @@ func resolveFastSandboxInterceptionMode(profile string) (fastSandboxInterception
 var fsbMitmproxyHome = func() (string, error) {
 	_, _, home, err := mitmproxy.LookupUser(mitmproxy.RunAsUser)
 	return home, err
+}
+
+func validateActionInterceptionPair(version string, mode fastSandboxInterceptionMode) error {
+	if version == constants.ActionsAPIVersionV2 && mode.credentialBound {
+		return fmt.Errorf("Fast Sandbox credential-bound requires Actions v1; Actions v2 requires %s=all", constants.EnvFSBInterceptionMode)
+	}
+	return nil
 }
 
 func validateFastSandboxInterception(mode fastSandboxInterceptionMode) error {

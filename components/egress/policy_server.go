@@ -109,6 +109,7 @@ func startPolicyServer(
 		liveRevision:      liveRevision,
 		nft:               nft,
 		token:             token,
+		modeReadbackKey:   decodeModeReadbackHex(os.Getenv(constants.EnvModeReadbackKey)),
 		enforcementMode:   enforcementMode,
 		nameserverIPs:     nameserverIPs,
 		policyFile:        strings.TrimSpace(policyFile),
@@ -150,6 +151,7 @@ func startPolicyServer(
 	mux.HandleFunc("/policy", handler.handlePolicy)
 	mux.HandleFunc("/credential-vault", handler.handleCredentialVault)
 	mux.HandleFunc("/credential-vault/", handler.handleCredentialVaultSubresource)
+	mux.HandleFunc("/credential-proxy/interception-mode", handler.handleInterceptionMode)
 	mux.HandleFunc("/healthz", handler.handleHealthz)
 
 	var activeSrv *http.Server
@@ -160,10 +162,14 @@ func startPolicyServer(
 		if err != nil {
 			return nil, nil, fmt.Errorf("lookup credential proxy user %q: %w", mitmproxy.RunAsUser, err)
 		}
-		activeSrv, cleanupActiveSocket, err = credentialvault.StartActiveSocketServerRequestAware(
-			handler.handleCredentialVaultActive,
-			credentialvault.NewResolveHandler(handler.resolveVaultAccess),
-			socketPath, int(mitmGID))
+		resolve := credentialvault.NewResolveHandler(handler.resolveVaultAccess)
+		if liveRevision {
+			activeSrv, cleanupActiveSocket, err = credentialvault.StartActiveSocketServerWithOrigins(
+				handler.handleCredentialVaultActive, resolve, privateHTTPOriginHandler(handler.permitsHTTPOrigin), socketPath, int(mitmGID))
+		} else {
+			activeSrv, cleanupActiveSocket, err = credentialvault.StartActiveSocketServerRequestAware(
+				handler.handleCredentialVaultActive, resolve, socketPath, int(mitmGID))
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("credential vault active socket: %w", err)
 		}
@@ -218,10 +224,12 @@ func startPolicyServer(
 type policyServer struct {
 	staticPassthrough mitmpassthrough.Config
 	liveRevision      bool
+	httpOrigins       *sidecarHTTPOrigins
 	proxy             policyUpdater
 	nft               nftApplier
 	server            *http.Server
 	token             string
+	modeReadbackKey   []byte
 	enforcementMode   string
 	nameserverIPs     []netip.Addr
 	policyFile        string     // optional persistence; experimental owner uses atomicPolicyFile
@@ -546,7 +554,7 @@ func (s *policyServer) handleCredentialVaultWriteRevision(w http.ResponseWriter,
 			return
 		}
 		if req.ExpectedRevision == nil {
-			http.Error(w, "expectedRevision is required while the experimental revision runtime is enabled", http.StatusBadRequest)
+			http.Error(w, "expectedRevision is required in credential-bound mode", http.StatusBadRequest)
 			return
 		}
 		state, err = s.mutateRevisionVaultRequest(r, func(store *credentialvault.Store, pol *policy.NetworkPolicy) (*credentialvault.MutationCandidate, error) {
@@ -612,7 +620,7 @@ func writeRevisionMutationError(w http.ResponseWriter, err error) {
 	case errors.Is(err, revision.ErrInvalid):
 		http.Error(w, "invalid credential vault mutation", http.StatusBadRequest)
 	case errors.Is(err, errRevisionExpectedRevision):
-		http.Error(w, errRevisionExpectedRevision.Error(), http.StatusConflict)
+		http.Error(w, errRevisionExpectedRevision.Error(), http.StatusPreconditionFailed)
 	default:
 		credentialvault.WriteError(w, err)
 	}

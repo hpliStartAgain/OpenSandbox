@@ -150,14 +150,20 @@ def sync_detailed(
      Applies one atomic mutation set: `delete` first, then `replace`, then
     `add` (per set). Every mentioned name must resolve exactly once —
     `add` requires the name to be absent; `replace` and `delete` require
-    it to exist. `expectedRevision`, when provided, must match the
-    current revision (412 otherwise).
+    it to exist. In credential-bound mode, send the revision from the last
+    Vault read as `expectedRevision`. Omission returns 400 and a stale revision
+    returns 412. In all mode the guard is optional. A stale revision in all
+    mode returns 409 on a classic sidecar and 412 on Fast Sandbox.
 
     For Fsb the merge is composed server-side (relay read → in-memory
     merge → relay replace) and validated by the egress vault; a rejected
     mutation never leaves a partially applied revision (last-good kept).
-    Other backends proxy the sandbox-side egress service. On 412, re-read
-    the state and retry with the fresh revision.
+    Other backends proxy the sandbox-side egress service, including its plain-text
+    error responses. After a stale revision or lost response, read the Vault again
+    and compare its metadata with the intended state. A recreated Vault can reuse
+    a revision. A sanitized read reveals neither its lineage nor secret values.
+    Resolve any uncertainty using your lifecycle records and credential source
+    before constructing a new mutation for the intended Vault.
 
     Args:
         sandbox_id (str):
@@ -197,14 +203,20 @@ def sync(
      Applies one atomic mutation set: `delete` first, then `replace`, then
     `add` (per set). Every mentioned name must resolve exactly once —
     `add` requires the name to be absent; `replace` and `delete` require
-    it to exist. `expectedRevision`, when provided, must match the
-    current revision (412 otherwise).
+    it to exist. In credential-bound mode, send the revision from the last
+    Vault read as `expectedRevision`. Omission returns 400 and a stale revision
+    returns 412. In all mode the guard is optional. A stale revision in all
+    mode returns 409 on a classic sidecar and 412 on Fast Sandbox.
 
     For Fsb the merge is composed server-side (relay read → in-memory
     merge → relay replace) and validated by the egress vault; a rejected
     mutation never leaves a partially applied revision (last-good kept).
-    Other backends proxy the sandbox-side egress service. On 412, re-read
-    the state and retry with the fresh revision.
+    Other backends proxy the sandbox-side egress service, including its plain-text
+    error responses. After a stale revision or lost response, read the Vault again
+    and compare its metadata with the intended state. A recreated Vault can reuse
+    a revision. A sanitized read reveals neither its lineage nor secret values.
+    Resolve any uncertainty using your lifecycle records and credential source
+    before constructing a new mutation for the intended Vault.
 
     Args:
         sandbox_id (str):
@@ -239,14 +251,20 @@ async def asyncio_detailed(
      Applies one atomic mutation set: `delete` first, then `replace`, then
     `add` (per set). Every mentioned name must resolve exactly once —
     `add` requires the name to be absent; `replace` and `delete` require
-    it to exist. `expectedRevision`, when provided, must match the
-    current revision (412 otherwise).
+    it to exist. In credential-bound mode, send the revision from the last
+    Vault read as `expectedRevision`. Omission returns 400 and a stale revision
+    returns 412. In all mode the guard is optional. A stale revision in all
+    mode returns 409 on a classic sidecar and 412 on Fast Sandbox.
 
     For Fsb the merge is composed server-side (relay read → in-memory
     merge → relay replace) and validated by the egress vault; a rejected
     mutation never leaves a partially applied revision (last-good kept).
-    Other backends proxy the sandbox-side egress service. On 412, re-read
-    the state and retry with the fresh revision.
+    Other backends proxy the sandbox-side egress service, including its plain-text
+    error responses. After a stale revision or lost response, read the Vault again
+    and compare its metadata with the intended state. A recreated Vault can reuse
+    a revision. A sanitized read reveals neither its lineage nor secret values.
+    Resolve any uncertainty using your lifecycle records and credential source
+    before constructing a new mutation for the intended Vault.
 
     Args:
         sandbox_id (str):
@@ -284,14 +302,20 @@ async def asyncio(
      Applies one atomic mutation set: `delete` first, then `replace`, then
     `add` (per set). Every mentioned name must resolve exactly once —
     `add` requires the name to be absent; `replace` and `delete` require
-    it to exist. `expectedRevision`, when provided, must match the
-    current revision (412 otherwise).
+    it to exist. In credential-bound mode, send the revision from the last
+    Vault read as `expectedRevision`. Omission returns 400 and a stale revision
+    returns 412. In all mode the guard is optional. A stale revision in all
+    mode returns 409 on a classic sidecar and 412 on Fast Sandbox.
 
     For Fsb the merge is composed server-side (relay read → in-memory
     merge → relay replace) and validated by the egress vault; a rejected
     mutation never leaves a partially applied revision (last-good kept).
-    Other backends proxy the sandbox-side egress service. On 412, re-read
-    the state and retry with the fresh revision.
+    Other backends proxy the sandbox-side egress service, including its plain-text
+    error responses. After a stale revision or lost response, read the Vault again
+    and compare its metadata with the intended state. A recreated Vault can reuse
+    a revision. A sanitized read reveals neither its lineage nor secret values.
+    Resolve any uncertainty using your lifecycle records and credential source
+    before constructing a new mutation for the intended Vault.
 
     Args:
         sandbox_id (str):

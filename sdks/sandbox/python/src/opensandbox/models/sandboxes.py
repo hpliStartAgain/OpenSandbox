@@ -668,7 +668,7 @@ class CredentialBindingMutationSet(BaseModel):
 
 
 class CredentialVaultPatchRequest(BaseModel):
-    """Credential Vault patch request."""
+    """Credential-bound PATCH requires the last read's revision. It is optional in explicit `all` mode."""
 
     expected_revision: int | None = Field(default=None, alias="expectedRevision")
     credentials: CredentialMutationSet | dict[str, object] | None = None
@@ -975,6 +975,12 @@ class SnapshotInfo(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+class CredentialProxyStatus(BaseModel):
+    """Current interception mode confirmed by the runtime."""
+
+    interception_mode: str
+
+
 class SandboxInfo(BaseModel):
     """
     Detailed information about a sandbox instance.
@@ -1002,6 +1008,7 @@ class SandboxInfo(BaseModel):
     platform: PlatformSpec | None = Field(
         default=None, description="Effective platform used for sandbox provisioning."
     )
+    credential_proxy: CredentialProxyStatus | None = None
     allocation: SandboxAllocation | None = Field(
         default=None,
         description="Current runtime-confirmed Pool allocation, when available.",

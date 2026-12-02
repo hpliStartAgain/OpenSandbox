@@ -307,7 +307,16 @@ export interface paths {
         };
         options?: never;
         head?: never;
-        /** Atomically mutate sandbox-local credentials and bindings */
+        /**
+         * Atomically mutate sandbox-local credentials and bindings
+         * @description In credential-bound mode, send the revision from the last Vault read as
+         *     `expectedRevision`. Omission returns 400 and a stale revision returns 412.
+         *     In all mode the guard is optional and a stale revision returns 409.
+         *     After a lost response, read the Vault and compare its metadata with the
+         *     intended state. A recreated Vault can reuse a revision. If its identity
+         *     or secret value is uncertain, consult your lifecycle records and credential
+         *     source before constructing a new mutation.
+         */
         patch: {
             parameters: {
                 query?: never;
@@ -578,7 +587,7 @@ export interface components {
             bindings: components["schemas"]["CredentialBinding"][];
         };
         CredentialVaultMutationRequest: {
-            /** @description Optional optimistic concurrency guard. */
+            /** @description Required in credential-bound mode. Omission returns 400 and a stale revision returns 412 in this mode. Optional in all mode. */
             expectedRevision?: number;
             credentials?: components["schemas"]["CredentialMutationSet"];
             bindings?: components["schemas"]["CredentialBindingMutationSet"];
@@ -796,7 +805,7 @@ export interface components {
                 "text/plain": string;
             };
         };
-        /** @description Credential Proxy prerequisites are not ready. */
+        /** @description Credential Proxy prerequisites are not ready, or a credential-bound PATCH supplied a stale revision. */
         PreconditionFailed: {
             headers: {
                 [name: string]: unknown;

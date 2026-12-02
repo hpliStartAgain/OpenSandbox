@@ -37,6 +37,7 @@ from opensandbox_server.services.validators import ensure_egress_runtime_compati
 from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
+    provision_mode_readback,
     validate_forward_mode_pod_spec,
 )
 from opensandbox_server.services.k8s.image_pull_secret_helper import (
@@ -163,6 +164,8 @@ class AgentSandboxProvider(WorkloadProvider):
         resource_requests: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Create an agent-sandbox Sandbox CRD workload."""
+        if egress_settings and egress_settings.require_credential_bound:
+            raise ValueError("credential-bound startup requires the dedicated BatchSandbox provider")
         if (extensions or {}).get("poolRef", "").strip():
             raise ValueError("poolRef is not supported by agent-sandbox.")
         if image_spec is None:
@@ -223,6 +226,7 @@ class AgentSandboxProvider(WorkloadProvider):
         else:
             sandbox["spec"]["shutdownTime"] = expires_at.isoformat()
         merged_pod_spec = sandbox.get("spec", {}).get("podTemplate", {}).get("spec", {})
+        provision_mode_readback(merged_pod_spec, egress_settings)
         if image_spec.auth:
             # Inject after the template merge: assigning before it would let
             # the runtime override replace template-provided imagePullSecrets.

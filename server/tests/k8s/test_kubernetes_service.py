@@ -125,6 +125,39 @@ class TestKubernetesSandboxServiceCreate:
         assert "dns+nft" in exc_info.value.detail["message"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["unsupported", "unknown", "activation", "replaced"])
+    async def test_credential_bound_create_only_rolls_back_its_own_uid(
+        self, k8s_service, create_sandbox_request, failure
+    ):
+        from opensandbox_server.services.k8s.workload_provider import GuardedCreateError
+
+        create_sandbox_request.network_policy = NetworkPolicy(default_action="deny", egress=[])
+        create_sandbox_request.credential_proxy = CredentialProxyConfig(enabled=True)
+        k8s_service.app_config.egress = EgressConfig(
+            image="egress:test", mode="dns+nft", credential_proxy_interception_mode="credential-bound"
+        )
+        provider = k8s_service.workload_provider
+        provider.supports_credential_bound_pod = failure != "unsupported"
+        if failure == "unknown":
+            provider.create_workload.side_effect = RuntimeError("lost backend CREATE response")
+        if failure == "activation":
+            provider.create_workload.side_effect = GuardedCreateError("original")
+        provider.create_workload.return_value = {"name": "sandbox", "uid": "original"}
+        with patch.object(k8s_service, "_wait_for_sandbox_ready", return_value={"metadata": {"uid": "successor"}}):
+            with pytest.raises(HTTPException) as rejected:
+                await k8s_service.create_sandbox(create_sandbox_request)
+        if failure == "unsupported":
+            assert rejected.value.status_code == 400
+            provider.create_workload.assert_not_called()
+        if failure == "replaced":
+            assert rejected.value.status_code == 409
+        if failure in ("activation", "replaced"):
+            assert provider.rollback_credential_bound_create.call_args.args[-1] == "original"
+        else:
+            provider.rollback_credential_bound_create.assert_not_called()
+        provider.delete_workload.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_create_sandbox_with_valid_request_succeeds(
         self, k8s_service, create_sandbox_request, mock_workload
     ):

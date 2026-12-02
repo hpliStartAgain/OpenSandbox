@@ -75,6 +75,7 @@ public class SandboxesAdapterTests
         SandboxInfo sandbox = await adapter.GetSandboxAsync("sbx-1");
 
         sandbox.ExpiresAt.Should().BeNull();
+        sandbox.CredentialProxy.Should().BeNull();
         sandbox.Allocation.Should().BeNull();
         sandbox.Platform.Should().NotBeNull();
         sandbox.Platform!.Arch.Should().Be("amd64");
@@ -91,6 +92,7 @@ public class SandboxesAdapterTests
           "status": { "state": "Running" },
           "entrypoint": ["/bin/sh"],
           "createdAt": "2026-03-14T12:00:00Z",
+          "credentialProxy": {"interceptionMode": "credential-bound"},
           "allocation": {
             "mode": "pool",
             "poolRef": "default/python",
@@ -102,6 +104,7 @@ public class SandboxesAdapterTests
 
         SandboxInfo sandbox = await adapter.GetSandboxAsync("sbx-pool");
 
+        sandbox.CredentialProxy!.InterceptionMode.Should().Be("credential-bound");
         sandbox.Allocation.Should().NotBeNull();
         sandbox.Allocation!.Mode.Should().Be("pool");
         sandbox.Allocation.PoolRef.Should().Be("default/python");

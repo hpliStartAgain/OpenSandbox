@@ -548,7 +548,7 @@ class CredentialVaultMutationRequest(BaseModel):
 
     expected_revision: Optional[int] = Field(
         default=None,
-        description="Optional optimistic concurrency guard; mismatch fails with 412.",
+        description="Required in credential-bound mode. Omission returns 400 and a stale revision returns 412 in this mode. Optional in all mode.",
     )
     credentials: Optional[CredentialMutationSet] = Field(
         default=None, description="Credential mutations (add/replace/delete)."
@@ -1346,6 +1346,13 @@ class AllocationSummary(BaseModel):
     )
 
 
+class CredentialProxyStatus(BaseModel):
+    """Runtime-confirmed mode for a single sandbox detail response."""
+
+    interception_mode: Literal["credential-bound"]
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
 class Sandbox(BaseModel):
     """
     Runtime execution environment provisioned from a container image.
@@ -1370,6 +1377,9 @@ class Sandbox(BaseModel):
     extensions: Optional[Dict[str, str]] = Field(
         None,
         description="Opaque extension data restored from provider-specific storage",
+    )
+    credential_proxy: Optional[CredentialProxyStatus] = Field(
+        None, description="Current runtime-confirmed Credential Proxy mode. Omitted when unknown.",
     )
     allocation: Optional[AllocationSummary] = Field(
         None,

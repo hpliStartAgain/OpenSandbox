@@ -128,6 +128,9 @@ func (s *fastSandboxPolicyServer) selectRelayPolicy(r *http.Request, subj subjec
 	if !s.fenceMatchesLocked(subj, fence) {
 		return nil, http.StatusNotFound, "unknown subject"
 	}
+	if s.policyPublicationUnreadableLocked(subj) {
+		return nil, http.StatusServiceUnavailable, "subject policy publication pending"
+	}
 	if e := s.policies[subj]; e != nil && e.sealed {
 		return nil, http.StatusConflict, "subject policy is sealed (paused); the bundle copy is already taken"
 	}
@@ -151,7 +154,7 @@ func (s *fastSandboxPolicyServer) selectRelayPolicy(r *http.Request, subj subjec
 // handlePolicyRelayWrite serves PUT (full replace, create-when-absent) and
 // DELETE (revert to default-deny). The body is parsed and validated before
 // policyCommitMu is taken (a stalled or invalid client must never hold
-// it); the whole write — guards, decision, commit — serializes on it.
+// it). Credential-bound v1 holds a registration ticket through publication.
 func (s *fastSandboxPolicyServer) handlePolicyRelayWrite(w http.ResponseWriter, r *http.Request, subj subject.Subject) {
 	var doc policyRelayDocument
 	if r.Method == http.MethodPut {
@@ -197,6 +200,31 @@ func (s *fastSandboxPolicyServer) handlePolicyRelayWrite(w http.ResponseWriter, 
 		http.Error(w, "subject rebind in progress", http.StatusServiceUnavailable)
 		return
 	}
+	fence, registered := s.reg.Fence(subj)
+	if !registered {
+		http.Error(w, "unknown subject", http.StatusNotFound)
+		return
+	}
+	ticket, status := s.admitVaultWrite(r.Context(), subj, fence)
+	if status != 0 {
+		http.Error(w, "Policy write admission unavailable", status)
+		return
+	}
+	respond := s.commitRelayPolicyWrite(w, r, subj, fence, ticket, pol, expected)
+	if respond != nil {
+		respond(w)
+		return
+	}
+	if ticket != nil {
+		s.mu.Lock()
+		s.subjectDrain.releaseVaultWrite(ticket)
+		s.mu.Unlock()
+	}
+}
+
+// Staging and the optimistic revision check share the policy commit lock.
+// The caller waits for receiver and durable publication after this returns.
+func (s *fastSandboxPolicyServer) commitRelayPolicyWrite(w http.ResponseWriter, r *http.Request, subj subject.Subject, fence subject.Fencing, ticket *vaultWriteTicket, pol *policy.NetworkPolicy, expected *int64) func(http.ResponseWriter) {
 	// The decision must be commit-atomic or two racing replaces could land
 	// the same revision. Enforcement in the apply closures never runs
 	// under s.mu (it takes the registry write lock).
@@ -204,36 +232,46 @@ func (s *fastSandboxPolicyServer) handlePolicyRelayWrite(w http.ResponseWriter, 
 	defer s.policyCommitMu.Unlock()
 
 	// Registry reads before s.mu (lock order: registry → s.mu).
-	fence, ok := s.reg.Fence(subj)
-	if !ok {
+	current, ok := s.reg.Fence(subj)
+	if !ok || !current.Matches(fence) {
 		http.Error(w, "unknown subject", http.StatusNotFound)
-		return
+		return nil
 	}
 	if inc := strings.TrimSpace(r.Header.Get(constants.EgressVaultIncarnationHeader)); inc != "" && inc != fence.RuntimeInstanceID {
 		http.Error(w, "expectedIncarnation mismatch", http.StatusPreconditionFailed)
-		return
+		return nil
 	}
 	s.mu.Lock()
+	if ticket != nil && (!s.subjectDrain.ownsVaultWrite(ticket) || r.Context().Err() != nil) {
+		s.mu.Unlock()
+		http.Error(w, "Policy write admission changed", http.StatusServiceUnavailable)
+		return nil
+	}
 	if s.subjectRebindingLocked(subj) {
 		s.mu.Unlock()
 		http.Error(w, "subject rebind in progress", http.StatusServiceUnavailable)
-		return
+		return nil
 	}
 	if !s.fenceMatchesLocked(subj, fence) {
 		s.mu.Unlock()
 		http.Error(w, "unknown subject", http.StatusNotFound)
-		return
+		return nil
+	}
+	if err := s.checkSnapshotMutationLocked(subj); err != nil {
+		s.mu.Unlock()
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return nil
 	}
 	entry := s.policies[subj]
 	if entry != nil && entry.sealed {
 		s.mu.Unlock()
 		http.Error(w, "subject policy is sealed (paused); the bundle copy is already taken", http.StatusConflict)
-		return
+		return nil
 	}
 	if recovery := s.policyRecovery.Load(); recovery != nil {
 		s.mu.Unlock()
 		http.Error(w, "policy persistence recovery required: "+recovery.reason, http.StatusServiceUnavailable)
-		return
+		return nil
 	}
 	cur := int64(0)
 	if entry != nil {
@@ -241,29 +279,41 @@ func (s *fastSandboxPolicyServer) handlePolicyRelayWrite(w http.ResponseWriter, 
 	}
 	s.mu.Unlock()
 
-	if r.Method == http.MethodDelete {
-		if entry == nil {
-			http.Error(w, "subject has no recorded policy", http.StatusNotFound)
-			return
-		}
-		// Deletion is an authoritative tombstone at the successor revision.
-		s.deleteRelayPolicy(w, subj, fence, cur+1)
-		return
+	if r.Method == http.MethodDelete && entry == nil {
+		http.Error(w, "subject has no recorded policy", http.StatusNotFound)
+		return nil
 	}
-
-	// PUT: a conditional replace against an absent record is a 412, not a
-	// create (sidecar parity).
-	if expected != nil && entry == nil {
+	if expected != nil && (entry == nil || *expected != cur) {
 		http.Error(w, "expectedRevision mismatch", http.StatusPreconditionFailed)
-		return
-	}
-	if expected != nil && *expected != cur {
-		http.Error(w, "expectedRevision mismatch", http.StatusPreconditionFailed)
-		return
+		return nil
 	}
 	created := entry == nil
 	newRev := cur + 1
+	if ticket != nil {
+		if r.Method == http.MethodDelete {
+			pol = policy.DefaultDenyPolicy()
+		}
+		write, code, err := s.stagePolicyPublication(ticket, fence, pol, newRev, false)
+		if err != nil {
+			http.Error(w, err.Error(), code)
+			return nil
+		}
+		return func(w http.ResponseWriter) {
+			if !write.confirmed(r.Context()) {
+				http.Error(w, "Policy publication not confirmed", http.StatusServiceUnavailable)
+			} else if r.Method == http.MethodDelete {
+				w.WriteHeader(http.StatusNoContent)
+			} else {
+				writeJSON(w, putResponseStatus(created), policyRelayDocument{Revision: newRev, Policy: write.raw})
+			}
+		}
+	}
+	if r.Method == http.MethodDelete {
+		s.deleteRelayPolicy(w, subj, fence, newRev)
+		return nil
+	}
 	s.putRelayPolicy(w, r, subj, fence, pol, newRev, created)
+	return nil
 }
 
 // relayPolicyPrecondition extracts the effective precondition. The revision

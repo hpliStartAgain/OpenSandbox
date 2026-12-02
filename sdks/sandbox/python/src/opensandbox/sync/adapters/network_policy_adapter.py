@@ -20,9 +20,9 @@ Sync counterpart of :mod:`opensandbox.adapters.network_policy_adapter`:
 implements the Egress protocol against the lifecycle server
 (``/sandboxes/{sandboxId}/networkpolicy`` and
 ``/sandboxes/{sandboxId}/credential-vault``) instead of the sandbox-side
-egress sidecar. The server-side vault PATCH is atomic; a 412 means another
-writer won the revision — re-read and retry with the fresh
-``expected_revision``.
+egress sidecar. The server-side vault PATCH is atomic. After a revision
+conflict, read the Vault and reconcile it with your intended state before
+writing again.
 """
 
 import logging

@@ -19,6 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
+	"reflect"
 	"sort"
 	"sync"
 
@@ -90,17 +93,39 @@ func (v *Store) PreparePatch(req MutationRequest, pol *policy.NetworkPolicy) (*M
 func (v *Store) PrepareReplace(req ReplaceRequest, pol *policy.NetworkPolicy) (*MutationCandidate, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
+	return v.prepareReplaceLocked(req, pol, v.revision, v.exists)
+}
+
+// PrepareRetainedMutation prepares a whole-file repair after a v1 file could
+// be decoded but its contents failed policy validation. The caller must verify
+// the durable revision and fence before publication. A nil replacement deletes it.
+func (v *Store) PrepareRetainedMutation(revision int64, req *ReplaceRequest, pol *policy.NetworkPolicy) (*MutationCandidate, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if revision <= 0 || (v.exists && v.revision != revision) {
+		return nil, ErrRevisionConflict
+	}
+	if req == nil {
+		return v.prepareDeleteLocked(), nil
+	}
+	return v.prepareReplaceLocked(*req, pol, revision, true)
+}
+
+func (v *Store) prepareReplaceLocked(req ReplaceRequest, pol *policy.NetworkPolicy, revision int64, exists bool) (*MutationCandidate, error) {
 	expected, err := req.precondition()
 	if err != nil {
 		return nil, err
 	}
-	created := !v.exists
-	if expected != nil && (created || *expected != v.revision) {
-		return nil, fmt.Errorf("%w: expectedRevision %d does not match current revision %d", ErrRevisionConflict, *expected, v.revision)
+	created := !exists
+	if expected != nil && (created || *expected != revision) {
+		return nil, fmt.Errorf("%w: expectedRevision %d does not match current revision %d", ErrRevisionConflict, *expected, revision)
 	}
 	next := int64(1)
 	if !created {
-		next = v.revision + 1
+		if revision == math.MaxInt64 {
+			return nil, ErrRevisionConflict
+		}
+		next = revision + 1
 	}
 	credentials, bindings, err := v.buildCreate(req.CreateRequest, pol, next)
 	if err != nil {
@@ -111,6 +136,56 @@ func (v *Store) PrepareReplace(req ReplaceRequest, pol *policy.NetworkPolicy) (*
 	return candidate, nil
 }
 
+// PrepareReload validates an imported Vault at the revision recorded in its bundle.
+func (v *Store) PrepareReload(revision int64, req CreateRequest, pol *policy.NetworkPolicy) (*MutationCandidate, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	credentials, bindings, err := v.buildReload(revision, req, pol)
+	if err != nil {
+		return nil, err
+	}
+	return v.newCandidate(true, revision, credentials, bindings), nil
+}
+
+func (v *Store) buildReload(revision int64, req CreateRequest, pol *policy.NetworkPolicy) (map[string]record, map[string]Binding, error) {
+	if revision < 1 {
+		return nil, nil, fmt.Errorf("vault reload revision %d must be positive", revision)
+	}
+	return v.buildCreate(req, pol, revision)
+}
+
+// MatchesReload compares the complete persisted inputs against the published
+// revision using the same normalization as Reload. The rendered proxy view
+// omits unused credential sources and exchange resolver endpoints.
+func (v *Store) MatchesReload(revision int64, req CreateRequest, pol *policy.NetworkPolicy) bool {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if !v.exists || v.revision != revision {
+		return false
+	}
+	credentials, bindings, err := v.buildReload(revision, req, pol)
+	return err == nil && sameVaultInputs(v.credentials, v.bindings, credentials, bindings)
+}
+
+// SameSubjectVaultInputs compares the complete inputs of two v1 bundles before
+// registration. The destination's policy can only be validated at SET_BINDING.
+func SameSubjectVaultInputs(revision int64, published, incoming VaultFileBody) bool {
+	v := NewSubjectStore()
+	credentials, bindings, err := v.normalizeInputs(CreateRequest(published), revision)
+	if err != nil {
+		return false
+	}
+	nextCredentials, nextBindings, err := v.normalizeInputs(CreateRequest(incoming), revision)
+	return err == nil && sameVaultInputs(credentials, bindings, nextCredentials, nextBindings)
+}
+
+func sameVaultInputs(credentials map[string]record, bindings map[string]Binding, nextCredentials map[string]record, nextBindings map[string]Binding) bool {
+	return reflect.DeepEqual(bindings, nextBindings) &&
+		maps.EqualFunc(credentials, nextCredentials, func(a, b record) bool {
+			return a.SourceType == b.SourceType && reflect.DeepEqual(a.Source, b.Source)
+		})
+}
+
 // PrepareDelete creates an authoritative empty tombstone without publishing it.
 func (v *Store) PrepareDelete() (*MutationCandidate, error) {
 	v.mu.RLock()
@@ -118,9 +193,13 @@ func (v *Store) PrepareDelete() (*MutationCandidate, error) {
 	if !v.exists {
 		return nil, ErrNotFound
 	}
+	return v.prepareDeleteLocked(), nil
+}
+
+func (v *Store) prepareDeleteLocked() *MutationCandidate {
 	candidate := v.newCandidate(false, 0, make(map[string]record), make(map[string]Binding))
 	candidate.snapshot = &ActiveSnapshot{}
-	return candidate, nil
+	return candidate
 }
 
 func (v *Store) newCandidate(
@@ -284,6 +363,17 @@ func (v *Store) buildCreate(
 	pol *policy.NetworkPolicy,
 	revision int64,
 ) (map[string]record, map[string]Binding, error) {
+	credentials, bindings, err := v.normalizeInputs(req, revision)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := v.validateCandidate(credentials, bindings, pol); err != nil {
+		return nil, nil, err
+	}
+	return credentials, bindings, nil
+}
+
+func (v *Store) normalizeInputs(req CreateRequest, revision int64) (map[string]record, map[string]Binding, error) {
 	credentials := make(map[string]record, len(req.Credentials))
 	bindings := make(map[string]Binding, len(req.Bindings))
 	for _, credential := range req.Credentials {
@@ -305,9 +395,6 @@ func (v *Store) buildCreate(
 			return nil, nil, fmt.Errorf("duplicate binding name %q", normalized.Name)
 		}
 		bindings[normalized.Name] = normalized
-	}
-	if err := v.validateCandidate(credentials, bindings, pol); err != nil {
-		return nil, nil, err
 	}
 	return credentials, bindings, nil
 }

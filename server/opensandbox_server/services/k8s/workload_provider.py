@@ -57,6 +57,15 @@ class EgressWorkloadSettings:
     dns_upstreams: Optional[List[str]] = None
     sandbox_namespace: Optional[str] = None
     tenant_name: Optional[str] = None
+    require_credential_bound: bool = False
+
+
+class GuardedCreateError(RuntimeError):
+    """The gated backend was created but could not be activated."""
+
+    def __init__(self, uid: str):
+        super().__init__("Failed to activate credential-bound workload")
+        self.uid = uid
 
 
 class WorkloadProvider(ABC):
@@ -67,6 +76,12 @@ class WorkloadProvider(ABC):
     (BatchSandbox, agent-sandbox Sandbox, etc.) with a unified interface.
     """
     
+    supports_credential_bound_pod = False
+
+    def rollback_credential_bound_create(self, sandbox_id: str, namespace: str, uid: str) -> None:
+        """Delete only the backend incarnation created by this request."""
+        raise NotImplementedError
+
     @abstractmethod
     def create_workload(
         self,

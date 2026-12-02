@@ -30,6 +30,7 @@ import com.alibaba.opensandbox.sandbox.api.models.Snapshot
 import com.alibaba.opensandbox.sandbox.api.models.execd.Metrics
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.ActivityProbe
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialProxyConfig
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialProxyStatus
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.Host
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.IdlePolicy
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.NetworkPolicy
@@ -417,7 +418,9 @@ internal object SandboxModelConverter {
                 },
             metadata = metadata,
             extensions = extensions,
-        )
+        ).also { info ->
+            info.credentialProxy = credentialProxy?.let { CredentialProxyStatus(it.interceptionMode) }
+        }
     }
 
     /**

@@ -114,8 +114,9 @@ const (
 // per-subject policy files. The recorded policy is egress-held state; the
 // profile fails startup without it.
 const (
-	EnvEgressVaultDir  = "OPENSANDBOX_EGRESS_VAULT_DIR"
-	EnvEgressPolicyDir = "OPENSANDBOX_EGRESS_POLICY_DIR"
+	EnvEgressFSBVaultAuthority = "OPENSANDBOX_EGRESS_FSB_VAULT_AUTHORITY"
+	EnvEgressVaultDir          = "OPENSANDBOX_EGRESS_VAULT_DIR"
+	EnvEgressPolicyDir         = "OPENSANDBOX_EGRESS_POLICY_DIR"
 )
 
 const (
@@ -124,6 +125,7 @@ const (
 	EnvEgressMode                = "OPENSANDBOX_EGRESS_MODE"
 	EnvEgressHTTPAddr            = "OPENSANDBOX_EGRESS_HTTP_ADDR"
 	EnvEgressToken               = "OPENSANDBOX_EGRESS_TOKEN"
+	EnvModeReadbackKey           = "OPENSANDBOX_EGRESS_MODE_READBACK_KEY"
 	EnvCredentialProxySocket     = "OPENSANDBOX_CREDENTIAL_PROXY_SOCKET"
 	EnvEgressRules               = "OPENSANDBOX_EGRESS_RULES"
 	EnvEgressPolicyFile          = "OPENSANDBOX_EGRESS_POLICY_FILE"

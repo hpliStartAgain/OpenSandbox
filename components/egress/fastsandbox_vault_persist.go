@@ -36,6 +36,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
@@ -576,7 +577,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 			s.mu.Lock()
 			entry, live := s.vaults[subj]
 			if !live || entry.fence != fence {
-				s.setSubjectVaultEntryLocked(subj, vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence, vaultStateUnknown: true, degraded: "strict owner authority unavailable"})
+				s.setSubjectVaultEntryLocked(subj, vaultEntry{store: s.newSubjectStore(), fence: fence, vaultStateUnknown: true, degraded: "strict owner authority unavailable"})
 			}
 			s.mu.Unlock()
 			return
@@ -585,12 +586,13 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 			s.mu.Lock()
 			entry, live := s.vaults[subj]
 			if !live || entry.fence != fence || !entry.v2Verified {
-				s.setSubjectVaultEntryLocked(subj, vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence, vaultStateUnknown: true, vaultStateProtected: true, degraded: "Vault initialization verification required"})
+				s.setSubjectVaultEntryLocked(subj, vaultEntry{store: s.newSubjectStore(), fence: fence, vaultStateUnknown: true, vaultStateProtected: true, degraded: "Vault initialization verification required"})
 			}
 			s.mu.Unlock()
 			return
 		}
 	}
+	effective := s.reg.EffectiveOf(pol)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	protectedBefore := false
@@ -605,7 +607,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 		}
 	}
 	entry := vaultEntry{
-		store: credentialvault.NewSubjectStore(), fence: fence,
+		store: s.newSubjectStore(), fence: fence,
 		fileMeta: previousMeta, vaultStateProtected: protectedBefore,
 	}
 	fs, err := s.vaultFiles.storeFor(subj)
@@ -692,7 +694,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 				// empty so the public GET remains 404, and keep the file as
 				// the source of truth until v2 writes are implemented.
 				log.Infof("subject %s: deleted v2 vault state reloaded (stateRevision %d)", subj, vf.StateRevision)
-			} else if err := entry.store.Reload(vf.Revision, credentialvault.CreateRequest(body), pol); err != nil {
+			} else if err := s.reloadVaultFromRecord(entry.store, vf, body, pol, effective); err != nil {
 				entry.degraded = fmt.Sprintf("vault file reload rejected: %v", err)
 				entry.vaultStateUnknown = vf.Version >= credentialvault.VaultFileVersion2
 				log.Warnf("subject %s: %s (file kept; a policy/vault relay write heals the slice)", subj, entry.degraded)
@@ -733,4 +735,12 @@ func (s *fastSandboxPolicyServer) quarantineVaultFile(subj subject.Subject, fs v
 	if _, err := fs.Delete(); err != nil {
 		log.Errorf("subject %s: vault file quarantine failed (file left in place): %v", subj, err)
 	}
+}
+
+// Called under s.mu with the effective policy captured under policyCommitMu.
+func (s *fastSandboxPolicyServer) reloadVaultFromRecord(store *credentialvault.Store, vf credentialvault.VaultFile, body credentialvault.VaultFileBody, user, effective *policy.NetworkPolicy) error {
+	if d := s.subjectDrain; d != nil && d.tlsAdmission && vf.Version == credentialvault.VaultFileVersion && s.actionsAPIVersion != constants.ActionsAPIVersionV2 {
+		return store.ReloadForPublication(s.ctx, vf.Revision, credentialvault.CreateRequest(body), effective)
+	}
+	return store.Reload(vf.Revision, credentialvault.CreateRequest(body), user)
 }

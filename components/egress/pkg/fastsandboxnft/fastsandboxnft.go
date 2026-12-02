@@ -21,6 +21,7 @@ package fastsandboxnft
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os/exec"
@@ -111,7 +112,9 @@ var ErrLeaseRejected = fmt.Errorf("fastsandboxnft: DNS lease rejected by the ins
 // every table (re)build; ApplyAlwaysRulesReload also re-swaps
 // PortFloorDenyRanges at runtime.
 type Options struct {
-	DropTelemetry *droptelemetry.Runtime
+	// SubjectCutover enables credential-bound Actions v1 deny intervals.
+	SubjectCutover bool
+	DropTelemetry  *droptelemetry.Runtime
 
 	// BlockDoH443 drops TCP 443 to the DoH blocklist (or all TCP 443 when
 	// no blocklist is provided — strict mode). Same semantics as the sidecar
@@ -146,8 +149,11 @@ type Options struct {
 // it is the source for table rebuilds (subject removal) and the idempotency
 // guard for deny-first installs.
 type installedSubject struct {
-	att actionhandler.NetworkAttachment
-	pol *policy.NetworkPolicy // nil while denying
+	gate              *PolicyCutover
+	dns               *dnsEpoch
+	reviewEstablished bool
+	att               actionhandler.NetworkAttachment
+	pol               *policy.NetworkPolicy // nil while denying
 }
 
 // Applier applies per-subject rules to table TableName. All methods are safe
@@ -219,6 +225,12 @@ func NewApplier(r Runner, opts ...Options) *Applier {
 // new sandbox. A missing table is not an error (fallback retry without the
 // delete line).
 func (a *Applier) ApplyReset(ctx context.Context) error {
+	var retired []*dnsEpoch
+	defer func() {
+		for _, epoch := range retired {
+			epoch.drain()
+		}
+	}()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	ctx, finish := a.opts.DropTelemetry.BeginReplacement(ctx)
@@ -230,6 +242,12 @@ func (a *Applier) ApplyReset(ctx context.Context) error {
 	if err := a.applyWithMissingTableFallback(ctx, b.String()); err != nil {
 		telemetry.RecordNftablesUpdateFailed(telemetry.NftOpReset)
 		return err
+	}
+	for _, inst := range a.subjects {
+		if inst.dns != nil {
+			inst.dns.closed.Store(true)
+			retired = append(retired, inst.dns)
+		}
 	}
 	a.tableReady = true
 	a.subjects = make(map[subject.Subject]installedSubject)
@@ -296,6 +314,8 @@ func (a *Applier) ApplyDenyFirst(ctx context.Context, s subject.Subject, att act
 // is non-empty, appends it to the same atomic nft -f - transaction (used to
 // fold O(1) MITM set/map element updates into the deny-first batch).
 func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject, att actionhandler.NetworkAttachment, extraScript string) error {
+	var retired *dnsEpoch
+	defer func() { retired.drain() }()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	att = normalizeAttachment(att)
@@ -308,7 +328,18 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 			return err
 		}
 	}
+	next := installedSubject{att: att}
+	if a.opts.SubjectCutover {
+		next.dns = &dnsEpoch{}
+	}
 	if prev, ok := a.subjects[s]; ok {
+		writeRemoveCutover(&b, s, prev)
+		// A lifecycle reset of an active subject must fence old sockets and
+		// answered DNS queries as well as clearing the installed policy.
+		if a.opts.SubjectCutover && (prev.pol != nil || prev.reviewEstablished) {
+			next.gate = &PolicyCutover{subject: s, implicit: true, confirmed: true}
+			next.reviewEstablished = true
+		}
 		if err := writeSubjectResetFragment(&b, s, prev.att, att, a.opts.MitmRedirectPort); err != nil {
 			return err
 		}
@@ -317,6 +348,7 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 			return err
 		}
 	}
+	writeCutoverMember(&b, s, next)
 	if extraScript != "" {
 		b.WriteString(extraScript)
 	}
@@ -327,7 +359,11 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 		return err
 	}
 	a.tableReady = true
-	a.subjects[s] = installedSubject{att: att}
+	if prev := a.subjects[s]; prev.dns != nil {
+		retired = prev.dns
+		retired.closed.Store(true)
+	}
+	a.subjects[s] = next
 	delete(a.states, s) // deny-first: no policy, no leases (nft dyn sets were flushed)
 	a.recordRuleCountLocked()
 	telemetry.RecordNftablesUpdate()
@@ -338,11 +374,20 @@ func (a *Applier) ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject
 // one transaction; dynamic DNS-learned sets are untouched. Deny-first
 // subjects move to active only via this call.
 func (a *Applier) ApplyPolicy(ctx context.Context, s subject.Subject, pol *policy.NetworkPolicy) error {
+	return a.ApplyPolicyAtCutover(ctx, s, pol, nil)
+}
+
+// ApplyPolicyAtCutover requires the exact observed interval. Explicit writer
+// gates stay closed; only the matching lifecycle gate opens with this batch.
+func (a *Applier) ApplyPolicyAtCutover(ctx context.Context, s subject.Subject, pol *policy.NetworkPolicy, gate *PolicyCutover) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	inst, ok := a.subjects[s]
 	if !ok {
 		return ErrUnknownSubject
+	}
+	if inst.gate != gate || gate != nil && !gate.confirmed {
+		return errors.New("subject policy cutover changed")
 	}
 	if pol == nil {
 		pol = policy.DefaultDenyPolicy()
@@ -350,6 +395,13 @@ func (a *Applier) ApplyPolicy(ctx context.Context, s subject.Subject, pol *polic
 	var b strings.Builder
 	if err := writeSubjectPolicySwapFragment(&b, s, pol, a.opts.MitmRedirectPort); err != nil {
 		return err
+	}
+	if inst.reviewEstablished {
+		writeEstablishedReview(&b, s, pol)
+	}
+	if inst.gate != nil && inst.gate.implicit {
+		writeOpenCutover(&b, inst.att.IP)
+		inst.gate = nil
 	}
 	if _, err := a.run(ctx, b.String()); err != nil {
 		telemetry.RecordNftablesUpdateFailed(telemetry.NftOpStaticApply)
@@ -382,7 +434,7 @@ func (a *Applier) AddResolvedIPs(ctx context.Context, s subject.Subject, domain 
 	// Serialized with ApplyAlwaysRulesReload; inst.pol carries the always
 	// overlay and Evaluate is what the DNS selector used at query time.
 	// Deny-first subjects admit no leases.
-	if inst.pol == nil || inst.pol.Evaluate(domain) == policy.ActionDeny {
+	if inst.gate != nil || inst.pol == nil || inst.pol.Evaluate(domain) == policy.ActionDeny {
 		return ErrLeaseRejected
 	}
 	var b strings.Builder
@@ -434,6 +486,8 @@ func (a *Applier) trackDynamicIPs(s subject.Subject, ips []nftables.ResolvedIP) 
 // its kernel entries survive would turn the retry into a no-op that blocks
 // reuse of the same IP by a successor.
 func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
+	var retired *dnsEpoch
+	defer func() { retired.drain() }()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	inst, ok := a.subjects[s]
@@ -441,6 +495,7 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 		return nil
 	}
 	var b strings.Builder
+	writeRemoveCutover(&b, s, inst)
 	writeSubjectRemoveFragment(&b, s, inst.att, a.opts.MitmRedirectPort)
 	if _, err := a.run(ctx, b.String()); err != nil {
 		if ctx.Err() != nil {
@@ -452,6 +507,10 @@ func (a *Applier) Remove(ctx context.Context, s subject.Subject) error {
 			telemetry.RecordNftablesUpdateFailed(telemetry.NftOpRemove)
 			return rebuildErr
 		}
+	}
+	if inst.dns != nil {
+		retired = inst.dns
+		retired.closed.Store(true)
 	}
 	delete(a.subjects, s)
 	delete(a.states, s)
@@ -485,7 +544,10 @@ func (a *Applier) rebuildWithoutSubjectLocked(ctx context.Context, exclude subje
 		if err != nil {
 			return err
 		}
-		writeRemainingLeasesFragment(&b, subj, a.states[subj], now)
+		writeCutoverMember(&b, subj, inst)
+		if inst.gate == nil {
+			writeRemainingLeasesFragment(&b, subj, a.states[subj], now)
+		}
 	}
 	return a.applyWithMissingTableFallback(ctx, b.String())
 }
@@ -534,6 +596,8 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 			a.opts.PortFloorDenyRanges = previousFloor
 			return err
 		}
+		inst.pol = pol
+		writeCutoverMember(&b, subj, inst)
 	}
 	if err := a.applyWithMissingTableFallback(ctx, b.String()); err != nil {
 		a.opts.PortFloorDenyRanges = previousFloor
@@ -568,6 +632,13 @@ func (a *Applier) ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy
 func (a *Applier) writeTableHeader(b *strings.Builder) error {
 	fmt.Fprintf(b, "delete table inet %s\n", TableName)
 	fmt.Fprintf(b, "add table inet %s\n", TableName)
+	if a.opts.SubjectCutover {
+		if a.opts.MitmRedirectPort <= 0 {
+			return fmt.Errorf("subject policy cutover requires the interception input chain")
+		}
+		writeCutoverHeader(b, a.opts.PortFloorDenyRanges)
+		writeReviewedEstablished(b, "cutover_output", fmt.Sprintf("ct status dnat tcp sport %d ", a.opts.MitmRedirectPort))
+	}
 	fmt.Fprintf(b, "add map inet %s %s { type ipv4_addr : verdict; }\n", TableName, dispatchV4Map)
 	fmt.Fprintf(b, "add map inet %s %s { type ipv6_addr : verdict; }\n", TableName, dispatchV6Map)
 	fmt.Fprintf(b, "add map inet %s %s { type ipv4_addr : verdict; }\n", TableName, markingV4Map)
@@ -581,7 +652,12 @@ func (a *Applier) writeTableHeader(b *strings.Builder) error {
 	if a.opts.UpstreamProxy != nil {
 		a.writeUpstreamProxyStatic(b)
 	}
-	fmt.Fprintf(b, "add rule inet %s %s ct state established,related accept\n", TableName, dispatchChain)
+	if a.opts.SubjectCutover {
+		writeReviewedEstablished(b, dispatchChain, "")
+		fmt.Fprintf(b, "add rule inet %s %s ct state established,related return\n", TableName, dispatchChain)
+	} else {
+		fmt.Fprintf(b, "add rule inet %s %s ct state established,related accept\n", TableName, dispatchChain)
+	}
 	fmt.Fprintf(b, "add rule inet %s %s tcp dport 853 drop\n", TableName, dispatchChain)
 	fmt.Fprintf(b, "add rule inet %s %s udp dport 853 drop\n", TableName, dispatchChain)
 	// input enforcement chain for MITM traffic: accept-by-default, only
@@ -596,6 +672,9 @@ func (a *Applier) writeTableHeader(b *strings.Builder) error {
 			TableName, inputChain, inputPriority)
 		if a.opts.UpstreamProxy != nil {
 			a.writeUpstreamProxyInputRules(b)
+		}
+		if a.opts.SubjectCutover {
+			writeReviewedEstablished(b, inputChain, fmt.Sprintf("ct status dnat tcp dport %d ", a.opts.MitmRedirectPort))
 		}
 		fmt.Fprintf(b, "add rule inet %s %s ct state established,related accept\n", TableName, inputChain)
 	}
@@ -924,20 +1003,23 @@ func writeSubjectInputVerdictRules(b *strings.Builder, s subject.Subject, pol *p
 	if mitmPort <= 0 {
 		return
 	}
-	in := subjectChainIn(s)
+	writeOriginalDestinationRules(b, s, pol, subjectChainIn(s), "accept")
+}
+
+func writeOriginalDestinationRules(b *strings.Builder, s subject.Subject, pol *policy.NetworkPolicy, in, allowVerdict string) {
 	deny, allow := pol.PortScopedRules()
 	writeSubjectPortRules(b, in, deny, true, "drop")
 	fmt.Fprintf(b, "add rule inet %s %s ct original ip daddr @%s drop\n", TableName, in, denySetName(s, "v4"))
 	fmt.Fprintf(b, "add rule inet %s %s ct original ip6 daddr @%s drop\n", TableName, in, denySetName(s, "v6"))
-	writeSubjectPortRules(b, in, allow, true, "accept")
-	fmt.Fprintf(b, "add rule inet %s %s ct original ip daddr @%s accept\n", TableName, in, dynSetName(s, "v4"))
-	fmt.Fprintf(b, "add rule inet %s %s ct original ip6 daddr @%s accept\n", TableName, in, dynSetName(s, "v6"))
-	fmt.Fprintf(b, "add rule inet %s %s ct original ip daddr @%s accept\n", TableName, in, allowSetName(s, "v4"))
-	fmt.Fprintf(b, "add rule inet %s %s ct original ip6 daddr @%s accept\n", TableName, in, allowSetName(s, "v6"))
+	writeSubjectPortRules(b, in, allow, true, allowVerdict)
+	fmt.Fprintf(b, "add rule inet %s %s ct original ip daddr @%s %s\n", TableName, in, dynSetName(s, "v4"), allowVerdict)
+	fmt.Fprintf(b, "add rule inet %s %s ct original ip6 daddr @%s %s\n", TableName, in, dynSetName(s, "v6"), allowVerdict)
+	fmt.Fprintf(b, "add rule inet %s %s ct original ip daddr @%s %s\n", TableName, in, allowSetName(s, "v4"), allowVerdict)
+	fmt.Fprintf(b, "add rule inet %s %s ct original ip6 daddr @%s %s\n", TableName, in, allowSetName(s, "v6"), allowVerdict)
 	if pol == nil || pol.DefaultAction == policy.ActionDeny {
 		fmt.Fprintf(b, "add rule inet %s %s drop\n", TableName, in)
 	} else {
-		fmt.Fprintf(b, "add rule inet %s %s accept\n", TableName, in)
+		fmt.Fprintf(b, "add rule inet %s %s %s\n", TableName, in, allowVerdict)
 	}
 }
 

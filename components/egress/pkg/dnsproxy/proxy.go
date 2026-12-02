@@ -80,6 +80,8 @@ type Proxy struct {
 	// result denies the query (fail closed); the returned denyReason carries
 	// the selector's actual reason for the denial log.
 	queryPolicySelector func(remoteAddr netip.Addr) (*QueryPolicy, string)
+	replyPermit         func(netip.Addr) ReplyPermit
+	sidecarOrigins      atomic.Pointer[func() *HTTPOrigins]
 
 	// Hosts whose successful outbound DNS log line should be suppressed (audit
 	// errors are still logged). Loaded once at startup; nil means "log all".
@@ -247,19 +249,34 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	domain := q.Name
 	host := normalizeDNSHost(domain)
 
+	var permit ReplyPermit
+	if p.replyPermit != nil {
+		permit = p.replyPermit(requestRemoteAddr(w))
+		if permit == nil {
+			fail := new(dns.Msg)
+			fail.SetRcode(r, dns.RcodeServerFailure)
+			p.writeReply(w, r, fail, telemetry.DNSReplyStagePolicyError)
+			return
+		}
+	}
+
 	// Infrastructure domains (e.g. a configured upstream CONNECT proxy) resolve
 	// outside the sandbox policy and never populate the sandbox allow sets —
 	// their answers go to the infra callback, which is UID-scoped in nft. An
 	// infra name stays resolvable even under a deny-all policy; reachability
 	// remains gated by the uid-scoped nft rule, not by DNS secrecy.
 	if cb := p.infraCallback(host); cb != nil {
-		p.forwardAndReply(w, r, domain, host, false, func(domain string, ips []nftables.ResolvedIP) error {
+		p.forwardAndReply(w, r, domain, host, false, permit, nil, func(domain string, ips []nftables.ResolvedIP) error {
 			cb(domain, ips)
 			return nil
 		})
 		return
 	}
 
+	var origins *HTTPOrigins
+	if pick := p.sidecarOrigins.Load(); pick != nil {
+		origins = (*pick)()
+	}
 	policyToEval := p.currentPolicy()
 	notifyResolved := p.onResolved
 	if sel := p.queryPolicySelector; sel != nil {
@@ -281,6 +298,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 			return
 		}
 		policyToEval = qp.Policy
+		origins = qp.HTTPOrigins
 		notifyResolved = qp.OnResolved
 		if notifyResolved == nil {
 			notifyResolved = p.onResolved
@@ -297,14 +315,14 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	p.forwardAndReply(w, r, domain, host, policyToEval != nil, notifyResolved)
+	p.forwardAndReply(w, r, domain, host, policyToEval != nil, permit, origins, notifyResolved)
 }
 
 // forwardAndReply resolves r (locally for sandbox.host.local, otherwise upstream)
 // and answers w; a successful answer feeds notify (infra callback or the policy's
 // resolved-IP callback) before the reply is written. Failed policy installation
 // returns SERVFAIL without addresses.
-func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host string, policyEvaluated bool, notify func(string, []nftables.ResolvedIP) error) {
+func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host string, policyEvaluated bool, permit ReplyPermit, origins *HTTPOrigins, notify func(string, []nftables.ResolvedIP) error) {
 	// The root's policy key is empty, but its name in a log record is ".".
 	logHost := cmp.Or(host, domain)
 	var resp *dns.Msg
@@ -327,6 +345,22 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 		}
 		telemetry.RecordDNSForward(elapsed)
 	}
+	var received time.Time
+	if origins != nil && host != sandboxHostLocalDomain {
+		received = origins.now()
+	}
+	publish := func() { p.publishAnswer(w, r, resp, domain, host, policyEvaluated, origins, received, notify) }
+	if permit == nil {
+		publish()
+	} else if !permit(publish) {
+		fail := new(dns.Msg)
+		fail.SetRcode(r, dns.RcodeServerFailure)
+		p.writeReply(w, r, fail, telemetry.DNSReplyStagePolicyError)
+	}
+}
+
+func (p *Proxy) publishAnswer(w dns.ResponseWriter, r, resp *dns.Msg, domain, host string, policyEvaluated bool, origins *HTTPOrigins, received time.Time, notify func(string, []nftables.ResolvedIP) error) {
+	logHost := cmp.Or(host, domain)
 	if err := p.maybeNotifyResolvedWith(domain, resp, notify); err != nil {
 		// The resolver succeeded: do not classify grant installation as an
 		// upstream failure or retry another resolver.
@@ -342,7 +376,9 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 	if upstreamNetwork(w) == "udp" && r.IsEdns0() == nil {
 		fitClassicUDPReply(resp)
 	}
-	p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer)
+	if p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer) && !received.IsZero() {
+		origins.observe(r, resp, received)
+	}
 }
 
 func resolveSandboxHostLocalIP() (netip.Addr, bool) {
@@ -420,7 +456,7 @@ func fitClassicUDPReply(resp *dns.Msg) {
 // decided and still never reach the client (e.g. the kernel cannot route it
 // back to a REDIRECTed flow); until the error was reported, such windows were
 // indistinguishable from "query never handled" (issue #1704).
-func (p *Proxy) writeReply(w dns.ResponseWriter, r *dns.Msg, resp *dns.Msg, stage string) {
+func (p *Proxy) writeReply(w dns.ResponseWriter, r *dns.Msg, resp *dns.Msg, stage string) bool {
 	if err := w.WriteMsg(resp); err != nil {
 		telemetry.RecordDNSReplyFailed(stage)
 		qname := "."
@@ -429,7 +465,9 @@ func (p *Proxy) writeReply(w dns.ResponseWriter, r *dns.Msg, resp *dns.Msg, stag
 		}
 		log.Warnf("[dns] reply write failed (stage=%s remote=%s question=%q): %v",
 			stage, requestRemoteAddr(w), qname, err)
+		return false
 	}
+	return true
 }
 
 // requestRemoteAddr extracts the client IP from a DNS response writer.
@@ -456,8 +494,21 @@ func (p *Proxy) currentPolicy() *policy.NetworkPolicy {
 // callback selected by SetQueryPolicySelector. Installation must succeed before
 // the reply is sent. OnResolved may be nil; the proxy then uses its global callback.
 type QueryPolicy struct {
-	Policy     *policy.NetworkPolicy
-	OnResolved func(domain string, ips []nftables.ResolvedIP) error
+	// HTTPOrigins belongs to the exact subject registration and decision chosen at query start.
+	HTTPOrigins *HTTPOrigins
+	Policy      *policy.NetworkPolicy
+	OnResolved  func(domain string, ips []nftables.ResolvedIP) error
+}
+
+// ReplyPermit publishes a completed resolution while its pinned subject
+// registration can still receive the answer.
+type ReplyPermit = func(publish func()) bool
+
+// SetReplyPermit pins a source registration before lookup, including
+// infrastructure queries. A revoked permit suppresses both the upstream
+// answer and any lease that publishing the answer would install.
+func (p *Proxy) SetReplyPermit(pin func(netip.Addr) ReplyPermit) {
+	p.replyPermit = pin
 }
 
 // SetQueryPolicySelector installs the per-query policy dispatch (fast-sandbox
@@ -467,6 +518,12 @@ type QueryPolicy struct {
 // in the denial log (empty falls back to "unknown source").
 func (p *Proxy) SetQueryPolicySelector(sel func(remoteAddr netip.Addr) (*QueryPolicy, string)) {
 	p.queryPolicySelector = sel
+}
+
+// SetSidecarOrigins selects the committed sidecar revision before evaluating each
+// DNS query. A reply finishing after a revision change only reaches its old scope.
+func (p *Proxy) SetSidecarOrigins(pick func() *HTTPOrigins) {
+	p.sidecarOrigins.Store(&pick)
 }
 
 // SetLogSkip replaces the set of hosts whose successful DNS outbound log line

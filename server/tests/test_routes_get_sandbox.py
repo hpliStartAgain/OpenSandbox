@@ -17,8 +17,11 @@ from datetime import datetime, timedelta, timezone
 from fastapi.exceptions import HTTPException
 from fastapi.testclient import TestClient
 
+from unittest.mock import AsyncMock
+
 from opensandbox_server.api import lifecycle
-from opensandbox_server.api.schema import AllocationSummary, ImageSpec, Sandbox, SandboxStatus
+from opensandbox_server.api.schema import AllocationSummary, CredentialProxyStatus, ImageSpec, Sandbox, SandboxStatus
+from opensandbox_server.services.interception_mode import ModeReadbackTarget
 
 
 def test_get_sandbox_returns_service_payload(
@@ -28,9 +31,13 @@ def test_get_sandbox_returns_service_payload(
 ) -> None:
     now = datetime.now(timezone.utc)
 
+    target = ModeReadbackTarget("127.0.0.1:18080", "00" * 32)
+    probe = AsyncMock(return_value=CredentialProxyStatus(interception_mode="credential-bound"))
+    monkeypatch.setattr(lifecycle, "read_interception_mode", probe)
+
     class StubService:
         @staticmethod
-        def get_sandbox(sandbox_id: str) -> Sandbox:
+        def get_sandbox_detail(sandbox_id: str):
             assert sandbox_id == "sbx-001"
             return Sandbox(
                 id=sandbox_id,
@@ -41,7 +48,7 @@ def test_get_sandbox_returns_service_payload(
                 entrypoint=["python", "-V"],
                 expiresAt=now + timedelta(hours=1),
                 createdAt=now,
-            )
+            ), target
 
     monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
 
@@ -49,6 +56,9 @@ def test_get_sandbox_returns_service_payload(
 
     assert response.status_code == 200
     payload = response.json()
+    assert response.headers["cache-control"] == "no-store"
+    probe.assert_awaited_once_with(target)
+    assert payload["credentialProxy"] == {"interceptionMode": "credential-bound"}
     assert payload["id"] == "sbx-001"
     assert payload["status"]["state"] == "Running"
     assert payload["image"]["uri"] == "python:3.11"
@@ -66,7 +76,7 @@ def test_get_sandbox_propagates_not_found(
 ) -> None:
     class StubService:
         @staticmethod
-        def get_sandbox(sandbox_id: str) -> Sandbox:
+        def get_sandbox_detail(sandbox_id: str):
             raise HTTPException(
                 status_code=404,
                 detail={
@@ -95,7 +105,7 @@ def test_get_sandbox_omits_none_fields(
 
     class StubService:
         @staticmethod
-        def get_sandbox(sandbox_id: str) -> Sandbox:
+        def get_sandbox_detail(sandbox_id: str):
             return Sandbox(
                 id=sandbox_id,
                 image=ImageSpec(uri="python:3.11"),
@@ -104,7 +114,7 @@ def test_get_sandbox_omits_none_fields(
                 entrypoint=["python", "-V"],
                 expiresAt=None,
                 createdAt=now,
-            )
+            ), None
 
     monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
 
@@ -114,6 +124,7 @@ def test_get_sandbox_omits_none_fields(
     payload = response.json()
     assert "expiresAt" not in payload
     assert "metadata" not in payload
+    assert "credentialProxy" not in payload
     assert "allocation" not in payload
     assert "reason" not in payload["status"]
     assert "message" not in payload["status"]

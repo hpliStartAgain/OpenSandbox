@@ -349,14 +349,20 @@ paths:
         Applies one atomic mutation set: `delete` first, then `replace`, then
         `add` (per set). Every mentioned name must resolve exactly once —
         `add` requires the name to be absent; `replace` and `delete` require
-        it to exist. `expectedRevision`, when provided, must match the
-        current revision (412 otherwise).
+        it to exist. In credential-bound mode, send the revision from the last
+        Vault read as `expectedRevision`. Omission returns 400 and a stale revision
+        returns 412. In all mode the guard is optional. A stale revision in all
+        mode returns 409 on a classic sidecar and 412 on Fast Sandbox.
 
         For Fsb the merge is composed server-side (relay read → in-memory
         merge → relay replace) and validated by the egress vault; a rejected
         mutation never leaves a partially applied revision (last-good kept).
-        Other backends proxy the sandbox-side egress service. On 412, re-read
-        the state and retry with the fresh revision.
+        Other backends proxy the sandbox-side egress service, including its plain-text
+        error responses. After a stale revision or lost response, read the Vault again
+        and compare its metadata with the intended state. A recreated Vault can reuse
+        a revision. A sanitized read reveals neither its lineage nor secret values.
+        Resolve any uncertainty using your lifecycle records and credential source
+        before constructing a new mutation for the intended Vault.
       requestBody:
         required: true
         content:
@@ -374,7 +380,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/CredentialVaultState'
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: Invalid mutation, including a missing credential-bound revision.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+            text/plain:
+              schema:
+                type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -382,9 +398,29 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          $ref: '#/components/responses/Conflict'
+          description: Conflict, including a stale revision on a classic sidecar in all mode.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+            text/plain:
+              schema:
+                type: string
         '412':
-          $ref: '#/components/responses/PreconditionFailed'
+          description: A revision or Credential Proxy readiness precondition failed.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+            text/plain:
+              schema:
+                type: string
         '500':
           $ref: '#/components/responses/InternalServerError'
         '503':
@@ -1906,6 +1942,9 @@ components:
             type: string
           description: Opaque extension data restored from provider-specific storage
 
+        credentialProxy:
+          $ref: '#/components/schemas/CredentialProxyStatus'
+
         allocation:
           $ref: '#/components/schemas/AllocationSummary'
           description: |
@@ -2707,6 +2746,18 @@ components:
             $ref: '#/components/schemas/NetworkRule'
       additionalProperties: false
 
+    CredentialProxyStatus:
+      type: object
+      readOnly: true
+      description: Confirmed effective state returned by getSandbox when the runtime supplies current evidence. Absence means unknown.
+      required:
+        - interceptionMode
+      properties:
+        interceptionMode:
+          type: string
+          readOnly: true
+          description: Effective interception mode reported by the live sidecar. Currently only credential-bound is confirmed.
+
     CredentialProxyConfig:
       type: object
       description: |
@@ -2799,7 +2850,7 @@ components:
       properties:
         expectedRevision:
           type: integer
-          description: Optional optimistic concurrency guard; mismatch fails with 412.
+          description: Required in credential-bound mode. Omission returns 400 and a stale revision returns 412 in this mode. Optional in all mode.
         credentials:
           $ref: '#/components/schemas/CredentialMutationSet'
         bindings:

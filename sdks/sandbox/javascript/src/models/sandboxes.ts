@@ -301,7 +301,7 @@ export interface CredentialVaultCreateRequest extends Record<string, unknown> {
 
 export interface CredentialVaultPatchRequest extends Record<string, unknown> {
   /**
-   * Optional optimistic concurrency guard.
+   * Use the revision from the last Vault read. Credential-bound mode requires it. It is optional in explicit `all` mode.
    */
   expectedRevision?: number;
   credentials?: CredentialMutationSet;
@@ -476,7 +476,13 @@ export interface AllocationSummary extends Record<string, unknown> {
   state: "allocated";
 }
 
+export interface CredentialProxyStatus {
+  readonly interceptionMode: string;
+}
+
 export interface SandboxInfo extends Record<string, unknown> {
+  /** Current mode confirmed by the live sidecar. Absence means unknown. */
+  readonly credentialProxy?: CredentialProxyStatus;
   id: SandboxId;
   image?: ImageSpec;
   snapshotId?: string;

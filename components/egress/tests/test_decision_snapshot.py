@@ -98,6 +98,23 @@ class DecisionSnapshotTest(unittest.TestCase):
         self.assertIsNone(caught.exception.__context__)
         self.assertNotIn("never-log-me", repr(caught.exception))
 
+    def test_v2_overlay_identity(self):
+        value = dict(self.active(), version=2, userPolicyRevision=4,
+                     alwaysRules={"generation": 1, "digest": "a" * 64})
+        self.assertIsNone(decision.validate(self.snapshot(value)))
+        for field, invalid in (
+            ("alwaysRules", {"generation": True, "digest": "a" * 64}),
+            ("alwaysRules", {"generation": 0, "digest": "a" * 64}),
+            ("alwaysRules", {"generation": 2, "digest": "A" * 64}),
+            ("alwaysRules", {"generation": 2, "digest": "bad"}),
+            ("alwaysRules", {"generation": 2, "digest": "a" * 64, "extra": 1}),
+            ("userPolicyRevision", -1),
+            ("userPolicyRevision", False),
+            ("version", 1),
+        ):
+            with self.subTest(field=field, invalid=invalid):
+                self.assert_rejected(dict(value, **{field: invalid}))
+
     def test_accepts_active_and_authoritative_empty_payloads(self):
         active = self.snapshot(self.active())
         self.assertIsNone(decision.validate(active))

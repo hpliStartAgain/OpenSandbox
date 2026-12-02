@@ -120,6 +120,17 @@ class SubjectRuntimeTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             addon._configuration(self.environment(dict(self.bundle, DRAIN_TIMEOUT_SECONDS="30")))
 
+    def test_private_h2_stream_limits_require_complete_tls_handoff(self):
+        env = self.admission_environment()
+        prefix = "OPENSANDBOX_EGRESS_SUBJECT_REVISION_"
+        with self.assertRaises(SystemExit):
+            addon._configuration(dict(env, **{prefix+"H2_SUBJECT_STREAMS":"2"}))
+        full = dict(env, **{prefix+"H2_SUBJECT_STREAMS":"2", prefix+"H2_PROCESS_STREAMS":"4"})
+        self.assertEqual(addon._configuration(full)["H2_PROCESS_STREAMS"], 4)
+        for invalid in ("0", "04", "1048577"):
+            with self.subTest(value=invalid), self.assertRaises(SystemExit):
+                addon._configuration(dict(full, **{prefix+"H2_PROCESS_STREAMS":invalid}))
+
     @staticmethod
     def drain_threads():
         return [thread for thread in threading.enumerate()
@@ -131,6 +142,22 @@ class SubjectRuntimeTest(unittest.TestCase):
             DRAIN_TIMEOUT_SECONDS=drain))
         environment["OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"] = "[]"
         return environment
+
+    def test_invalid_static_handoff_fails_before_serving(self):
+        key = "OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"
+        for raw in (None, '["Private.example"]', '["b.example","a.example"]'):
+            with self.subTest(raw=raw):
+                env = self.admission_environment()
+                if raw is None:
+                    del env[key]
+                else:
+                    env[key] = raw
+                with patch.dict(os.environ, env, clear=True), patch("credential_bound.validate_live_options"):
+                    with self.assertRaises(SystemExit) as failure:
+                        addon.load(None)
+                self.assertEqual(str(failure.exception), addon._ERROR)
+                self.assertFalse(os.path.exists(self.bundle["SOCKET"]))
+                self.assertIsNone(addon._owner)
 
     def test_admission_loop_starts_once_reaches_registry_and_stops(self):
         import subject_admission

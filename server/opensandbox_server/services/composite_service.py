@@ -32,6 +32,7 @@ from opensandbox_server.api.schema import (
 from opensandbox_server.services.diagnostics import DiagnosticContext, DiagnosticResult
 from opensandbox_server.services.extension_service import ExtensionService
 from opensandbox_server.services.fast_sandbox.service import FastSandboxService
+from opensandbox_server.services.interception_mode import ModeReadbackTarget
 from opensandbox_server.services.k8s.kubernetes_service import KubernetesSandboxService
 from opensandbox_server.services.helpers import build_list_sandboxes_response
 from opensandbox_server.services.sandbox_service import SandboxService
@@ -99,6 +100,9 @@ class CompositeSandboxService(SandboxService, ExtensionService):
                     "message": "Cannot read the complete sandbox list.",
                 },
             ) from exc
+
+    def get_sandbox_detail(self, sandbox_id: str) -> tuple[Sandbox, ModeReadbackTarget | None]:
+        return self._backend(sandbox_id).get_sandbox_detail(sandbox_id)
 
     def get_sandbox(self, sandbox_id: str) -> Sandbox:
         return self._backend(sandbox_id).get_sandbox(sandbox_id)

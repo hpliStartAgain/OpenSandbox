@@ -818,6 +818,10 @@ class SandboxInfo(
     val extensions: Map<String, String>? = null,
     val allocation: SandboxAllocation? = null,
 ) {
+    /** Effective mode confirmed by the runtime during sandbox detail lookup. */
+    var credentialProxy: CredentialProxyStatus? = null
+        internal set
+
     constructor(
         id: String,
         status: SandboxStatus,
@@ -843,6 +847,8 @@ class SandboxInfo(
         allocation = null,
     )
 }
+
+class CredentialProxyStatus(val interceptionMode: String)
 
 /**
  * Current runtime-confirmed pool allocation for a sandbox.

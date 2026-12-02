@@ -105,6 +105,7 @@ func (s *Sandbox) GetCredentialVault(ctx context.Context) (*CredentialVaultState
 
 // PatchCredentialVault atomically mutates sandbox-local credentials and
 // bindings.
+// Credential-bound mode requires the revision from GetCredentialVault.
 func (s *Sandbox) PatchCredentialVault(ctx context.Context, req CredentialVaultPatchRequest) (*CredentialVaultState, error) {
 	if s.templateBacked() {
 		return s.lifecycle.PatchCredentialVault(ctx, s.id, req)

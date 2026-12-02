@@ -174,7 +174,7 @@ func TestFSBInterceptionStartupRejections(t *testing.T) {
 
 func clearFSBInterceptionEnv(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{constants.EnvFSBInterceptionMode, constants.EnvExperimentalRevisionRuntime, constants.EnvExperimentalFSBTLSAdmission} {
+	for _, name := range []string{constants.EnvFSBInterceptionMode, constants.EnvExperimentalRevisionRuntime, constants.EnvExperimentalFSBTLSAdmission, constants.EnvMitmproxyPassthroughHosts} {
 		t.Setenv(name, "")
 		require.NoError(t, os.Unsetenv(name))
 	}
@@ -280,18 +280,17 @@ func TestFSBInterceptionMitmproxyOptions(t *testing.T) {
 func TestFSBInterceptionDisabledStartupUnchanged(t *testing.T) {
 	clearFSBInterceptionEnv(t)
 	t.Setenv(constants.EnvFSBInterceptionMode, "all")
-	oldLookup, oldMode := fsbMitmproxyHome, startupFSBInterceptionMode
+	oldLookup := fsbMitmproxyHome
 	fsbMitmproxyHome = func() (string, error) {
 		t.Fatal("disabled switch must not read mitmproxy configuration")
 		return "", nil
 	}
-	t.Cleanup(func() { fsbMitmproxyHome, startupFSBInterceptionMode = oldLookup, oldMode })
+	t.Cleanup(func() { fsbMitmproxyHome = oldLookup })
 	before := os.Environ()
 	mode, err := revisionRuntimeStartup(constants.ProfileFastSandbox)
 	require.NoError(t, err)
 	require.Equal(t, fastSandboxInterceptionMode{explicit: true}, mode)
-	startupFSBInterceptionMode = &mode
-	owner, err := newFastSandboxSubjectLaunchOwner(false, -1, -1)
+	owner, err := newFastSandboxSubjectLaunchOwner(mode, "", -1, -1)
 	require.NoError(t, err)
 	require.Nil(t, owner)
 	require.Equal(t, before, os.Environ(), "startup must not rewrite child environment")

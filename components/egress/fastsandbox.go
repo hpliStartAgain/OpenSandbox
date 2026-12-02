@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
 	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/fastsandboxnft"
 	"github.com/alibaba/opensandbox/egress/pkg/iptables"
@@ -51,6 +52,17 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	actionsAPIVersion, err := constants.ParseFastSandboxActionsAPIVersion(os.Getenv(constants.EnvFastSandboxActionsAPIVersion))
 	if err != nil {
 		log.Fatalf("fast-sandbox Actions protocol: %v", err)
+	}
+	interceptionMode.staticPassthrough, err = fastSandboxStaticPassthrough(interceptionMode.credentialBound, actionsAPIVersion)
+	if err != nil {
+		log.Fatalf("fast-sandbox TLS passthrough: %v", err)
+	}
+	if err := validateActionInterceptionPair(actionsAPIVersion, interceptionMode); err != nil {
+		log.Fatalf("fast-sandbox Actions protocol: %v", err)
+	}
+	authorityMode := os.Getenv(constants.EnvEgressFSBVaultAuthority)
+	if authorityMode != "" && (authorityMode != "required" || !interceptionMode.credentialBound || actionsAPIVersion != constants.ActionsAPIVersion || strings.TrimSpace(os.Getenv(constants.EnvEgressVaultDir)) == "") {
+		log.Fatalf("Fast Sandbox Vault authority requires Actions v1, credential-bound, Vault persistence and the literal setting required")
 	}
 	if err := validateOwnerDomain(os.Getenv(constants.EnvEgressPolicyDir), actionsAPIVersion); err != nil {
 		log.Fatalf("fast-sandbox Actions domain: %v", err)
@@ -85,8 +97,9 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		log.Fatalf("drop telemetry configuration: %v", err)
 	}
 	defer closeDrop()
-	nftOptions := fastSandboxNftOptions(upstreamSpec)
+	nftOptions := fastSandboxNftOptions(upstreamSpec, alwaysDeny)
 	nftOptions.DropTelemetry = dropRuntime
+	nftOptions.SubjectCutover = interceptionMode.credentialBound && actionsAPIVersion == constants.ActionsAPIVersion && nftOptions.MitmRedirectPort > 0
 	podNft := fastsandboxnft.NewApplier(nil, nftOptions)
 	// Construct the resolver without starting its listener. Seed hostname
 	// containment BEFORE touching the previous generation's kernel table.
@@ -112,7 +125,12 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	log.Infof("fast-sandbox nftables table reset (stale rules cleared)")
 
 	fastSandboxSrv := newFastSandboxPolicyServer(ctx, reg, podNft)
+	fastSandboxSrv.staticPassthrough = interceptionMode.staticPassthrough
 	fastSandboxSrv.SetActionsAPIVersion(actionsAPIVersion)
+	fastSandboxSrv.requireVaultAuthority = authorityMode == "required"
+	if nftOptions.SubjectCutover {
+		fastSandboxSrv.publishedOverlay = credentialvault.OverlayIdentity{Generation: 1, Digest: policy.AlwaysRulesDigest(alwaysDeny, alwaysAllow)}
+	}
 	// The startup snapshot above is re-staged by the reload job every minute,
 	// so configmap-mounted rule changes need no restart.
 	fastSandboxSrv.SetAlwaysRuleLoader(loader)
@@ -159,7 +177,7 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	// rest of egress keeps serving policy actions.
 	mitmGate := mitmproxy.NewHealthGate()
 	var fastSandboxMitm *mitmTransparent
-	if mitm, err := startFastSandboxMitmproxyIfEnabled(mitmGate); err != nil {
+	if mitm, err := startFastSandboxMitmproxyIfEnabled(mitmGate, interceptionMode); err != nil {
 		if _, down := mitmGate.DownReason(); !down {
 			// Infrastructure failure (mitmdump binary, user, listen port):
 			// fatal, as before. Only pinned-CA failures are scoped to the
@@ -235,6 +253,15 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 			log.Infof("upstream proxy: literal endpoint %s:%d (profile-wide sandbox drop)", upstreamSpec.Host, upstreamSpec.Port)
 		}
 	}
+	if nftOptions.SubjectCutover {
+		proxy.SetReplyPermit(func(remote netip.Addr) dnsproxy.ReplyPermit {
+			subj, ok := reg.Resolve(subject.SubjectKey{SourceIP: remote})
+			if !ok {
+				return nil
+			}
+			return podNft.DNSReplyPermit(subj, remote)
+		})
+	}
 	proxy.SetQueryPolicySelector(func(remote netip.Addr) (*dnsproxy.QueryPolicy, string) {
 		s, ok := reg.Resolve(subject.SubjectKey{SourceIP: remote})
 		if !ok {
@@ -245,8 +272,13 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		if eff == nil {
 			return nil, "no effective policy for subject " + string(s)
 		}
+		var origins *dnsproxy.HTTPOrigins
+		if interceptionMode.credentialBound {
+			origins = fastSandboxSrv.httpOriginsForDNS(s, remote, eff)
+		}
 		return &dnsproxy.QueryPolicy{
-			Policy: eff,
+			HTTPOrigins: origins,
+			Policy:      eff,
 			OnResolved: func(domain string, ips []nftables.ResolvedIP) error {
 				addCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()
@@ -336,26 +368,11 @@ func sameStateDir(a, b string) bool {
 // enforcement chain for intercepted (DNATed) traffic; 0 when MITM is off),
 // and — when a chained upstream proxy is configured — the profile-wide
 // endpoint drop. Same semantics as the sidecar profile for the shared parts.
-func fastSandboxNftOptions(upstreamSpec *mitmproxy.UpstreamProxySpec) fastsandboxnft.Options {
+func fastSandboxNftOptions(upstreamSpec *mitmproxy.UpstreamProxySpec, alwaysDeny []policy.EgressRule) fastsandboxnft.Options {
 	opts := fastSandboxDoHOptions()
 	opts.UpstreamProxy = fastSandboxUpstreamEndpoint(upstreamSpec)
-	opts.PortFloorDenyRanges = fastSandboxPortFloor()
+	opts.PortFloorDenyRanges = alwaysFloorRanges(alwaysDeny)
 	return opts
-}
-
-// fastSandboxPortFloor reads reachable.ports.cap and returns its complement
-// as the profile-wide drop intervals. Load errors fail closed (the floor is
-// a platform control, not an optimization); a missing or empty file means
-// no floor.
-func fastSandboxPortFloor() []policy.PortRange {
-	allowed, err := policy.LoadReachablePortsCap()
-	if err != nil {
-		log.Fatalf("failed to load %s: %v", "reachable.ports.cap", err)
-	}
-	if len(allowed) == 0 {
-		return nil
-	}
-	return policy.DenyRangesForAllowedPorts(allowed)
 }
 
 // fastSandboxUpstreamEndpoint translates the validated chained upstream

@@ -40,6 +40,7 @@ export type { ConnectionConfigOptions, ConnectionProtocol } from "./config/conne
 
 export type {
   AllocationSummary,
+  CredentialProxyStatus,
   Credential,
   CredentialAuth,
   CredentialAuthMetadata,

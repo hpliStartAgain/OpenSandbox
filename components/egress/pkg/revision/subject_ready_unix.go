@@ -50,3 +50,43 @@ func CheckFreshSubjectSession(ctx context.Context, socketPath, token, control st
 	}
 	return nil
 }
+
+// ConfirmSubjectH2 enables the private candidate on a fresh authenticated child.
+// A legacy receiver, a stale control generation, or different limits reject startup.
+func ConfirmSubjectH2(ctx context.Context, socketPath, token, control string, subjectStreams, processStreams int) error {
+	type capability struct {
+		Control  string `json:"controlGeneration"`
+		Protocol string `json:"capability"`
+		Subject  int    `json:"subjectStreams"`
+		Process  int    `json:"processStreams"`
+	}
+	if !validSubjectString(control, 128) || subjectStreams < 1 || subjectStreams > 1<<20 ||
+		processStreams < 1 || processStreams > 1<<20 {
+		return ErrInvalidTransport
+	}
+	ipc, err := newSubjectIPCClient(socketPath, token)
+	if err != nil {
+		return err
+	}
+	defer ipc.client.CloseIdleConnections()
+	want := capability{control, "bound-h2-v1", subjectStreams, processStreams}
+	body, _ := json.Marshal(want)
+	status, data, err := ipc.post(ctx, "/v2/subjects/h2-capability", body)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return ErrTransportRejected
+	}
+	var receipt capability
+	err = decodeStrictObject(data, map[string]func(*json.Decoder) error{
+		"controlGeneration": func(d *json.Decoder) error { return d.Decode(&receipt.Control) },
+		"capability":        func(d *json.Decoder) error { return d.Decode(&receipt.Protocol) },
+		"subjectStreams":    func(d *json.Decoder) error { return d.Decode(&receipt.Subject) },
+		"processStreams":    func(d *json.Decoder) error { return d.Decode(&receipt.Process) },
+	})
+	if err != nil || receipt != want {
+		return ErrInvalidTransportResponse
+	}
+	return nil
+}

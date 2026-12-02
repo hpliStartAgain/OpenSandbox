@@ -15,6 +15,7 @@
 package credentialvault
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
@@ -54,12 +55,8 @@ func (v *Store) FreezeForPolicy(pol *policy.NetworkPolicy) (*PolicySnapshot, err
 	if err := v.validateCandidate(v.credentials, v.bindings, pol); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidCandidate, err)
 	}
-	for _, binding := range v.bindings {
-		for _, host := range binding.Match.Hosts {
-			if !pol.AllowsEntireHostSelector(host) {
-				return nil, fmt.Errorf("binding %q host %q is not entirely allowed by egress policy: %w", binding.Name, host, ErrInvalidCandidate)
-			}
-		}
+	if err := validatePolicyCoverage(v.bindings, pol); err != nil {
+		return nil, err
 	}
 	snapshot := ActiveSnapshot{Revision: v.revision}
 	if v.activeSnapshot != nil {
@@ -84,4 +81,34 @@ func (v *Store) ValidatePolicySnapshot(s *PolicySnapshot) error {
 		return ErrStaleCandidate
 	}
 	return nil
+}
+
+func validatePolicyCoverage(bindings map[string]Binding, pol *policy.NetworkPolicy) error {
+	for _, binding := range bindings {
+		for _, host := range binding.Match.Hosts {
+			if !pol.AllowsEntireHostSelector(host) {
+				return fmt.Errorf("binding %q host %q is not entirely allowed by egress policy: %w", binding.Name, host, ErrInvalidCandidate)
+			}
+		}
+	}
+	return nil
+}
+
+// ReloadForPublication rehydrates authorized input, pins its rendered bytes
+// and publishes the validated revision atomically to this Store. Callers own
+// the lifecycle authority and the policy/Vault mutation barrier.
+func (v *Store) ReloadForPublication(ctx context.Context, revision int64, req CreateRequest, effective *policy.NetworkPolicy) error {
+	candidate, err := v.PrepareReload(revision, req, effective)
+	if err != nil {
+		return err
+	}
+	defer candidate.Discard()
+	if err := validatePolicyCoverage(candidate.bindings, effective); err != nil {
+		return err
+	}
+	if _, err := candidate.ActiveSnapshot(ctx); err != nil {
+		return err
+	}
+	_, err = v.CommitCandidate(candidate)
+	return err
 }

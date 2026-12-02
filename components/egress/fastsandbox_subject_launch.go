@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/revision"
 )
@@ -35,19 +36,24 @@ const fastSandboxRevisionMaxSubjects = 4096
 const fastSandboxRevisionRetainedBudget int64 = 2 * fastSandboxRevisionMaxSubjects * defaultRevisionMaxSnapshotSize
 
 type fastSandboxSubjectSessionConfig struct {
-	parent       string
-	uid, gid     int
-	tlsAdmission bool
+	parent            string
+	uid, gid          int
+	tlsAdmission      bool
+	staticPassthrough mitmpassthrough.Config
+	// Private accept-test capability. Production leaves the two limits zero.
+	subjectH2Streams, processH2Streams int
 }
 
 // This is a shared-subject process session, not a sidecar ProcessSession. Its
 // caller stops/reaps the exact child before closing the private directory.
 type fastSandboxSubjectSession struct {
+	h2AcceptanceFile
 	root                      *os.Root
 	parent, directory         string
 	parentInfo, directoryInfo os.FileInfo
 	cfg                       fastSandboxSubjectSessionConfig
 	handoff                   mitmproxy.SubjectRevisionIPCConfig
+	pid                       int
 	client                    *revision.SubjectLifecycleClient // used exclusively by the drain worker after publication
 }
 
@@ -112,9 +118,11 @@ func newFastSandboxSubjectSession(cfg fastSandboxSubjectSessionConfig) (*fastSan
 		SessionToken: token, ControlGeneration: control,
 		MaxSubjects: fastSandboxRevisionMaxSubjects, MaxSnapshotBytes: defaultRevisionMaxSnapshotSize,
 		RetainedPayloadBudget: fastSandboxRevisionRetainedBudget,
+		SubjectH2Streams:      cfg.subjectH2Streams, ProcessH2Streams: cfg.processH2Streams,
 	}
 	if cfg.tlsAdmission {
 		s.handoff.TLSAdmission = true
+		s.handoff.StaticPassthrough = cfg.staticPassthrough
 		s.handoff.TLSCapacity = constants.EnvIntRange(constants.EnvFSBTLSCapacity, constants.DefaultFSBTLSCapacity, 1, 1<<20)
 		s.handoff.ProcessTLSCapacity = constants.EnvIntRange(constants.EnvFSBProcessTLSCapacity, constants.DefaultFSBProcessTLSCapacity, 1, 1<<20)
 		// Same operator setting, default and range as the sidecar live bundle.
@@ -166,6 +174,15 @@ func (s *fastSandboxSubjectSession) waitReady(ctx context.Context) error {
 			return revision.ErrTransportUnavailable
 		}
 		err := revision.CheckFreshSubjectSession(ctx, s.handoff.SocketPath, s.handoff.SessionToken, s.handoff.ControlGeneration)
+		if err == nil && s.handoff.SubjectH2Streams > 0 {
+			err = revision.ConfirmSubjectH2(ctx, s.handoff.SocketPath, s.handoff.SessionToken, s.handoff.ControlGeneration,
+				s.handoff.SubjectH2Streams, s.handoff.ProcessH2Streams)
+			if err == nil && fastSandboxPrivateH2Fixture {
+				if err := s.recordH2AcceptanceReceipt(); err != nil {
+					return errors.New("cannot record private H2 acceptance receipt")
+				}
+			}
+		}
 		if !errors.Is(err, revision.ErrTransportUnavailable) {
 			return err
 		}
@@ -183,9 +200,10 @@ func (s *fastSandboxSubjectSession) waitReady(ctx context.Context) error {
 // A replaced directory is never removed, even if its name is reused.
 func (s *fastSandboxSubjectSession) close() error {
 	defer s.root.Close()
+	receiptErr := s.removeH2AcceptanceReceipt()
 	info, err := s.root.Lstat(s.directory)
 	if os.IsNotExist(err) {
-		return nil
+		return receiptErr
 	}
 	if err != nil || !os.SameFile(info, s.directoryInfo) {
 		return revision.ErrTransportUnavailable
@@ -193,7 +211,7 @@ func (s *fastSandboxSubjectSession) close() error {
 	if err := s.root.RemoveAll(s.directory); err != nil {
 		return revision.ErrTransportUnavailable
 	}
-	return nil
+	return receiptErr
 }
 
 type fastSandboxSubjectLaunchOwner struct {
@@ -204,26 +222,26 @@ type fastSandboxSubjectLaunchOwner struct {
 	stop     func(*mitmproxy.Running)
 }
 
-func newFastSandboxSubjectLaunchOwner(enabled bool, uid, gid int) (*fastSandboxSubjectLaunchOwner, error) {
-	// The existing caller supplies its installation gate. Once startup has
-	// resolved the profile, use only that immutable result, including for restarts.
-	mode := fastSandboxInterceptionMode{installReceiver: enabled}
-	if startupFSBInterceptionMode != nil {
-		mode = *startupFSBInterceptionMode
-	}
-	enabled = mode.installReceiver
-	if !enabled {
+func newFastSandboxSubjectLaunchOwner(mode fastSandboxInterceptionMode, parent string, uid, gid int) (*fastSandboxSubjectLaunchOwner, error) {
+	if !mode.installReceiver {
 		return nil, nil
 	}
-	if err := os.MkdirAll(defaultRevisionSessionParent, 0o711); err != nil {
+	if err := os.MkdirAll(parent, 0o711); err != nil {
 		return nil, revision.ErrTransportUnavailable
 	}
 	// The same parent is used by sidecar sessions; retain its established mode.
-	if err := os.Chmod(defaultRevisionSessionParent, 0o711); err != nil {
+	if err := os.Chmod(parent, 0o711); err != nil {
 		return nil, revision.ErrTransportUnavailable
 	}
+	cfg := fastSandboxSubjectSessionConfig{
+		parent: parent, uid: uid, gid: gid,
+		tlsAdmission: mode.credentialBound, staticPassthrough: mode.staticPassthrough,
+	}
+	if fastSandboxPrivateH2Fixture && mode.credentialBound {
+		cfg.subjectH2Streams, cfg.processH2Streams = 2, 3
+	}
 	return &fastSandboxSubjectLaunchOwner{
-		cfg:      fastSandboxSubjectSessionConfig{parent: defaultRevisionSessionParent, uid: uid, gid: gid, tlsAdmission: mode.credentialBound},
+		cfg:      cfg,
 		sessions: make(map[*mitmproxy.Running]*fastSandboxSubjectSession),
 		// Subject and sidecar revision session owners use the same fixed 1s
 		// grace period, even when the outer shutdown caller allows longer.
@@ -265,6 +283,9 @@ func (o *fastSandboxSubjectLaunchOwner) launch(ctx context.Context, cfg mitmprox
 		return nil, fmt.Errorf("subject receiver startup: %w", err)
 	}
 	o.mu.Lock()
+	if running.Cmd != nil && running.Cmd.Process != nil {
+		session.pid = running.Cmd.Process.Pid
+	}
 	o.sessions[running] = session
 	o.mu.Unlock()
 	return running, nil
@@ -294,7 +315,7 @@ func (o *fastSandboxSubjectLaunchOwner) attach(s *fastSandboxPolicyServer, runni
 	defer o.mu.Unlock()
 	o.server = s
 	if session := o.sessions[running]; session != nil {
-		s.publishSubjectClient(session.client, session.handoff)
+		s.publishSubjectProcess(session.client, session.handoff, session.pid)
 	}
 }
 
@@ -309,7 +330,7 @@ func (o *fastSandboxSubjectLaunchOwner) published(running *mitmproxy.Running) {
 	defer o.mu.Unlock()
 	if o.server != nil {
 		if session := o.sessions[running]; session != nil {
-			o.server.publishSubjectClient(session.client, session.handoff)
+			o.server.publishSubjectProcess(session.client, session.handoff, session.pid)
 		}
 	}
 }

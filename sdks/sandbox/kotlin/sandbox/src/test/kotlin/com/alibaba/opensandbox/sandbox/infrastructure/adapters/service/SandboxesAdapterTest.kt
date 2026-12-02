@@ -716,6 +716,7 @@ class SandboxesAdapterTest {
                 "image": {
                     "uri": "ubuntu:latest"
                 },
+                "credentialProxy": {"interceptionMode": "credential-bound"},
                 "allocation": {
                     "mode": "pool",
                     "poolRef": "default/python",
@@ -735,6 +736,7 @@ class SandboxesAdapterTest {
         assertEquals(sandboxId, result.id)
         assertEquals(SandboxState.RUNNING, result.status.state)
         assertEquals("ubuntu:latest", result.image!!.image)
+        assertEquals("credential-bound", result.credentialProxy?.interceptionMode)
         assertEquals("pool", result.allocation!!.mode)
         assertEquals("default/python", result.allocation!!.poolRef)
         assertEquals("allocated", result.allocation!!.state)
@@ -773,6 +775,7 @@ class SandboxesAdapterTest {
 
         assertEquals(sandboxId, result.id)
         assertEquals(null, result.expiresAt)
+        assertEquals(null, result.credentialProxy)
         assertEquals(null, result.allocation)
     }
 

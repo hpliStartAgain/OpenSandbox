@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 import credential_bound
+import h2_transport_owner
 
 _DIRECTORY = Path(os.environ["H2_PRODUCTION_OBSERVATIONS"])
 _SCENARIO = os.environ.get("H2_PRODUCTION_SCENARIO", "normal")
@@ -67,7 +68,7 @@ def snapshot():
             ]
         handler = live._proxyserver.connections.get(client.id)
         chain = [] if handler is None else [
-            type(node).__name__ for node in credential_bound._layer_chain(handler.layer)
+            type(node).__name__ for node in h2_transport_owner._layer_chain(handler.layer)
         ]
         connections.append({
             "publication_epoch": epoch,

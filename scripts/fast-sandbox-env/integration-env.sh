@@ -236,6 +236,8 @@ IMG_BUILDER="${IMAGE_BUILDER:-opensandbox/fsb-sandboxtemplate-builder:dev}"
 IMG_OCI_TOOLS="${IMAGE_OCI_TOOLS:-opensandbox/oci-tools:dev}"
 IMG_RUNTIME="${IMAGE_RUNTIME:-opensandbox/fsb-firecracker-runtime:dev}"
 IMG_EGRESS="${EGRESS_IMAGE:-docker.io/opensandbox/egress:latest}"
+# shellcheck source=verify/credential-bound-h2.sh
+source "$SCRIPT_DIR/verify/credential-bound-h2.sh"
 
 # OverlayBD OCI stack, default on: one cluster serves both template paths.
 # Requires node ublk support (CONFIG_BLK_DEV_UBLK). Enables the in-cluster
@@ -1033,12 +1035,15 @@ build_images() {
 		bake_registry_ca_into_images
 	fi
 	log "building the OpenSandbox egress image ($IMG_EGRESS)"
-	# Context is the repo root (COPYs components/egress + components/internal).
-	# shellcheck disable=SC2086
-	docker build ${DOCKER_BUILD_FLAGS:-} --quiet \
-		--build-arg GOPROXY="${GOPROXY:-}" \
-		-f "$OSB_ROOT/components/egress/Dockerfile" -t "$IMG_EGRESS" "$OSB_ROOT" >/dev/null \
-		|| die "egress image build failed"
+	if cb_h2_fixture; then
+		cb_h2_build_image || die "private H2 egress image build failed"
+	else
+		# Context is the repo root (COPYs components/egress + components/internal).
+		# shellcheck disable=SC2086
+		docker build ${DOCKER_BUILD_FLAGS:-} --quiet --build-arg GOPROXY="${GOPROXY:-}" \
+			-f "$OSB_ROOT/components/egress/Dockerfile" -t "$IMG_EGRESS" "$OSB_ROOT" >/dev/null \
+			|| die "egress image build failed"
+	fi
 	log "building the OpenSandbox server image ($IMG_SERVER)"
 	# Context is server/ (self-contained Dockerfile).
 	# shellcheck disable=SC2086
@@ -4921,11 +4926,14 @@ bench_credential_bound() {
 	credential_bound_bench
 }
 
-credential_bound_stage() { # <description> <template-id>
+credential_bound_stage() { # <description> <template-id> <native|overlaybd>
+	if cb_h2_fixture && [[ "$(effective_egress_interception_mode)" != credential-bound ]]; then
+		fail "T17: private H2 fixture requires credential-bound interception"
+	fi
 	[[ "$(effective_egress_interception_mode)" == "credential-bound" ]] || return 0
 	# shellcheck source=verify/credential-bound.sh
 	source "$SCRIPT_DIR/verify/credential-bound.sh"
-	run_stage "$1" credential_bound_verify "$2"
+	run_stage "$1" credential_bound_verify "$2" "${3:-native}"
 }
 
 # The native lane is deliberately thin: the native-rootfs boot path plus the
@@ -4941,7 +4949,7 @@ verify_native() {
 	run_stage "end-to-end verify (API create -> gateway -> execd /ping)" opensandbox_verify "$TEMPLATE_ID" 3
 	# Lives in verify/network-security-rules.sh (the split copy this stage executes).
 	run_stage "egress network-security-rules verify (configmap -> kernel -> live traffic)" "$SCRIPT_DIR/verify/network-security-rules.sh"
-	credential_bound_stage "credential-bound interception verify (native template, OSEP-0023)" "$TEMPLATE_ID"
+	credential_bound_stage "credential-bound interception verify (native template, OSEP-0023)" "$TEMPLATE_ID" native
 	# Rootfs-only verify (FSEP-0001) on the native lane, default-on: the
 	# pinned fast-sandbox derives qualification from the deployment (managed
 	# VMM directory + the standard StateRoot this env renders), the fastlet
@@ -4997,6 +5005,7 @@ ublk_pool_ready() {
 verify_overlaybd() {
 	require_live_stack
 	[[ "$OCI_STACK" == 1 ]] || {
+		if cb_h2_fixture; then fail "T17 overlaybd NOT_RUN: OCI_STACK=0"; fi
 		log "OCI_STACK=0: overlaybd disabled; nothing to verify"
 		return 0
 	}
@@ -5028,7 +5037,7 @@ verify_overlaybd() {
 	run_stage "vault lifecycle verify (overlaybd template)" vault_lifecycle_verify "$OCI_TEMPLATE_ID"
 	run_stage "MITM CA chain verify (overlaybd template)" mitm_ca_chain_verify "$OCI_TEMPLATE_ID"
 	exchange_stage "exchange resolver verify (overlaybd template, OSEP-0025)" "$OCI_TEMPLATE_ID"
-	credential_bound_stage "credential-bound interception verify (overlaybd template, OSEP-0023)" "$OCI_TEMPLATE_ID"
+	credential_bound_stage "credential-bound interception verify (overlaybd template, OSEP-0023)" "$OCI_TEMPLATE_ID" overlaybd
 	run_stage "idle-pause / wake-on-access verify (overlaybd template)" idle_pause_verify "$OCI_TEMPLATE_ID"
 	run_stage "snapshot verify (overlaybd template)" snapshot_verify "$OCI_TEMPLATE_ID"
 	# Rootfs-only verify (FSEP-0001), default-on: the fastlet-side kernel is
@@ -5401,7 +5410,7 @@ verify_egress_mode() {
 	[[ -n "$TEMPLATE_ID" ]] || die "no template id at $WORK/template-id (run up first; template_up stores it there)"
 	run_stage "SandboxPool $POOL_NAME switch (egress interception=${EGRESS_INTERCEPTION_MODE:-default})" switch_pool_egress_mode
 	run_stage "egress network-security-rules verify (configmap -> kernel -> live traffic)" "$SCRIPT_DIR/verify/network-security-rules.sh"
-	credential_bound_stage "credential-bound interception verify (native template, OSEP-0023)" "$TEMPLATE_ID"
+	credential_bound_stage "credential-bound interception verify (native template, OSEP-0023)" "$TEMPLATE_ID" native
 	if [[ "$OCI_STACK" == 1 ]]; then
 		OCI_TEMPLATE_ID="$(cat "$WORK/overlaybd-template-id" 2>/dev/null || true)"
 		if [[ -z "$OCI_TEMPLATE_ID" ]]; then
@@ -5412,7 +5421,7 @@ verify_egress_mode() {
 		run_stage "MITM CA chain verify (overlaybd template)" mitm_ca_chain_verify "$OCI_TEMPLATE_ID"
 		exchange_stage "exchange resolver verify (overlaybd template, OSEP-0025)" "$OCI_TEMPLATE_ID"
 		run_stage "snapshot verify (overlaybd template)" snapshot_verify "$OCI_TEMPLATE_ID"
-		credential_bound_stage "credential-bound interception verify (overlaybd template, OSEP-0023)" "$OCI_TEMPLATE_ID"
+		credential_bound_stage "credential-bound interception verify (overlaybd template, OSEP-0023)" "$OCI_TEMPLATE_ID" overlaybd
 	fi
 }
 

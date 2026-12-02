@@ -282,10 +282,11 @@ class SubjectOwnerTest(unittest.TestCase):
         self.assertEqual(self.owner._entries, {})
         self.assertEqual(self.owner._last.sequence, 20000)
         self.assertLessEqual(len(self.owner._last.raw_body), 8192)
-        self.assertEqual(set(self.owner.__dict__), {"_control", "_max_subjects", "_max_snapshot_bytes", "_entries", "_last", "_operation_lock", "_terminal", "_closed", "_source_index", "_quarantined", "_tls_capacity", "_accounting", "_static_passthrough", "_drain_timeout",
+        self.assertEqual(set(self.owner.__dict__), {"_control", "_max_subjects", "_max_snapshot_bytes", "_entries", "_last", "_operation_lock", "_terminal", "_closed", "_source_index", "_quarantined", "_tls_capacity", "_accounting", "_stream_budget", "_static_passthrough", "_drain_timeout",
                                                    "_idle", "_pending", "_teardown", "_deferred"})
         self.assertEqual((self.owner._pending, self.owner._teardown, self.owner._deferred), (None, None, []))
         self.assertIsNone(self.owner._tls_capacity)
+        self.assertIsNone(self.owner._stream_budget)
         self.assertIsNone(self.owner._accounting)
         self.assertEqual(self.owner._static_passthrough, ())
 
@@ -302,6 +303,44 @@ class SubjectOwnerTest(unittest.TestCase):
         new = subject.Target(A.subject_key, "replacement")
         self.register(4, new)
         self.install(new)
+
+    def test_slow_receiver_operation_allows_independent_install(self):
+        self.register(1, A)
+        self.register(2, B)
+        for operation in ("prepare", "commit"):
+            with self.subTest(operation=operation):
+                epoch = 1 if operation == "prepare" else 2
+                item = snapshot(A, epoch)
+                if operation == "commit":
+                    self.owner.prepare(A, item.revision, item.payload)
+                receiver = self.owner._entries[A.subject_key].receiver
+                original = getattr(receiver, operation)
+                started, release = threading.Event(), threading.Event()
+                results = []
+
+                def blocked(*args):
+                    started.set()
+                    if not release.wait(3):
+                        raise AssertionError("independent subject blocked")
+                    return original(*args)
+
+                def revise():
+                    args = (A, item.revision, *([item.payload] if operation == "prepare" else []))
+                    results.append(getattr(self.owner, operation)(*args))
+
+                with mock.patch.object(receiver, operation, side_effect=blocked):
+                    worker = threading.Thread(target=revise)
+                    worker.start()
+                    try:
+                        self.assertTrue(started.wait(3))
+                        installed = self.install(B, epoch)
+                        self.assertEqual(self.owner.readback(B), installed.revision)
+                    finally:
+                        release.set()
+                        worker.join(3)
+                self.assertEqual(results, [item.revision])
+                if operation == "prepare":
+                    self.owner.commit(A, item.revision)
 
     def test_operation_mutex_orders_revision_before_unload_and_unload_before_revision(self):
         for operation in ("prepare", "commit"):

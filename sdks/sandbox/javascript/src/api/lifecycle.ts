@@ -121,14 +121,20 @@ export interface paths {
          * @description Applies one atomic mutation set: `delete` first, then `replace`, then
          *     `add` (per set). Every mentioned name must resolve exactly once —
          *     `add` requires the name to be absent; `replace` and `delete` require
-         *     it to exist. `expectedRevision`, when provided, must match the
-         *     current revision (412 otherwise).
+         *     it to exist. In credential-bound mode, send the revision from the last
+         *     Vault read as `expectedRevision`. Omission returns 400 and a stale revision
+         *     returns 412. In all mode the guard is optional. A stale revision in all
+         *     mode returns 409 on a classic sidecar and 412 on Fast Sandbox.
          *
          *     For Fsb the merge is composed server-side (relay read → in-memory
          *     merge → relay replace) and validated by the egress vault; a rejected
          *     mutation never leaves a partially applied revision (last-good kept).
-         *     Other backends proxy the sandbox-side egress service. On 412, re-read
-         *     the state and retry with the fresh revision.
+         *     Other backends proxy the sandbox-side egress service, including its plain-text
+         *     error responses. After a stale revision or lost response, read the Vault again
+         *     and compare its metadata with the intended state. A recreated Vault can reuse
+         *     a revision. A sanitized read reveals neither its lineage nor secret values.
+         *     Resolve any uncertainty using your lifecycle records and credential source
+         *     before constructing a new mutation for the intended Vault.
          */
         patch: operations["patchSandboxCredentialVault"];
         trace?: never;
@@ -1298,6 +1304,7 @@ export interface components {
             extensions?: {
                 [key: string]: string;
             };
+            credentialProxy?: components["schemas"]["CredentialProxyStatus"];
             /**
              * @description Current runtime-confirmed pool allocation. Omitted unless an active pool
              *     allocation is confirmed; this is not a request echo, allocation history,
@@ -1988,6 +1995,11 @@ export interface components {
             /** @description List of egress rules evaluated in order. */
             egress?: components["schemas"]["NetworkRule"][];
         };
+        /** @description Confirmed effective state returned by getSandbox when the runtime supplies current evidence. Absence means unknown. */
+        CredentialProxyStatus: {
+            /** @description Effective interception mode reported by the live sidecar. Currently only credential-bound is confirmed. */
+            readonly interceptionMode: string;
+        };
         /**
          * @description Credential Vault proxy startup settings. This is an explicit opt-in for
          *     transparent MITM support used by credential injection. Credential Vault
@@ -2054,7 +2066,7 @@ export interface components {
          *     name to be absent, replace and delete require it to exist).
          */
         CredentialVaultMutationRequest: {
-            /** @description Optional optimistic concurrency guard; mismatch fails with 412. */
+            /** @description Required in credential-bound mode. Omission returns 400 and a stale revision returns 412 in this mode. Optional in all mode. */
             expectedRevision?: number;
             credentials?: components["schemas"]["CredentialMutationSet"];
             bindings?: components["schemas"]["CredentialBindingMutationSet"];
@@ -2967,12 +2979,42 @@ export interface operations {
                     "application/json": components["schemas"]["CredentialVaultState"];
                 };
             };
-            400: components["responses"]["BadRequest"];
+            /** @description Invalid mutation, including a missing credential-bound revision. */
+            400: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                    "text/plain": string;
+                };
+            };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
-            409: components["responses"]["Conflict"];
-            412: components["responses"]["PreconditionFailed"];
+            /** @description Conflict, including a stale revision on a classic sidecar in all mode. */
+            409: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                    "text/plain": string;
+                };
+            };
+            /** @description A revision or Credential Proxy readiness precondition failed. */
+            412: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                    "text/plain": string;
+                };
+            };
             500: components["responses"]["InternalServerError"];
             /** @description The vault backend is temporarily unavailable. */
             503: {

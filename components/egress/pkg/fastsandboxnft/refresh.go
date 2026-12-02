@@ -177,6 +177,9 @@ func (a *Applier) refreshTick(ctx context.Context) {
 	activeBySubject := bucketActive(entries, srcIdx)
 	var b strings.Builder
 	for s, st := range a.states {
+		if a.subjects[s].gate != nil {
+			continue
+		}
 		ips := st.plan(activeBySubject[s], a.now())
 		if len(ips) == 0 {
 			continue

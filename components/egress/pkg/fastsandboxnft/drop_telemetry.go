@@ -27,6 +27,8 @@ func dropReason(line string) droptelemetry.Reason {
 	}
 	chain := f[4]
 	switch {
+	case strings.HasPrefix(chain, "cutover_"):
+		return droptelemetry.DefaultDeny
 	case strings.Contains(line, "@upstream_proxy_"):
 		return droptelemetry.UpstreamProxyDeny
 	case strings.HasPrefix(chain, "subj_") && strings.Contains(line, "ct original "):

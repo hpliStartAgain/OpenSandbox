@@ -398,3 +398,27 @@ func TestAlwaysRuleLoader_FloorSurvivesPolicyApplyRace(t *testing.T) {
 	require.Len(t, current, 1, "floor must stay published immediately after a reseed")
 	require.Equal(t, []PortRange{{Lo: 1, Hi: 442}, {Lo: 444, Hi: 65535}}, current[0].PortRanges)
 }
+
+func TestAlwaysRulesDigest(t *testing.T) {
+	first := []EgressRule{
+		{Action: ActionDeny, Target: "BAN.Example.COM."},
+		{Action: ActionDeny, Target: "192.0.2.1/24", Ports: []int{443, 80}},
+		{Action: ActionDeny, PortRanges: []PortRange{{Lo: 24, Hi: 25}, {Lo: 22, Hi: 23}}},
+	}
+	equivalent := []EgressRule{
+		{Action: ActionDeny, Target: "ban.example.com"},
+		{Action: ActionDeny, Target: "192.0.2.0/24", Ports: []int{80, 443}},
+		{Action: ActionDeny, PortRanges: []PortRange{{Lo: 22, Hi: 25}}},
+	}
+	digest := AlwaysRulesDigest(first, nil)
+	if AlwaysRulesDigest(equivalent, nil) != digest {
+		t.Fatal("equivalent configurations need the same identity")
+	}
+	equivalent[2].PortRanges[0].Hi++
+	if AlwaysRulesDigest(equivalent, nil) == digest {
+		t.Fatal("port cap did not contribute to overlay identity")
+	}
+	if AlwaysRulesDigest([]EgressRule{first[1], first[0], first[2]}, nil) == digest {
+		t.Fatal("rule order did not contribute to overlay identity")
+	}
+}

@@ -410,6 +410,9 @@ internal sealed class SandboxesAdapter : ISandboxes
             Platform = element.TryGetProperty("platform", out var platform) && platform.ValueKind == JsonValueKind.Object
                 ? JsonSerializer.Deserialize<PlatformSpec>(platform.GetRawText(), JsonOptions)
                 : null,
+            CredentialProxy = element.TryGetProperty("credentialProxy", out var proxy) && proxy.ValueKind == JsonValueKind.Object
+                ? JsonSerializer.Deserialize<CredentialProxyStatus>(proxy.GetRawText(), JsonOptions)
+                : null,
             Allocation = element.TryGetProperty("allocation", out var allocation) && allocation.ValueKind == JsonValueKind.Object
                 ? new AllocationSummary
                 {

@@ -357,6 +357,7 @@ class Fixture:
         upstream_tls=True,
         handler_type=FixtureHandler,
         real_exit=False,
+        subject_source=None,
         observe_before_start=True,
         loop_type=MemoryConnectLoop,
     ):
@@ -373,7 +374,7 @@ class Fixture:
             self.exit_patch.start()
         self.ctx = Context(
             connection.Client(
-                peername=("127.0.0.1", 50000),
+                peername=(subject_source or "127.0.0.1", 50000),
                 sockname=("127.0.0.1", 443),
                 state=connection.ConnectionState.OPEN,
             ),
@@ -386,9 +387,14 @@ class Fixture:
         self.ctx.server.tls = upstream_tls
         self.handler = handler_type(self.ctx, None)
         self.handler.runtime = self.process
-        admitted = self.process.admit_tls("example.test", destination_port=443)
-        assert admitted.token is not None
-        assert self.process.track(admitted.token, self.ctx.client)
+        if subject_source:
+            self.process.client_connected(self.ctx.client)
+            admitted = self.process.admit_tls(self.ctx.client, "example.test", destination_port=443)
+            assert admitted.token is not None
+        else:
+            admitted = self.process.admit_tls("example.test", destination_port=443)
+            assert admitted.token is not None
+            assert self.process.track(admitted.token, self.ctx.client)
         self.handler.connected_gate = self.sched.loop.create_future()
         self.handler.delay_cancel = delay_cancel
         if delay_cancel:
@@ -515,7 +521,7 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
     def assert_released(self, f):
         self.assertIsNone(f.process.token_for(f.ctx.client))
         self.assertIsNone(f.process.h2_for(f.ctx.client))
-        self.assertIsNone(f.process._connection_for_serial(f.item.token.serial))
+        self.assertIsNone(f.process._connection_for_token(f.item.token))
         self.assertEqual(f.process.registry.count, 0)
         self.assertEqual(f.process.registry.request_count, 0)
         self.assertNotIn(f.item.task, f.process._h2_transports)
@@ -903,6 +909,223 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
             f.process.acquire_request(f.item.token, client_stream_id=3).action, "deny"
         )
         self.assert_retained(f)
+
+    def subject_fixtures(self):
+        import test_subject_revision as subject
+        from subject_admission import SubjectAdmissionRuntime
+
+        exits = []
+        exit_patch = mock.patch.object(credential_bound.os, "_exit", exits.append)
+        exit_patch.start()
+        self.addCleanup(exit_patch.stop)
+        owner = subject.make_owner(tls_capacity=2, process_tls_capacity=4, static_passthrough=(), h2_stream_limits=(1, 2))
+        self.addCleanup(owner.close)
+        sched = ReadyScheduler(MemoryConnectLoop)
+        self.addCleanup(sched.close)
+        runtime = SubjectAdmissionRuntime(owner)
+        runtime._transport = (sched.loop, Proxyserver())
+        fixtures = []
+        for seq, (target, address) in enumerate(((subject.A, "192.0.2.1"), (subject.B, "192.0.2.2")), 1):
+            owner.lifecycle("register", subject.command(seq, target, sourceAddresses=[address]))
+            snapshot = subject.snapshot(target, 1, "example.test")
+            owner.prepare(target, snapshot.revision, snapshot.payload)
+            owner.commit(target, snapshot.revision)
+            f = Fixture(process=runtime, sched=sched, subject_source=address, upstream_tls=False)
+            self.addCleanup(f.cleanup)
+            fixtures.append(f)
+        return owner, runtime, sched, exits, fixtures
+
+    def test_subject_downstream_disconnect_holds_source_until_upstream_terminal(self):
+        owner, runtime, sched, exits, (sibling, retiring) = self.subject_fixtures()
+        self.assertEqual(retiring.item.token.serial, sibling.item.token.serial)
+        # The upstream connect task exists and has not yet run. Its cancellation
+        # needs another loop turn before the old address can be reused.
+        budget = owner._stream_budget
+        for f in (sibling, retiring):
+            self.assertTrue(budget.reserve(runtime.registry_for_token(f.item.token).subject_key, f.item.token, 1))
+        runtime.client_disconnected(retiring.ctx.client)
+        self.assertTrue(budget.holds(retiring.item.token, 1))
+        self.assertEqual(runtime.live_members(["192.0.2.2"]), 1)
+        self.assertEqual(runtime.acquire_request(retiring.item.token, client_stream_id=3).reason, "connection_fenced")
+        self.assertEqual(runtime.acquire_request(sibling.item.token, client_stream_id=3).action, "allow")
+        sched.ready()
+        self.assertTrue(retiring.item.task.done())
+        self.assertFalse(budget.holds(retiring.item.token, 1))
+        self.assertTrue(budget.holds(sibling.item.token, 1))
+        self.assertEqual(runtime.live_members(["192.0.2.2"]), 0)
+        self.assertIsNone(runtime._connection_for_token(retiring.item.token))
+        self.assertIs(runtime._connection_for_token(sibling.item.token), sibling.ctx.client)
+        self.assertEqual(runtime.live_members(["192.0.2.1"]), 1)
+        self.assertEqual(exits, [])
+
+    def test_subject_confirms_exact_writer_before_releasing_membership(self):
+        owner, runtime, sched, exits, (sibling, retiring) = self.subject_fixtures()
+        retiring.establish()
+        stream_budget = owner._stream_budget
+        registry = runtime.registry_for_token(retiring.item.token)
+        self.assertTrue(stream_budget.reserve(registry.subject_key, retiring.item.token, 1))
+        current = retiring.handler.transports[retiring.item.connection]
+        retiring.close()
+        while not runtime._h2_repairs:
+            self.assertTrue(sched.one())
+        runtime.client_disconnected(retiring.ctx.client)
+        self.assertTrue(current.writer.is_closing())
+        self.assertFalse(retiring.item.terminal)
+        self.assertTrue(stream_budget.holds(retiring.item.token, 1))
+        self.assertEqual(runtime.acquire_request(sibling.item.token, client_stream_id=3).action, "allow")
+        future = connection.Client(peername=("192.0.2.2", 51000), sockname=("192.0.2.3", 443))
+        runtime.client_connected(future)
+        self.assertEqual(future.error, "connection fenced")
+        sched.ready()
+        self.assertIs(retiring.item.confirmed_writer, current.writer)
+        self.assertFalse(stream_budget.holds(retiring.item.token, 1))
+        self.assertIsNone(runtime.token_for(retiring.ctx.client))
+        self.assertNotIn(registry, runtime._h2_faults)
+        self.assertIs(runtime.token_for(sibling.ctx.client), sibling.item.token)
+        self.assertEqual(exits, [])
+
+    def test_subject_unverified_cleanup_keeps_permits_until_child_replacement(self):
+        owner, runtime, sched, exits, (sibling, retiring) = self.subject_fixtures()
+        registry = runtime.registry_for_token(retiring.item.token)
+        self.assertTrue(owner._stream_budget.reserve(registry.subject_key, retiring.item.token, 1))
+        runtime._block_h2_cleanup(retiring.adapter)
+        deadline = runtime._h2_faults[registry].deadline
+        runtime._block_h2_cleanup(retiring.adapter)
+        self.assertEqual(runtime._h2_faults[registry].deadline, deadline)
+        self.assertEqual(runtime.acquire_request(retiring.item.token, client_stream_id=3).reason, "connection_fenced")
+        self.assertEqual(runtime.acquire_request(sibling.item.token, client_stream_id=3).action, "allow")
+        runtime.client_disconnected(retiring.ctx.client)
+        sched.ready()
+        self.assertTrue(retiring.item.terminal)
+        self.assertIs(runtime.token_for(retiring.ctx.client), retiring.item.token)
+        self.assertTrue(owner._stream_budget.holds(retiring.item.token, 1))
+        runtime.drain_sweep_once()
+        self.assertEqual(exits, [])
+        with mock.patch("subject_admission.time.monotonic", return_value=deadline):
+            runtime.drain_sweep_once()
+            runtime.drain_sweep_once()
+        self.assertEqual(exits, [87])
+
+    def test_subject_exchange_work_survives_disconnect_and_reset(self):
+        for reset, cancelled in ((False, False), (True, False), (False, True)):
+            with self.subTest(reset=reset, cancelled=cancelled):
+                self.subject_exchange_disconnect(reset, cancelled)
+
+    def subject_exchange_disconnect(self, reset, cancelled):
+        from dataclasses import replace
+
+        import test_subject_revision as subject
+        from credential_bound_h2 import BoundH2Server
+        from subject_admission import SubjectAdmissionRuntime
+
+        spec = importlib.util.spec_from_file_location("h2_hook_system", MITMSCRIPTS / "system.py")
+        system = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(system)
+        owner = subject.make_owner(tls_capacity=2, process_tls_capacity=4,
+                                   static_passthrough=(), h2_stream_limits=(1, 2))
+        self.addCleanup(owner.close)
+        sched = ReadyScheduler(MemoryConnectLoop)
+        self.addCleanup(sched.close)
+        runtime = SubjectAdmissionRuntime(owner)
+        runtime._transport = (sched.loop, Proxyserver())
+        opts = options()
+        for name, val in (("log", mock.Mock()), ("options", opts)):
+            patch = mock.patch.object(ctx, name, val, create=True)
+            patch.start()
+            self.addCleanup(patch.stop)
+        clients = []
+        for seq, target in enumerate((subject.A, subject.B), 1):
+            address = f"192.0.2.{seq}"
+            owner.lifecycle("register", subject.command(seq, target, sourceAddresses=[address]))
+            snap = subject.snapshot(target, 1, "example.test")
+            value = json.loads(snap.payload)
+            value["fullRenderedBindings"][0].update(exchange={"credential": "synthetic"}, substitutions=[])
+            raw = json.dumps(value).encode()
+            revision = replace(snap.revision, digest=hashlib.sha256(raw).hexdigest())
+            owner.prepare(target, revision, raw)
+            owner.commit(target, revision)
+            client = connection.Client(peername=(address, 54000), sockname=("192.0.2.9", 443),
+                                       state=connection.ConnectionState.OPEN)
+            client.tls, client.alpn, client.sni = True, b"h2", "example.test"
+            runtime.client_connected(client)
+            token = runtime.admit_tls(client, "example.test", destination_port=443).token
+            self.assertIsNotNone(token)
+            clients.append((client, token))
+        (client, token), (_, sibling) = clients
+        context = Context(client, opts)
+        context.server.address = ("192.0.2.9", 443)
+        context.server.tls = True
+        root = layers.HttpLayer(context, layers.HTTPMode.transparent)
+        adapter = BoundH2Server(context.fork(), runtime, root, token)
+        root.connections[client] = adapter
+        runtime.attach_h2(client, adapter)
+        worker = sched.loop.create_future()
+        sched.loop.run_in_executor = mock.Mock(return_value=worker)
+        flows = []
+        hooks = []
+        connects = []
+
+        class Handler(BaseHandler):
+            async def handle_hook(self, hook):
+                if isinstance(hook, layers.HttpRequestHeadersHook):
+                    flows.append(hook.flow)
+                    hooks.append(asyncio.current_task())
+                    hook.flow.metadata[system.FLOW_SUBJECT_REQUEST_KEY] = True
+                    await system._requestheaders_live_h2(runtime, hook.flow)
+                elif isinstance(hook, layers.HttpErrorHook):
+                    adapter.application_done(hook.flow)
+                elif isinstance(hook, server_hooks.ServerConnectHook):
+                    connects.append(hook.data.server)
+
+        handler = Handler(context, None)
+        handler.layer = root
+        peer = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True))
+        peer.initiate_connection()
+        handler.transports[client] = server.ConnectionIO(writer=MemoryClientWriter(peer))
+        exits = []
+        with (runtime._proxyserver.register_connection(client.id, handler),
+              mock.patch.object(credential_bound.os, "_exit", exits.append)):
+            sched.now(handler.server_event(events.Start()))
+            sched.now(handler.server_event(events.DataReceived(client, peer.data_to_send())))
+            peer.send_headers(1, [(":method", "GET"), (":scheme", "https"),
+                                  (":authority", "example.test"), (":path", "/api/1")], end_stream=True)
+            sched.now(handler.server_event(events.DataReceived(client, peer.data_to_send())))
+            sched.ready()
+            sched.loop.run_in_executor.assert_called_once()
+            self.assertFalse(adapter.owned_upstreams())
+            self.assertTrue(owner._stream_budget.holds(token, 1))
+            if reset:
+                peer.reset_stream(1)
+                sched.now(handler.server_event(events.DataReceived(client, peer.data_to_send())))
+                sched.ready()
+            else:
+                sched.now(handler.server_event(events.ConnectionClosed(client)))
+                runtime.client_disconnected(client)
+                sched.ready()
+            self.assertTrue(owner._stream_budget.holds(token, 1))
+            self.assertIs(runtime.token_for(client), token)
+            self.assertEqual(runtime.acquire_request(sibling, client_stream_id=1).action, "allow")
+            if cancelled:
+                hooks[0].cancel()
+                sched.ready()
+                self.assertTrue(hooks[0].cancelled())
+                self.assertFalse(worker.cancelled())
+                self.assertTrue(owner._stream_budget.holds(token, 1))
+            worker.set_result(dict(revision=1, binding="binding-a", headers=[dict(name="Authorization", value="synthetic")],
+                                   redactions=["synthetic"], suppressHeaders=["authorization"]))
+            sched.ready()
+            self.assertNotIn("Authorization", flows[0].request.headers)
+            self.assertEqual(connects, [])
+            self.assertFalse(runtime._h2_transports)
+            if reset:
+                self.assertTrue(adapter._wakeup)
+                sched.now(handler.server_event(events.Wakeup(adapter._wakeup)))
+                sched.ready()
+                self.assertIs(runtime.token_for(client), token)
+            else:
+                self.assertIsNone(runtime.token_for(client))
+            self.assertFalse(owner._stream_budget.holds(token, 1))
+            self.assertEqual(exits, [])
 
     def test_normal_full_lifecycle_releases_exact_token(self):
         f = self.fixture(full_lifecycle=True, upstream_tls=False)

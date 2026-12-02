@@ -61,6 +61,7 @@ _SYSTEM_MODULES = (
     "mitmproxy",
     "mitmproxy.tls",
     "credential_bound",
+    "h2_transport_owner",
     "revision_ipc",
     "revision_publication",
     "revision_receiver",
@@ -351,6 +352,21 @@ class CredentialBoundTLSTest(unittest.TestCase):
         self.assertFalse(data.client_conn.closed)
         self.assertIsNotNone(self.runtime.token_for(data.client_conn))
 
+    def test_repeated_handshake_replaces_exact_connection_token(self) -> None:
+        self._install([_binding("api", "api.example.com", "token-v1")], ["token-v1"], 1)
+        data = _ClientHelloData("api.example.com")
+        self.system.tls_clienthello(data)
+        first = self.runtime.token_for(data.client_conn)
+        self.assertIs(self.runtime._connection_for_token(first), data.client_conn)
+        self.assertIsNone(self.runtime._connection_for_token(replace(first)))
+        self.system.tls_clienthello(data)
+        second = self.runtime.token_for(data.client_conn)
+        self.assertIsNot(first, second)
+        self.assertIsNone(self.runtime._connection_for_token(first))
+        self.assertIs(self.runtime._connection_for_token(second), data.client_conn)
+        self.runtime.client_disconnected(data.client_conn)
+        self.assertIsNone(self.runtime._connection_for_token(second))
+
     def test_unbound_host_passes_through(self) -> None:
         self._install([_binding("api", "api.example.com", "token-v1")], ["token-v1"], 1)
         data = _ClientHelloData("other.example.com")
@@ -572,6 +588,54 @@ class CredentialBoundRequestTest(unittest.TestCase):
             admit.assert_not_called()
         self.assertNotIn("Authorization", flow.request.headers)
         self.assertIsNone(flow.response)
+
+    def test_plain_http_binding_needs_current_revision_and_private_origin_confirmation(self):
+        host, ip = "api.example.com", "192.0.2.17"
+        binding = _binding("explicit-http", host, "http-fixture")
+        binding["match"]["schemes"] = ["http"]
+        payload = _decision_payload([binding], ["http-fixture"], 2)
+        revision = _revision(payload, 2, 2)
+        self.receiver.prepare(revision, payload)
+        self.receiver.commit(revision)
+        client = _ClientConn()
+        client.tls = False
+        origin = mock.Mock()
+        origin.capture.take.return_value = ((ip, 80), 1)
+        origin.allows = mock.AsyncMock(return_value=False)
+        self.runtime.origin_client = origin
+        self.system.client_connected(client)
+
+        def request():
+            flow = _Flow(client_conn=client, host=host)
+            flow.server_conn = types.SimpleNamespace(tls=False, via=None, address=(ip, 80), peername=(ip, 80))
+            flow.request.host, flow.request.port, flow.request.scheme = ip, 80, "http"
+            flow.request.data = types.SimpleNamespace(authority=b"")
+            flow.request._opensandbox_http_wire = (b"", b"", host)
+            self.system.requestheaders(flow)
+            return flow
+
+        member = client._opensandbox_plain_connection
+        del client._opensandbox_plain_connection
+        missing = request()
+        self.assertEqual(missing.response.status_code, 403)
+        self.assertNotIn("Authorization", missing.request.headers)
+        client._opensandbox_plain_connection = member
+        denied = request()
+        self.assertEqual(denied.response.status_code, 403)
+        self.assertNotIn("Authorization", denied.request.headers)
+        origin.allows.return_value = True
+        self.assertEqual(request().request.headers.get("Authorization"), "http-fixture")
+
+        async def change_revision(*args):
+            self._epoch = 2
+            self.install_revision(3, "https-fixture")
+            return True
+
+        origin.allows.side_effect = change_revision
+        changed = request()
+        self.assertEqual(changed.response.status_code, 403)
+        self.assertNotIn("Authorization", changed.request.headers)
+        self.assertIsNone(self.runtime.http_request(client))
 
     def test_error_hook_releases_handle(self) -> None:
         flow = self._admitted_flow()

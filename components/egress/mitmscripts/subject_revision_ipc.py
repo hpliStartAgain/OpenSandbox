@@ -175,6 +175,8 @@ class _Handler(BaseHTTPRequestHandler):
             receipt = owner.lifecycle(operation, raw)
             return receipt["result"]["httpStatus"], receipt
         value = parse_object(raw)
+        if operation == "h2-capability":
+            return 200, owner.confirm_h2_capability(self.server.h2_capability, value)
         if operation == "lifecycle-status":
             if set(value) != {"controlGeneration"}:
                 raise SubjectError(400, "malformed_request")
@@ -224,6 +226,7 @@ class _Handler(BaseHTTPRequestHandler):
             "/v2/subjects/unload": "unload",
             "/v2/subjects/suspend": "suspend",
             "/v2/subjects/lifecycle-status": "lifecycle-status",
+            "/v2/subjects/h2-capability": "h2-capability",
             "/v2/revisions/prepare": "prepare",
             "/v2/revisions/commit": "commit",
             "/v2/revisions/abort": "abort",
@@ -257,7 +260,7 @@ class Server:
     """Private Unix socket with an explicit worker budget and one subject owner."""
 
     def __init__(self, owner: SubjectRevisionOwner, socket_path: str, session_token: str,
-                 *, request_timeout: float, max_concurrent_requests: int) -> None:
+                 *, request_timeout: float, max_concurrent_requests: int, h2_capability=None) -> None:
         valid_timeout = (type(request_timeout) in (int, float)
                          and 0 < request_timeout <= threading.TIMEOUT_MAX
                          and math.isfinite(request_timeout))
@@ -292,6 +295,7 @@ class Server:
                 pass
             raise ServerError("subject IPC socket unavailable") from None
         server.owner = owner
+        server.h2_capability = h2_capability
         server.session_token = session_token
         server.max_snapshot_bytes = owner.max_snapshot_bytes
         server.max_request_bytes = request_body_limit(owner.max_snapshot_bytes)
