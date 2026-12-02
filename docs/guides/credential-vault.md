@@ -94,6 +94,12 @@ During registration or after a mitmdump restart, the egress can recognize the su
 
 The retirement deadline for in-flight old-revision work is an operator setting: `OPENSANDBOX_EGRESS_REVISION_DRAIN_TIMEOUT_SECONDS`, default 30 seconds, accepted range 1–300, with any other value falling back to the default. It bounds how long an unfinished request admitted before a rotation (or a binding or policy change) may keep running before its whole transport is closed — it does not bound snapshot installation, and it is not a delay clients can wait on for new credentials.
 
+### Fast Sandbox Vault recovery with lifecycle evidence
+
+A paired Actions v1 Fastlet can enable `OPENSANDBOX_EGRESS_FSB_VAULT_AUTHORITY=required` on a credential-bound egress container with Vault persistence. The Fastlet must read the Handler instance ID and authority capability, keep independent recovery intent, and send evidence for registration and retirement. An older Fastlet cannot initialize or retire registrations on a Pool configured this way. Leave this setting unset on legacy Pools and validate the paired components on a separate Pool before moving workloads.
+
+If recovery reports an unavailable Vault, restore the exact approved file or bundle, then have the lifecycle owner deliver current recovery evidence. An empty Vault requires explicit confirmation from that owner. Preserve the encodings of existing v1 files: a missing file alone cannot establish either successful deletion or first creation. Restrict access to the private Actions listener to the Fastlet.
+
 ### Enabling and rolling back credential-bound (operators)
 
 The switch is read once at egress startup, before profile dispatch or network setup, and every requirement below fails closed — for the new switch and its deprecated alias alike. Enabling the mode means satisfying all of them:

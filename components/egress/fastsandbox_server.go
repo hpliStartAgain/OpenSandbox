@@ -161,7 +161,9 @@ type fastSandboxPolicyServer struct {
 	// instanceID identifies this Handler process incarnation; a changed value
 	// makes the Fastlet invalidate Binding readiness and replay SET_BINDING
 	// followed by the reached Hooks (restart recovery).
-	instanceID string
+	instanceID            string
+	requireVaultAuthority bool
+	authoritySequence     uint64 // serialized by the Actions gate
 	// actionsAPIVersion is one protocol for the whole shared Fastlet domain.
 	// V2 is explicit and default-off; in that mode v1 action and relay routes
 	// are not mounted, so older senders fail closed.

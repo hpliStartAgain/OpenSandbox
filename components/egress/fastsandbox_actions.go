@@ -97,6 +97,9 @@ func (s *fastSandboxPolicyServer) actionStatusResponse() fastSandboxActionStatus
 		DegradedVaults:      degraded,
 		TemplateStateExport: true,
 	}
+	if s.requireVaultAuthority {
+		resp.SubjectAuthorityVersion = actionhandler.SubjectAuthorityVersion
+	}
 	if s.mitmGate != nil {
 		resp.MitmCaFingerprint = s.mitmGate.CAFingerprint()
 		if reason, down := s.mitmGate.DownReason(); down {
@@ -437,6 +440,17 @@ func (s *fastSandboxPolicyServer) dispatchAction(ctx context.Context, env *actio
 		return http.StatusServiceUnavailable, fmt.Errorf("action canceled: %w", err)
 	}
 	defer release()
+	if env.Operation == actionhandler.OperationSetBinding || env.Operation == actionhandler.OperationRemoveBinding {
+		proof := env.SubjectAuthority
+		if s.requireVaultAuthority {
+			if proof == nil || proof.HandlerInstanceID != s.instanceID || proof.Sequence <= s.authoritySequence {
+				return http.StatusPreconditionFailed, fmt.Errorf("current Vault authority delivery required")
+			}
+			s.authoritySequence = proof.Sequence
+		} else if proof != nil {
+			return http.StatusConflict, fmt.Errorf("Vault authority capability is unavailable")
+		}
+	}
 	switch env.Operation {
 	case actionhandler.OperationSetBinding:
 		return s.applySetBinding(ctx, env, pol)
@@ -457,8 +471,17 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 	s.policyCommitMu.Lock()
 	defer s.policyCommitMu.Unlock()
 	old, registered := s.reg.Fence(subj)
+	if s.requireVaultAuthority {
+		fresh := env.SubjectAuthority.Kind == "confirmed-fresh" || env.SubjectAuthority.Kind == "known-empty-template"
+		if registered && (!old.Matches(fence) || fresh) || env.Binding.IsRemoval() && !registered {
+			return http.StatusConflict, fmt.Errorf("Vault authority does not match registration")
+		}
+	}
 	oldState, _ := s.reg.Get(subj)
 	if stale, ok := s.reg.Resolve(subject.SubjectKey{SourceIP: att.IP}); ok && stale != subj {
+		if s.requireVaultAuthority {
+			return http.StatusConflict, fmt.Errorf("prior source registration requires retirement")
+		}
 		s.mu.Lock()
 		status, purgeErr := s.vaultPurgeStatusLocked(stale)
 		s.mu.Unlock()
@@ -590,7 +613,13 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		if seed == nil {
 			seed = pol
 		}
-		s.rehydrateVaultReload(subj, fence, seed, policyDegraded)
+		if s.requireVaultAuthority {
+			if code, err := s.verifyVaultAuthority(subj, fence, seed, policyDegraded, env.SubjectAuthority); err != nil {
+				return code, err
+			}
+		} else {
+			s.rehydrateVaultReload(subj, fence, seed, policyDegraded)
+		}
 	}
 	setBindingStarted := time.Now()
 	installStarted := time.Now()
