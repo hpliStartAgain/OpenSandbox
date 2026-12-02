@@ -15,7 +15,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -170,9 +169,7 @@ func (s *fastSandboxPolicyServer) publishedPolicyFile(subj subject.Subject, fenc
 			return nil, nil, errors.New("published policy file does not match its registration and revision")
 		}
 		previous, err := policy.ParsePolicy(string(body))
-		want, marshalErr := json.Marshal(user)
-		got, encodeErr := json.Marshal(previous)
-		if err != nil || marshalErr != nil || encodeErr != nil || !bytes.Equal(got, want) {
+		if err != nil || !user.SameUserPolicy(previous) {
 			return nil, nil, errors.New("published policy file differs from memory")
 		}
 	} else if revision != 0 {
@@ -338,15 +335,7 @@ func (s *fastSandboxPolicyServer) publishInstalledPolicy(ctx context.Context, t 
 		return err
 	}
 	if m.unseal {
-		path, err := s.policyFiles.markerFor(t.subj)
-		if err != nil {
-			return err
-		}
-		file, err := s.policyFiles.newFile(path)
-		if err != nil {
-			return err
-		}
-		if err := restoreVaultFile(file, policy.NewFileSnapshot(path, nil, false)); err != nil {
+		if err := s.policyFiles.unsealPublished(t.subj); err != nil {
 			return err
 		}
 	}

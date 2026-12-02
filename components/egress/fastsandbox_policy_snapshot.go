@@ -403,18 +403,33 @@ func (s *fastSandboxPolicyServer) stageRegisteredPolicyImport(ctx context.Contex
 		return nil, http.StatusServiceUnavailable, err
 	}
 	current := s.policies[subj]
-	if current != nil && current.revision > revision {
+	if current != nil && current.revision >= revision {
 		prior := s.pendingPolicies[subj]
+		if revision == current.revision && !prior.SameUserPolicy(pol) {
+			s.mu.Unlock()
+			return nil, http.StatusConflict, errors.New("Policy import differs from the published policy at this revision")
+		}
+		// Reserve the subject while checking its file outside mu. Recheck
+		// the exact receiver and authority before changing the pause seal.
+		t := d.newVaultWriteTicket(subj)
+		ack := d.acked[subj]
 		s.mu.Unlock()
 		_, _, err := s.publishedPolicyFile(subj, fence, current.revision, prior)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		defer d.releaseVaultWrite(t)
 		if err != nil {
 			return nil, http.StatusServiceUnavailable, err
 		}
-		s.mu.Lock()
-		valid := d.currentVaultRegistration(registration) && s.subjectSnapshotAcknowledgedLocked(subj, fence)
-		s.mu.Unlock()
-		if !valid {
+		if ctx.Err() != nil || !d.ownsVaultWrite(t) || d.acked[subj] != ack || !s.subjectSnapshotAcknowledgedLocked(subj, fence) {
 			return nil, http.StatusServiceUnavailable, errors.New("Policy import registration changed")
+		}
+		if revision == current.revision {
+			if err := s.policyFiles.unsealPublished(subj); err != nil {
+				current.sealed = true
+				return nil, http.StatusServiceUnavailable, errors.New("published Policy unseal not confirmed")
+			}
+			current.sealed = false
 		}
 		return nil, http.StatusOK, nil
 	}
