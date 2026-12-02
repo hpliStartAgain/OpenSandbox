@@ -57,6 +57,7 @@ _SANDBOX_ID = "fsb-vault-1"
 _SANDBOX_UID = "uid-vault-1"
 
 _FULL_REVISION = {
+    "patchRequiresExpectedRevision": False,
     "revision": 2,
     "credentials": [
         {"name": "tok", "source": {"type": "inline", "value": "sekrit"}},
@@ -85,6 +86,7 @@ _TYPELESS_BINDING = {
 
 def _exchange_full_revision() -> dict:
     return {
+        "patchRequiresExpectedRevision": False,
         "revision": 2,
         "credentials": [
             _EXCHANGE_CREDENTIAL,
@@ -742,6 +744,7 @@ def test_composite_service_routes_fsb_to_the_relay(vault_fsb, monkeypatch):
 # remote handler is substituted. Go handler tests cover durable file effects.
 def _writer_state(state="active", sequence=5):
     return {
+        "patchRequiresExpectedRevision": False,
         "version": "sandbox.fast.io/vault-writer/v2",
         "owner": {"sandboxUid": _SANDBOX_UID},
         "initializationId": "init-a",
@@ -749,6 +752,45 @@ def _writer_state(state="active", sequence=5):
         "token": {"lineage": "L", "sequence": sequence},
         "vault": {**_FULL_REVISION, "revision": 1} if state == "active" else None,
     }
+
+
+@pytest.mark.parametrize("writer", [False, True], ids=["relay", "writer"])
+@pytest.mark.parametrize(("capability", "revision_offset", "status"), [
+    (True, None, 400),
+    (True, 0, 200),
+    (True, 1, 412),
+    (False, None, 200),
+    (None, None, 503),
+    (None, 0, 200),
+])
+def test_patch_revision_negotiation(vault_fsb, writer, capability, revision_offset, status):
+    client, fake, _ = vault_fsb
+    snapshot = _writer_state() if writer else dict(_FULL_REVISION)
+    current = snapshot["vault"]["revision"] if writer else snapshot["revision"]
+    if capability is None:
+        del snapshot["patchRequiresExpectedRevision"]
+    else:
+        snapshot["patchRequiresExpectedRevision"] = capability
+    read = (200, json.dumps(snapshot).encode())
+    ack = (200, _vault_ack(current + 1))
+    if writer:
+        fake.writer = lambda request: read if request.method == "GET" else ack
+    else:
+        fake.outcomes = [read, ack]
+
+    mutation = {"bindings": {"delete": ["ext"]}}
+    if revision_offset is not None:
+        mutation["expectedRevision"] = current + revision_offset
+    response = client.patch(f"/v1/sandboxes/{_SANDBOX_ID}/credential-vault", json=mutation)
+    assert response.status_code == status, response.text
+    assert [call[0] for call in fake.calls] == (["GET", "PUT"] if status == 200 else ["GET"])
+    if status == 200:
+        payload = json.loads(fake.payloads[-1])
+        if writer:
+            assert payload["expectedState"] == snapshot["token"]
+            payload = payload["vault"]
+        assert payload["expectedRevision"] == current
+        assert payload.get("callerSuppliedExpectedRevision") is (True if capability else None)
 
 
 def test_writer_patch_preserves_first_read_token_across_recreate(vault_fsb):

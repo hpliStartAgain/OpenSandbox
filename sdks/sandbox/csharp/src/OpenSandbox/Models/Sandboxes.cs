@@ -656,7 +656,7 @@ public class CredentialBindingMutationSet
 public class CredentialVaultPatchRequest
 {
     /// <summary>
-    /// Gets or sets the optional optimistic concurrency guard.
+    /// Use the revision from the last Vault read. Fast Sandbox credential-bound mode requires it. It is optional in explicit <c>all</c> mode.
     /// </summary>
     [JsonPropertyName("expectedRevision")]
     public int? ExpectedRevision { get; set; }

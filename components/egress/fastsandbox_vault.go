@@ -115,6 +115,28 @@ func (s *fastSandboxPolicyServer) handleVaultRelay(w http.ResponseWriter, r *htt
 	}
 }
 
+// Only the internal relay transports caller provenance. The store still checks
+// the effective expectedRevision at commit admission, including server-side CAS.
+type relayVaultReplace struct {
+	credentialvault.ReplaceRequest
+	CallerSuppliedExpectedRevision bool `json:"callerSuppliedExpectedRevision,omitempty"`
+	// Allow editing a full relay GET and PUTting it back in all mode.
+	PatchRequiresExpectedRevision bool `json:"patchRequiresExpectedRevision,omitempty"`
+}
+
+type relayVaultRevision struct {
+	credentialvault.FullRevision
+	PatchRequiresExpectedRevision bool `json:"patchRequiresExpectedRevision"`
+}
+
+func (s *fastSandboxPolicyServer) patchRequiresRevisionLocked() bool {
+	return s.subjectDrain != nil && s.subjectDrain.tlsAdmission
+}
+
+func (req relayVaultReplace) hasCallerRevision() bool {
+	return req.CallerSuppliedExpectedRevision && req.ExpectedRevision != nil
+}
+
 // handleVaultRelayWrite serves POST (create-only), PUT (full replace) and
 // DELETE.
 //
@@ -133,7 +155,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelay(w http.ResponseWriter, r *htt
 func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r *http.Request, subj subject.Subject) func() {
 	var (
 		createReq  credentialvault.CreateRequest
-		replaceReq credentialvault.ReplaceRequest
+		replaceReq relayVaultReplace
 	)
 	switch r.Method {
 	case http.MethodPost:
@@ -218,7 +240,12 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		case http.MethodPost:
 			candidate, err = store.PrepareCreate(createReq, pol)
 		case http.MethodPut:
-			candidate, err = store.PrepareReplace(replaceReq, pol)
+			if s.patchRequiresRevisionLocked() && !replaceReq.hasCallerRevision() {
+				return func() {
+					http.Error(w, "credential-bound PATCH requires caller-supplied expectedRevision", http.StatusBadRequest)
+				}
+			}
+			candidate, err = store.PrepareReplace(replaceReq.ReplaceRequest, pol)
 			created = candidate.Created()
 		case http.MethodDelete:
 			candidate, err = store.PrepareDelete()
@@ -442,37 +469,37 @@ func sanitizeAuditValue(value string) string {
 
 // readRelayVault captures an independent inline result under the subject lock;
 // sending it afterwards cannot delay lifecycle state changes.
-func (s *fastSandboxPolicyServer) readRelayVault(r *http.Request, subj subject.Subject) (credentialvault.FullRevision, int, string, error) {
+func (s *fastSandboxPolicyServer) readRelayVault(r *http.Request, subj subject.Subject) (relayVaultRevision, int, string, error) {
 	if s.subjectRebindingNow(subj) {
-		return credentialvault.FullRevision{}, http.StatusServiceUnavailable, "subject rebind in progress", nil
+		return relayVaultRevision{}, http.StatusServiceUnavailable, "subject rebind in progress", nil
 	}
 	fence, registered := s.reg.Fence(subj)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.subjectRebindingLocked(subj) {
-		return credentialvault.FullRevision{}, http.StatusServiceUnavailable, "subject rebind in progress", nil
+		return relayVaultRevision{}, http.StatusServiceUnavailable, "subject rebind in progress", nil
 	}
 	if !registered || !s.fenceMatchesLocked(subj, fence) {
-		return credentialvault.FullRevision{}, http.StatusNotFound, "unknown subject", nil
+		return relayVaultRevision{}, http.StatusNotFound, "unknown subject", nil
 	}
 	if inc := strings.TrimSpace(r.Header.Get(constants.EgressVaultIncarnationHeader)); inc != "" && inc != fence.RuntimeInstanceID {
-		return credentialvault.FullRevision{}, http.StatusPreconditionFailed, "expectedIncarnation mismatch", nil
+		return relayVaultRevision{}, http.StatusPreconditionFailed, "expectedIncarnation mismatch", nil
 	}
 	if s.vaultSealedLocked(subj) {
-		return credentialvault.FullRevision{}, http.StatusConflict, "subject vault is sealed (paused); the bundle copy is already taken", nil
+		return relayVaultRevision{}, http.StatusConflict, "subject vault is sealed (paused); the bundle copy is already taken", nil
 	}
 	store := s.vaultForLocked(subj, fence)
 	if store == nil {
-		return credentialvault.FullRevision{}, http.StatusNotFound, "unknown subject", nil
+		return relayVaultRevision{}, http.StatusNotFound, "unknown subject", nil
 	}
 	if s.vaultSealedLocked(subj) {
-		return credentialvault.FullRevision{}, http.StatusConflict, "subject vault is sealed (paused); the bundle copy is already taken", nil
+		return relayVaultRevision{}, http.StatusConflict, "subject vault is sealed (paused); the bundle copy is already taken", nil
 	}
 	if entry := s.vaults[subj]; entry.vaultStateUnknown {
-		return credentialvault.FullRevision{}, http.StatusServiceUnavailable, "vault state is unknown; refusing to treat it as absent", nil
+		return relayVaultRevision{}, http.StatusServiceUnavailable, "vault state is unknown; refusing to treat it as absent", nil
 	}
 	full, err := store.Full()
-	return full, 0, "", err
+	return relayVaultRevision{FullRevision: full, PatchRequiresExpectedRevision: s.patchRequiresRevisionLocked()}, 0, "", err
 }
 
 // vaultSealedLocked reports whether the subject's vault is sealed (paused);

@@ -151,7 +151,8 @@ def sync_detailed(
     `add` (per set). Every mentioned name must resolve exactly once —
     `add` requires the name to be absent; `replace` and `delete` require
     it to exist. `expectedRevision`, when provided, must match the
-    current revision (412 otherwise).
+    current revision (412 otherwise). Fast Sandbox credential-bound mode requires
+    the caller to provide it (400 when omitted). Read the Vault before patching.
 
     For Fsb the merge is composed server-side (relay read → in-memory
     merge → relay replace) and validated by the egress vault; a rejected
@@ -198,7 +199,8 @@ def sync(
     `add` (per set). Every mentioned name must resolve exactly once —
     `add` requires the name to be absent; `replace` and `delete` require
     it to exist. `expectedRevision`, when provided, must match the
-    current revision (412 otherwise).
+    current revision (412 otherwise). Fast Sandbox credential-bound mode requires
+    the caller to provide it (400 when omitted). Read the Vault before patching.
 
     For Fsb the merge is composed server-side (relay read → in-memory
     merge → relay replace) and validated by the egress vault; a rejected
@@ -240,7 +242,8 @@ async def asyncio_detailed(
     `add` (per set). Every mentioned name must resolve exactly once —
     `add` requires the name to be absent; `replace` and `delete` require
     it to exist. `expectedRevision`, when provided, must match the
-    current revision (412 otherwise).
+    current revision (412 otherwise). Fast Sandbox credential-bound mode requires
+    the caller to provide it (400 when omitted). Read the Vault before patching.
 
     For Fsb the merge is composed server-side (relay read → in-memory
     merge → relay replace) and validated by the egress vault; a rejected
@@ -285,7 +288,8 @@ async def asyncio(
     `add` (per set). Every mentioned name must resolve exactly once —
     `add` requires the name to be absent; `replace` and `delete` require
     it to exist. `expectedRevision`, when provided, must match the
-    current revision (412 otherwise).
+    current revision (412 otherwise). Fast Sandbox credential-bound mode requires
+    the caller to provide it (400 when omitted). Read the Vault before patching.
 
     For Fsb the merge is composed server-side (relay read → in-memory
     merge → relay replace) and validated by the egress vault; a rejected

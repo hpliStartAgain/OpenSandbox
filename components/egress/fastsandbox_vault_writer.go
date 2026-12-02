@@ -306,8 +306,8 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 		return
 	}
 	var req struct {
-		ExpectedState vaultStateToken                `json:"expectedState"`
-		Vault         credentialvault.ReplaceRequest `json:"vault"`
+		ExpectedState vaultStateToken   `json:"expectedState"`
+		Vault         relayVaultReplace `json:"vault"`
 	}
 	switch r.Method {
 	case http.MethodGet:
@@ -359,7 +359,10 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 				}
 				full = &v
 			}
-			reply := s.writerReply(record, vf, full)
+			reply := struct {
+				vaultStateReply
+				PatchRequiresExpectedRevision bool `json:"patchRequiresExpectedRevision"`
+			}{s.writerReply(record, vf, full), s.patchRequiresRevisionLocked()}
 			return func() { writeJSON(w, 200, reply) }
 		}
 		if req.ExpectedState != (vaultStateToken{vf.StateLineage, vf.StateRevision}) {
@@ -376,7 +379,12 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 		case http.MethodPost:
 			candidate, err = entry.store.PrepareCreate(req.Vault.CreateRequest, pol)
 		case http.MethodPut:
-			candidate, err = entry.store.PrepareReplace(req.Vault, pol)
+			if s.patchRequiresRevisionLocked() && !req.Vault.hasCallerRevision() {
+				return func() {
+					http.Error(w, "credential-bound PATCH requires caller-supplied expectedRevision", http.StatusBadRequest)
+				}
+			}
+			candidate, err = entry.store.PrepareReplace(req.Vault.ReplaceRequest, pol)
 		case http.MethodDelete:
 			candidate, err = entry.store.PrepareDelete()
 		}

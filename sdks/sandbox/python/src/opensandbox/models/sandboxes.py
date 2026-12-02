@@ -668,7 +668,7 @@ class CredentialBindingMutationSet(BaseModel):
 
 
 class CredentialVaultPatchRequest(BaseModel):
-    """Credential Vault patch request."""
+    """Fast Sandbox credential-bound PATCH requires the last read's revision. It is optional in explicit `all` mode."""
 
     expected_revision: int | None = Field(default=None, alias="expectedRevision")
     credentials: CredentialMutationSet | dict[str, object] | None = None

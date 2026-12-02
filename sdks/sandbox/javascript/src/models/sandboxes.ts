@@ -301,7 +301,7 @@ export interface CredentialVaultCreateRequest extends Record<string, unknown> {
 
 export interface CredentialVaultPatchRequest extends Record<string, unknown> {
   /**
-   * Optional optimistic concurrency guard.
+   * Use the revision from the last Vault read. Fast Sandbox credential-bound mode requires it. It is optional in explicit `all` mode.
    */
   expectedRevision?: number;
   credentials?: CredentialMutationSet;

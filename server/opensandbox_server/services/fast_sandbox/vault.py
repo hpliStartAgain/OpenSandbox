@@ -435,7 +435,17 @@ def relay_patch(
     with service.vault_lock(sandbox_id):
         state = _read_writer_state(service, sandbox_id)
         full = _require_active(state) if state is not None else _relay_get_full(service, sandbox_id)
+        requires_revision = (state if state is not None else full).get("patchRequiresExpectedRevision")
+        if request.expected_revision is None:
+            if requires_revision is True:
+                raise vault_relay_error(400, "credential-bound PATCH requires expectedRevision")
+            if requires_revision is not False:
+                raise vault_relay_error(503, "Backend PATCH requirements unknown; supply expectedRevision.")
+        elif requires_revision is True and request.expected_revision != full.get("revision"):
+            raise vault_relay_error(412, "expectedRevision does not match current revision")
         merged = merge_mutation(full, request)
+        if requires_revision is True:
+            merged["callerSuppliedExpectedRevision"] = True
         if state is not None:
             ack = _writer_mutation(service, sandbox_id, "PUT", state, merged)
         else:

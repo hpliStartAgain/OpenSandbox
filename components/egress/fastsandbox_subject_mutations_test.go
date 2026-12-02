@@ -251,6 +251,63 @@ func TestFastSandboxCredentialBoundVaultWriteACK(t *testing.T) {
 	}
 }
 
+func TestFastSandboxCredentialBoundVaultCallerRevision(t *testing.T) {
+	for _, mode := range []string{"v1-relay", "v2-writer"} {
+		t.Run(mode, func(t *testing.T) {
+			var s *fastSandboxPolicyServer
+			uid, runtimeID, attachmentID := testUID, testFenceR, testFenceA
+			var put func(string) int
+			var read func() *httptest.ResponseRecorder
+			if mode == "v2-writer" {
+				var owner actionhandler.Owner
+				s, owner = writerTestServer(t)
+				uid, runtimeID, attachmentID = owner.SandboxUID, owner.RuntimeInstanceID, owner.AttachmentID
+				require.Equal(t, 200, writerInit(t, s, owner, true))
+				require.Equal(t, 201, writerMutation(t, s, owner, http.MethodPost, writerState(t, s, owner), vaultCredential()))
+				state := writerState(t, s, owner)
+				put = func(body string) int { return writerMutation(t, s, owner, http.MethodPut, state, body) }
+				read = func() *httptest.ResponseRecorder {
+					return doActionsV2Relay(t, s, "GET", vaultStatePrefix+uid, owner, "")
+				}
+			} else {
+				s, _, _ = fastSandboxTestServer(t)
+				require.Equal(t, 200, doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 1, vaultAllowPolicy())).Code)
+				require.Equal(t, 201, doVault(t, s, http.MethodPost, uid, vaultCredential(), "").Code)
+				put = func(body string) int { return doVault(t, s, http.MethodPut, uid, body, "").Code }
+				read = func() *httptest.ResponseRecorder { return doVault(t, s, http.MethodGet, uid, "", "") }
+			}
+			capability := func() bool {
+				rec := read()
+				require.Equal(t, 200, rec.Code)
+				var flags struct {
+					Requires *bool `json:"patchRequiresExpectedRevision"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &flags))
+				require.NotNil(t, flags.Requires)
+				return *flags.Requires
+			}
+			require.False(t, capability())
+			s.startSubjectDrainWithTLSAdmission(true)
+			t.Cleanup(func() { s.subjectDrain.cancel(); <-s.subjectDrain.done })
+			s.policyCommitMu.Lock()
+			s.recordBindingSnapshot(subject.FromSandboxUID(uid), subject.Fencing{RuntimeInstanceID: runtimeID, AttachmentID: attachmentID})
+			s.policyCommitMu.Unlock()
+			h := readinessReceiver(t, s)
+			checkMutationInstalled(t, s, h, uid, runtimeID, attachmentID)
+			require.True(t, capability())
+			attested := func(body string) string {
+				return strings.TrimSuffix(body, "}") + `,"callerSuppliedExpectedRevision":true}`
+			}
+			require.Equal(t, 400, put(vaultPut("1")))
+			require.Equal(t, 400, put(attested(vaultFullBody())))
+			require.Equal(t, 412, put(attested(vaultPut("2"))))
+			require.Equal(t, 200, put(attested(vaultPut("1"))))
+			require.EqualValues(t, 2, checkMutationInstalled(t, s, h, uid, runtimeID, attachmentID).VaultRevision)
+			require.Equal(t, 412, put(attested(vaultPut("1"))))
+		})
+	}
+}
+
 func TestFastSandboxSubjectSnapshotMutationActivation(t *testing.T) {
 	s, _, _, _, configs := snapshotDrainHarness(t)
 	h := (*configs)[0].SubjectRevisionIPC

@@ -778,9 +778,9 @@ type CredentialBindingMutationSet struct {
 	Delete  []string            `json:"delete,omitempty"`
 }
 
-// CredentialVaultPatchRequest atomically mutates credentials and bindings. If
-// ExpectedRevision is set, the sidecar applies it as an optimistic concurrency
-// guard.
+// CredentialVaultPatchRequest atomically mutates credentials and bindings.
+// Fast Sandbox credential-bound mode requires ExpectedRevision from the last
+// Vault read. In explicit "all" mode callers may omit it. A stale value returns 412.
 type CredentialVaultPatchRequest struct {
 	ExpectedRevision *int                          `json:"expectedRevision,omitempty"`
 	Credentials      *CredentialMutationSet        `json:"credentials,omitempty"`
