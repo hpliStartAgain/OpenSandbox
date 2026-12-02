@@ -28,14 +28,10 @@ class SubjectHarness(h.LiveRuntimeHarness):
     http2 = False
     untracked = False
     tls_capacity = 2
+    static_passthrough = ()
 
     def env(self, drain_seconds=1):
-        # Mirror buildMitmdumpChildEnv instead of inheriting the sidecar bundle:
-        # production strips the inherited passthrough value and, with admission
-        # on, ships an empty policy explicitly. Inheriting it would hide a
-        # missing handoff field; omitting it is a combination production never
-        # produces. The Go emission is guarded by
-        # TestSubjectAdmissionStaticPassthroughHandoff.
+        # Only the controlled handoff supplies selectors to an admission child.
         env = {k: v for k, v in super().env().items()
                if not k.startswith("OPENSANDBOX_EGRESS_REVISION_")
                and k != "OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"}
@@ -46,7 +42,7 @@ class SubjectHarness(h.LiveRuntimeHarness):
                       PROCESS_TLS_CAPACITY=str(self.tls_capacity),
                       DRAIN_TIMEOUT_SECONDS=str(drain_seconds))
         env.update({"OPENSANDBOX_EGRESS_SUBJECT_REVISION_" + k: v for k, v in values.items()})
-        env["OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"] = "[]"
+        env["OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"] = json.dumps(self.static_passthrough, separators=(",", ":"))
         return env
 
     def start(self, **kwargs):
@@ -190,6 +186,32 @@ class SubjectAdmissionRuntimeTest(unittest.TestCase):
         opaque = self.h.connect(sni=h.BOUND, trust="origin")
         opaque.close()
         self.assertIsNone(self.h.process.poll())
+
+    def test_receiver_rejects_https_overlap_and_accepts_http_only(self):
+        self.h.static_passthrough = (h.UNBOUND,)
+        self.start_harness()
+        self.h.lifecycle("register")
+        self.h.install_subject()
+        target = dict(subjectKey="subject-a", subjectGeneration="a")
+        active = dict(target=target, controlGeneration=h.CONTROL)
+        status, previous = self.h.command("/v2/revisions/active", active)
+        self.assertEqual((status, previous["revision"]["decisionEpoch"]), (200, 1))
+        for scheme in ("https", "http"):
+            binding = h.binding(h.SECRET_TWO, "*.example.com")
+            binding["match"]["schemes"] = [scheme]
+            payload = h.decision_payload([binding], [h.SECRET_TWO], 2)
+            revision = dict(controlGeneration=h.CONTROL, subjectGeneration="a", decisionEpoch=2,
+                            vaultRevision=2, policyEpoch=0, digest=hashlib.sha256(payload).hexdigest())
+            envelope = dict(target=target, revision=revision)
+            status, reply = self.h.command("/v2/revisions/prepare", {
+                **envelope, "payload": base64.b64encode(payload).decode(),
+            })
+            if scheme == "https":
+                self.assertEqual((status, reply), (409, {"error": "revision_rejected"}))
+                self.assertEqual(self.h.command("/v2/revisions/active", active), (200, previous))
+            else:
+                self.assertEqual((status, reply), (200, {"revision": revision}))
+                self.assertEqual(self.h.command("/v2/revisions/commit", envelope), (200, reply))
 
     def test_budget_exhaustion_closes_new_bound_but_opaque_still_connects(self):
         self.start_harness()

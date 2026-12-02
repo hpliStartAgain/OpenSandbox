@@ -51,6 +51,7 @@ func TestFastSandboxExplicitHTTPTransparentNamespace(t *testing.T) {
 	if os.Getenv("OPENSANDBOX_TEST_HTTP_ORIGIN_NETNS") != "1" {
 		t.Skip("requires an isolated NET_ADMIN network namespace")
 	}
+	requireLoopbackTestNamespace(t)
 	command := func(name string, args ...string) {
 		t.Helper()
 		out, err := exec.Command(name, args...).CombinedOutput()
@@ -193,6 +194,7 @@ func TestClassicHTTPOriginDualStackNamespace(t *testing.T) {
 	if os.Getenv("OPENSANDBOX_TEST_HTTP_ORIGIN_NETNS") != "1" {
 		t.Skip("requires an isolated dual-stack NET_ADMIN network namespace and bundled mitmdump")
 	}
+	requireLoopbackTestNamespace(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	run := func(cmd string, args ...string) {

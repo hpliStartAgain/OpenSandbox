@@ -53,6 +53,10 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	if err != nil {
 		log.Fatalf("fast-sandbox Actions protocol: %v", err)
 	}
+	interceptionMode.staticPassthrough, err = fastSandboxStaticPassthrough(interceptionMode.credentialBound, actionsAPIVersion)
+	if err != nil {
+		log.Fatalf("fast-sandbox TLS passthrough: %v", err)
+	}
 	if err := validateActionInterceptionPair(actionsAPIVersion, interceptionMode); err != nil {
 		log.Fatalf("fast-sandbox Actions protocol: %v", err)
 	}
@@ -121,6 +125,7 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	log.Infof("fast-sandbox nftables table reset (stale rules cleared)")
 
 	fastSandboxSrv := newFastSandboxPolicyServer(ctx, reg, podNft)
+	fastSandboxSrv.staticPassthrough = interceptionMode.staticPassthrough
 	fastSandboxSrv.SetActionsAPIVersion(actionsAPIVersion)
 	fastSandboxSrv.requireVaultAuthority = authorityMode == "required"
 	if nftOptions.SubjectCutover {
@@ -172,7 +177,7 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	// rest of egress keeps serving policy actions.
 	mitmGate := mitmproxy.NewHealthGate()
 	var fastSandboxMitm *mitmTransparent
-	if mitm, err := startFastSandboxMitmproxyIfEnabled(mitmGate); err != nil {
+	if mitm, err := startFastSandboxMitmproxyIfEnabled(mitmGate, interceptionMode); err != nil {
 		if _, down := mitmGate.DownReason(); !down {
 			// Infrastructure failure (mitmdump binary, user, listen port):
 			// fatal, as before. Only pinned-CA failures are scoped to the

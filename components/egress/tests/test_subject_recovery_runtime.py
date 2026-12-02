@@ -46,18 +46,9 @@ class RecoveryHarness(adm.SubjectHarness):
         self._logs = [self.log]
 
     def env(self, drain_seconds=1):
-        # Same shape as SubjectHarness.env, bound to the live session values.
-        env = {k: v for k, v in h.LiveRuntimeHarness.env(self, drain_seconds).items()
-               if not k.startswith("OPENSANDBOX_EGRESS_REVISION_")
-               and k != "OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"}
-        values = dict(MODE="subject-v2", SOCKET=self.socket_path, TOKEN=self.token,
-                      CONTROL_GENERATION=self.control, MAX_SUBJECTS="2",
-                      MAX_SNAPSHOT_BYTES="1048576", RETAINED_PAYLOAD_BUDGET="4194304",
-                      TLS_ADMISSION="true", TLS_CAPACITY=str(self.tls_capacity),
-                      PROCESS_TLS_CAPACITY=str(self.tls_capacity),
-                      DRAIN_TIMEOUT_SECONDS=str(drain_seconds))
-        env.update({"OPENSANDBOX_EGRESS_SUBJECT_REVISION_" + k: v for k, v in values.items()})
-        env["OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"] = "[]"
+        env = super().env(drain_seconds)
+        env["OPENSANDBOX_EGRESS_SUBJECT_REVISION_TOKEN"] = self.token
+        env["OPENSANDBOX_EGRESS_SUBJECT_REVISION_CONTROL_GENERATION"] = self.control
         return env
 
     def command(self, path, value=None):
@@ -138,6 +129,7 @@ class SubjectRecoveryRuntimeTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(prefix="r6-", dir=os.environ.get("TMPDIR"))
         self.addCleanup(directory.cleanup)
         self.h = RecoveryHarness(Path(directory.name), origin_port=h.free_port())
+        self.h.static_passthrough = (h.UNBOUND,)
         self.h.tls_capacity = 8
         self.addCleanup(self.h.stop)
         self.h.start()
@@ -177,7 +169,7 @@ class SubjectRecoveryRuntimeTest(unittest.TestCase):
             connection.tls.settimeout(10)
         self.assertEqual(data, b"", "retired transport sent bytes")
 
-    def assert_denied_handshake(self, trust):
+    def assert_denied_handshake(self, trust, sni=h.BOUND):
         """A denied bound-SNI handshake must end in explicit EOF, reset or alert.
 
         None of these is closure evidence: a timeout (the deny never closed
@@ -186,7 +178,7 @@ class SubjectRecoveryRuntimeTest(unittest.TestCase):
         tunnel (no TLS handshake was attempted), or a completed handshake.
         """
         try:
-            connection = self.h.connect(sni=h.BOUND, trust=trust)
+            connection = self.h.connect(sni=sni, trust=trust)
         except TimeoutError:
             self.fail("denied handshake timed out instead of closing")
         except ssl.SSLCertVerificationError:
@@ -198,9 +190,16 @@ class SubjectRecoveryRuntimeTest(unittest.TestCase):
         connection.close()
         self.fail("denied handshake completed successfully")
 
+    def assert_static_passthrough(self):
+        with contextlib.closing(self.h.connect(sni=h.UNBOUND, trust="origin")) as connection:
+            status, payload = connection.request("GET", "/v1/static", h.UNBOUND)
+            self.assertEqual((status, payload["private_token"]), (200, ""))
+
     def test_restart_window_denies_sni_and_restores_isolation(self):
+        self.assert_denied_handshake("origin", h.UNBOUND)
         # Generation 1: A is bound and injects its own obviously fake value.
         self.h.lifecycle("register")
+        self.assert_static_passthrough()
         self.h.install_subject()
         conn_a = self.h.connect(sni=h.BOUND, trust="mitm")
         self.addCleanup(conn_a.close)
@@ -226,6 +225,7 @@ class SubjectRecoveryRuntimeTest(unittest.TestCase):
 
         # The old transport is closed explicitly, never timed out.
         self.assert_closed(conn_a)
+        self.assert_denied_handshake("origin", h.UNBOUND)
 
         # Window: A is registered in the new child but its snapshot is not
         # installed. Bound-SNI handshakes are denied and never reach the
@@ -237,6 +237,8 @@ class SubjectRecoveryRuntimeTest(unittest.TestCase):
             with self.subTest(window_trust=trust):
                 self.assert_denied_handshake(trust)
         self.assertEqual(served, self.requests, "denied handshakes never reached the origin")
+
+        self.assert_static_passthrough()
 
         # AC8: no-SNI keeps its opaque exception across the restart, with a
         # real connection and no injected credential.
@@ -272,6 +274,7 @@ class SubjectRecoveryRuntimeTest(unittest.TestCase):
         # the fixed snapshot-missing reason.
         self.assertEqual(logs[-1].count("credential proxy: tls-admission-v1 deny snapshot_missing"), 2)
         for log in logs:
+            self.assertIn("tls-admission-v1 passthrough static_ignore", log)
             for forbidden in (h.SECRET_ONE, h.BOUND, "subject-a", "subject-b"):
                 self.assertNotIn(forbidden, log)
 

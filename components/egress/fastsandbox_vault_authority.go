@@ -26,7 +26,7 @@ func (s *fastSandboxPolicyServer) verifyVaultAuthority(subj subject.Subject, fen
 		return http.StatusServiceUnavailable, errors.New("Vault publication unavailable")
 	}
 	prior, known := s.vaults[subj]
-	entry := vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence}
+	entry := vaultEntry{store: s.newSubjectStore(), fence: fence}
 	unavailable := func() (int, error) {
 		const reason = "Vault recovery evidence could not be verified"
 		if known {
@@ -36,7 +36,7 @@ func (s *fastSandboxPolicyServer) verifyVaultAuthority(subj subject.Subject, fen
 		}
 		return http.StatusServiceUnavailable, errors.New(reason)
 	}
-	if s.vaultFiles == nil || policyDegraded || prior.vaultStateProtected {
+	if s.vaultFiles == nil || policyDegraded || prior.vaultStateProtected || prior.sealed {
 		return unavailable()
 	}
 	marker, err := s.vaultFiles.markerFor(subj)
@@ -72,7 +72,7 @@ func (s *fastSandboxPolicyServer) verifyVaultAuthority(subj subject.Subject, fen
 		}
 		entry.fileMeta = vaultFileMetadata{version: vf.Version, revision: vf.Revision}
 	} else {
-		if image.Exists() || prior.fileMeta.revision > 0 || prior.sealed {
+		if image.Exists() || prior.fileMeta.revision > 0 {
 			return unavailable()
 		}
 		if prior.store != nil {

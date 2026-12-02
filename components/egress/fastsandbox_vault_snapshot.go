@@ -318,10 +318,9 @@ func (s *fastSandboxPolicyServer) exportSourceImageLocked(subj subject.Subject, 
 // The bundle is read and decoded before the lock. Delivery is at-least-once:
 // a local revision newer than the bundle acks idempotently — relay writes
 // after the first import are never rolled back. Unregistered (before
-// SET_BINDING), only the file lands and the registration-time reload
-// validates it; registered under the envelope fence, the content is
-// validated on a scratch store before anything durable happens, and a
-// rejected bundle is a 400 with last-good kept.
+// SET_BINDING), check static TLS selectors before landing the file. Registration
+// validates the rest against its replayed policy. Registered imports run full
+// validation on a scratch store before replacing the last good revision.
 func (s *fastSandboxPolicyServer) applyVaultImport(ctx context.Context, env *actionhandler.Envelope) (int, error) {
 	if s.vaultFiles == nil {
 		return http.StatusInternalServerError, errors.New("vault import requires vault persistence (OPENSANDBOX_EGRESS_VAULT_DIR)")
@@ -447,9 +446,12 @@ func (s *fastSandboxPolicyServer) applyVaultImport(ctx context.Context, env *act
 	if registered {
 		// Validate before any durable effect — a permanently broken bundle
 		// is a 400 with last-good kept, never half-open.
-		if err := validateImportedVault(vf, body, validation); err != nil {
-			return http.StatusBadRequest, fmt.Errorf("vault bundle rejected: %v", err)
-		}
+		err = s.validateImportedVault(vf, body, validation)
+	} else {
+		err = credentialvault.ValidateImportedTLSBindings(body.Bindings, s.staticPassthrough)
+	}
+	if err != nil {
+		return http.StatusBadRequest, fmt.Errorf("vault bundle rejected: %v", err)
 	}
 	err = s.persistVaultCandidateLocked(
 		subj,
@@ -618,7 +620,7 @@ func (s *fastSandboxPolicyServer) installImportedVaultLocked(subj subject.Subjec
 	pol := validation
 	entry, ok := s.vaults[subj]
 	if !ok || entry.fence != fence {
-		entry = vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence}
+		entry = vaultEntry{store: s.newSubjectStore(), fence: fence}
 	}
 	if err := entry.store.Reload(vf.Revision, credentialvault.CreateRequest(body), pol); err != nil {
 		return err
@@ -635,8 +637,8 @@ func (s *fastSandboxPolicyServer) installImportedVaultLocked(subj subject.Subjec
 
 // validateImportedVault runs the imported revision through the exact Reload
 // the live install will use, on a scratch store.
-func validateImportedVault(vf credentialvault.VaultFile, body credentialvault.VaultFileBody, pol *policy.NetworkPolicy) error {
-	scratch := credentialvault.NewSubjectStore()
+func (s *fastSandboxPolicyServer) validateImportedVault(vf credentialvault.VaultFile, body credentialvault.VaultFileBody, pol *policy.NetworkPolicy) error {
+	scratch := s.newSubjectStore()
 	return scratch.Reload(vf.Revision, credentialvault.CreateRequest(body), pol)
 }
 

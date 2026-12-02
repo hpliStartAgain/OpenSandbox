@@ -62,8 +62,12 @@ from opensandbox_server.services.k8s.client import (
     POOL_AUTO_ASSIGN_REF,
     POOL_PLURAL,
 )
+from opensandbox_server.services.interception_mode import MODE_ENTRYPOINT
 from opensandbox_server.services.k8s.egress_helper import (
     apply_egress_to_spec,
+    CREDENTIAL_BOUND_GATE,
+    CREDENTIAL_BOUND_OWNER,
+    CREDENTIAL_BOUND_POD,
     provision_mode_readback,
     validate_forward_mode_pod_spec,
 )
@@ -99,6 +103,7 @@ from opensandbox_server.services.k8s.windows_profile import (
 from opensandbox_server.services.k8s.volume_helper import apply_volumes_to_pod_spec
 from opensandbox_server.services.k8s.workload_provider import (
     EgressWorkloadSettings,
+    GuardedCreateError,
     WorkloadProvider,
 )
 from opensandbox_server.services.runtime_resolver import SecureRuntimeResolver
@@ -152,6 +157,8 @@ def _merge_security_context(
 
 
 class BatchSandboxProvider(WorkloadProvider):
+    supports_credential_bound_pod = True
+
     def __init__(
         self,
         k8s_client: K8sClient,
@@ -592,6 +599,21 @@ class BatchSandboxProvider(WorkloadProvider):
             effective_runtime_class=merged_pod_spec.get("runtimeClassName"),
             egress_required=egress_settings is not None,
         )
+        guarded = egress_settings is not None and egress_settings.require_credential_bound
+        if guarded:
+            if (
+                merged_spec.get("replicas") != 1
+                or merged_spec.get("taskTemplate") is not None
+                or merged_spec.get("pause") is not None
+            ):
+                raise ValueError("credential-bound startup requires one dedicated, unpaused Pod")
+            backend_annotations = batchsandbox["metadata"].get("annotations") or {}
+            pod_annotations = merged_spec["template"].get("metadata", {}).get("annotations") or {}
+            reserved = {CREDENTIAL_BOUND_OWNER, CREDENTIAL_BOUND_POD}
+            if reserved.intersection(backend_annotations) or reserved.intersection(pod_annotations):
+                raise ValueError("credential-bound ownership annotations are reserved")
+            # Detach template annotations when both mappings share the same object.
+            batchsandbox["metadata"]["annotations"] = {**backend_annotations, CREDENTIAL_BOUND_OWNER: "pending"}
         if is_forward:
             if merged_spec.get("poolRef"):
                 raise ValueError(
@@ -625,7 +647,9 @@ class BatchSandboxProvider(WorkloadProvider):
             try:
                 self.k8s_client.create_secret(namespace=namespace, body=secret)
                 logger.info(f"Created imagePullSecret for sandbox {sandbox_id}")
-            except Exception:
+            except Exception as exc:
+                if guarded:
+                    raise GuardedCreateError(created["metadata"]["uid"]) from exc
                 logger.warning(f"Failed to create imagePullSecret for sandbox {sandbox_id}, rolling back BatchSandbox")
                 try:
                     self.k8s_client.delete_custom_object(
@@ -640,6 +664,22 @@ class BatchSandboxProvider(WorkloadProvider):
                 except Exception as del_exc:
                     logger.warning(f"Failed to rollback BatchSandbox {sandbox_id}: {del_exc}")
                 raise
+
+        if guarded:
+            # Only this successful CREATE can arm the backend. Replaying a CR
+            # with the same sandbox name cannot transfer the original UID.
+            owner_uid = created["metadata"]["uid"]
+            try:
+                self.k8s_client.patch_custom_object(
+                    group=self.group, version=self.version, namespace=namespace,
+                    plural=self.plural, name=batchsandbox["metadata"]["name"],
+                    body={"metadata": {
+                        "uid": owner_uid, "resourceVersion": created["metadata"]["resourceVersion"],
+                        "annotations": {CREDENTIAL_BOUND_OWNER: owner_uid},
+                    }},
+                )
+            except Exception as exc:
+                raise GuardedCreateError(owner_uid) from exc
 
         return {
             "name": created["metadata"]["name"],
@@ -931,6 +971,12 @@ class BatchSandboxProvider(WorkloadProvider):
         # stops tasks and hooks, then deletes owned pods and waits for their removal.
         return "Background" if batchsandbox.get("spec", {}).get("taskTemplate") is not None else "Foreground"
 
+    def rollback_credential_bound_create(self, sandbox_id: str, namespace: str, uid: str) -> None:
+        self.k8s_client.delete_custom_object(
+            group=self.group, version=self.version, namespace=namespace, plural=self.plural,
+            name=sandbox_id, grace_period_seconds=0, propagation_policy="Foreground", expected_uid=uid,
+        )
+
     def delete_workload(self, sandbox_id: str, namespace: str) -> None:
         """Submit deletion of the BatchSandbox custom object and return.
 
@@ -1079,6 +1125,16 @@ class BatchSandboxProvider(WorkloadProvider):
             body=body,
         )
 
+    @staticmethod
+    def _uses_credential_bound_pod(workload: Dict[str, Any]) -> bool:
+        pod = workload.get("spec", {}).get("template", {}).get("spec", {})
+        return (
+            CREDENTIAL_BOUND_OWNER in (workload.get("metadata", {}).get("annotations") or {})
+            or any(gate.get("name") == CREDENTIAL_BOUND_GATE for gate in pod.get("schedulingGates") or [])
+            or any(container.get("name") == "egress" and container.get("command") == [MODE_ENTRYPOINT]
+                   for container in pod.get("initContainers") or [])
+        )
+
     def pause_sandbox(self, sandbox_id: str, namespace: str) -> None:
         """Pause a BatchSandbox by patching spec.pause=true.
 
@@ -1098,6 +1154,9 @@ class BatchSandboxProvider(WorkloadProvider):
         batchsandbox = self.get_workload(sandbox_id, namespace)
         if not batchsandbox:
             raise ValueError(f"Sandbox '{sandbox_id}' not found")
+
+        if self._uses_credential_bound_pod(batchsandbox):
+            raise ValueError("Pause and resume are unsupported for credential-bound BatchSandbox Pods")
 
         status = batchsandbox.get("status", {})
         phase = status.get("phase", "")
@@ -1174,6 +1233,9 @@ class BatchSandboxProvider(WorkloadProvider):
         batchsandbox = self.get_workload(sandbox_id, namespace)
         if not batchsandbox:
             raise ValueError(f"Sandbox '{sandbox_id}' not found")
+
+        if self._uses_credential_bound_pod(batchsandbox):
+            raise ValueError("Pause and resume are unsupported for credential-bound BatchSandbox Pods")
 
         status = batchsandbox.get("status", {})
         phase = status.get("phase", "")
