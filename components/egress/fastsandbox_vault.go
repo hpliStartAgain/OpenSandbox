@@ -232,16 +232,16 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				http.Error(w, "subject vault is sealed (paused); the bundle copy is already taken", http.StatusConflict)
 			}
 		}
-		if entry, ok := s.vaults[subj]; ok {
-			if entry.vaultStateUnknown {
-				return func() { http.Error(w, "vault state is unknown; refusing mutation", http.StatusServiceUnavailable) }
-			}
-			if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
-				return func() {
-					http.Error(w, "v2 vault state is read-only until lineage-aware writes are supported", http.StatusConflict)
-				}
+		entry := s.vaults[subj]
+		if entry.vaultStateUnknown {
+			return func() { http.Error(w, "vault state is unknown; refusing mutation", http.StatusServiceUnavailable) }
+		}
+		if entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
+			return func() {
+				http.Error(w, "v2 vault state is read-only until lineage-aware writes are supported", http.StatusConflict)
 			}
 		}
+		retained := ticket != nil && entry.degraded != "" && !entry.vaultStateProtected && entry.fileMeta.version == credentialvault.VaultFileVersion && entry.fileMeta.revision > 0
 		pol := effective
 
 		var (
@@ -251,6 +251,9 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		)
 		switch r.Method {
 		case http.MethodPost:
+			if retained {
+				return func() { writeVaultRelayError(w, credentialvault.ErrExists) }
+			}
 			candidate, err = store.PrepareCreate(createReq, pol)
 		case http.MethodPut:
 			if s.patchRequiresRevisionLocked() && !replaceReq.hasCallerRevision() {
@@ -258,10 +261,18 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 					http.Error(w, "credential-bound PATCH requires caller-supplied expectedRevision", http.StatusBadRequest)
 				}
 			}
-			candidate, err = store.PrepareReplace(replaceReq.ReplaceRequest, pol)
+			if retained {
+				candidate, err = store.PrepareRetainedMutation(entry.fileMeta.revision, &replaceReq.ReplaceRequest, pol)
+			} else {
+				candidate, err = store.PrepareReplace(replaceReq.ReplaceRequest, pol)
+			}
 			created = candidate.Created()
 		case http.MethodDelete:
-			candidate, err = store.PrepareDelete()
+			if retained {
+				candidate, err = store.PrepareRetainedMutation(entry.fileMeta.revision, nil, pol)
+			} else {
+				candidate, err = store.PrepareDelete()
+			}
 			if errors.Is(err, credentialvault.ErrNotFound) {
 				return s.vaultDeleteNotFoundResponseLocked(w, subj, fence)
 			}

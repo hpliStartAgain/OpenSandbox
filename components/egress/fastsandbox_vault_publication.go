@@ -132,7 +132,7 @@ func (s *fastSandboxPolicyServer) stageVaultPublicationLocked(ctx context.Contex
 				return nil, http.StatusServiceUnavailable, errors.New("published Vault file does not match registration and revision")
 			}
 			p.beforeDigest = sha256.Sum256(data)
-		} else if !repair && published.vaultRevision != 0 {
+		} else if (repair && entry.fileMeta.version == credentialvault.VaultFileVersion && entry.fileMeta.revision > 0) || (!repair && published.vaultRevision != 0) {
 			return nil, http.StatusServiceUnavailable, errors.New("published Vault file is missing")
 		}
 		if candidate.Exists() {
@@ -251,7 +251,13 @@ func (s *fastSandboxPolicyServer) finishVaultPublication(t *vaultWriteTicket, p 
 					d.refreshHTTPOriginsLocked(t.subj, p.snapshot)
 					delete(d.promotionFailures, t.subj)
 					delete(d.unknownVaults, t.subj)
-					s.clearVaultDegradedLocked(t.subj)
+					entry := s.vaults[t.subj]
+					entry.degraded = ""
+					entry.fileMeta = vaultFileMetadata{}
+					if p.file != nil && p.snapshot.vaultRevision > 0 {
+						entry.fileMeta = vaultFileMetadata{version: credentialvault.VaultFileVersion, revision: p.snapshot.vaultRevision}
+					}
+					s.setSubjectVaultEntryLocked(t.subj, entry)
 					outcome.ok = true
 					if action == "import" {
 						entry := s.vaults[t.subj]
