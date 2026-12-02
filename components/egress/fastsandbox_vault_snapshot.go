@@ -24,6 +24,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -523,9 +525,24 @@ func (s *fastSandboxPolicyServer) stageRegisteredVaultImport(ctx context.Context
 	if !s.subjectVaultAuthoritativeLocked(subj) || store == nil {
 		return nil, http.StatusServiceUnavailable, errors.New("published v1 Vault unavailable")
 	}
-	if current := s.subjectDrain.snapshots[subj]; current != nil && current.vaultRevision > vf.Revision {
-		if !s.subjectSnapshotAcknowledgedLocked(subj, fence) {
-			return nil, http.StatusServiceUnavailable, errors.New(vaultProxyInstallationNotConfirmed)
+	if err := s.checkSnapshotMutationLocked(subj); err != nil {
+		return nil, http.StatusServiceUnavailable, err
+	}
+	if current := d.snapshots[subj]; current != nil && current.vaultRevision >= vf.Revision {
+		if !s.registeredImportPublishedLocked(ctx, subj, fence, current, store, validation) {
+			return nil, http.StatusServiceUnavailable, errors.New("published Vault file or proxy installation not confirmed")
+		}
+		if current.vaultRevision == vf.Revision {
+			if !store.MatchesReload(vf.Revision, credentialvault.CreateRequest(body), validation) {
+				return nil, http.StatusConflict, errors.New("Vault bundle conflicts with the published revision")
+			}
+			// Complete a matching pause/resume without advancing the receiver's
+			// decision or disturbing a later export of a superseding revision.
+			if err := s.vaultFiles.unsealPublished(subj); err != nil {
+				return nil, http.StatusServiceUnavailable, errors.New("Vault unseal not confirmed")
+			}
+			entry.sealed = false
+			s.setSubjectVaultEntryLocked(subj, entry)
 		}
 		return nil, http.StatusOK, nil
 	}
@@ -540,6 +557,41 @@ func (s *fastSandboxPolicyServer) stageRegisteredVaultImport(ctx context.Context
 		candidate.Discard()
 	}
 	return wait, code, err
+}
+
+// A repeated import may reuse a published decision only when the file,
+// complete store inputs and receiver receipt still describe that registration.
+func (s *fastSandboxPolicyServer) registeredImportPublishedLocked(ctx context.Context, subj subject.Subject, fence subject.Fencing, current *fastSandboxSubjectSnapshot, store *credentialvault.Store, validation *policy.NetworkPolicy) bool {
+	if !s.subjectSnapshotAcknowledgedLocked(subj, fence) {
+		return false
+	}
+	d := s.subjectDrain
+	identity := d.acked[subj].identity
+	if identity.ControlGeneration != d.current.handoff.ControlGeneration ||
+		identity.SubjectGeneration != mustSubjectTarget(subj, fence).SubjectGeneration || identity.DecisionEpoch < 1 ||
+		identity.VaultRevision != current.vaultRevision || identity.PolicyEpoch != current.policyEpoch || identity.Digest != hex.EncodeToString(current.digest[:]) {
+		return false
+	}
+	active, err := store.ActiveSnapshotWithContext(ctx)
+	if err != nil || active.Revision != current.vaultRevision {
+		return false
+	}
+	payload, err := credentialvault.MarshalDecisionSnapshot(active, current.policyEpoch)
+	if err != nil || sha256.Sum256(payload) != current.digest {
+		return false
+	}
+	file, err := s.vaultFiles.storeFor(subj)
+	if err != nil {
+		return false
+	}
+	image, err := file.Snapshot()
+	if err != nil || !image.Exists() {
+		return false
+	}
+	vf, body, err := credentialvault.DecodeVaultFile(image.Data())
+	return err == nil && vf.Version == credentialvault.VaultFileVersion && vf.Revision == current.vaultRevision &&
+		vf.Incarnation == fence.RuntimeInstanceID && vf.AttachmentID == fence.AttachmentID &&
+		store.MatchesReload(vf.Revision, credentialvault.CreateRequest(body), validation)
 }
 
 // A successful registered import confirms removal of the seal, including

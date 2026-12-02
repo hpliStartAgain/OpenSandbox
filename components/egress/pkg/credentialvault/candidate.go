@@ -19,7 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"reflect"
 	"sort"
 	"sync"
 
@@ -150,6 +152,22 @@ func (v *Store) buildReload(revision int64, req CreateRequest, pol *policy.Netwo
 		return nil, nil, fmt.Errorf("vault reload revision %d must be positive", revision)
 	}
 	return v.buildCreate(req, pol, revision)
+}
+
+// MatchesReload compares the complete persisted inputs against the published
+// revision using the same normalization as Reload. The rendered proxy view
+// omits unused credential sources and exchange resolver endpoints.
+func (v *Store) MatchesReload(revision int64, req CreateRequest, pol *policy.NetworkPolicy) bool {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	if !v.exists || v.revision != revision {
+		return false
+	}
+	credentials, bindings, err := v.buildReload(revision, req, pol)
+	return err == nil && reflect.DeepEqual(v.bindings, bindings) &&
+		maps.EqualFunc(v.credentials, credentials, func(a, b record) bool {
+			return a.SourceType == b.SourceType && reflect.DeepEqual(a.Source, b.Source)
+		})
 }
 
 // PrepareDelete creates an authoritative empty tombstone without publishing it.
