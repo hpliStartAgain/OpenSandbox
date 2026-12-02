@@ -785,8 +785,8 @@ type CredentialBindingMutationSet struct {
 }
 
 // CredentialVaultPatchRequest atomically mutates credentials and bindings.
-// Fast Sandbox credential-bound mode requires ExpectedRevision from the last
-// Vault read. In explicit "all" mode callers may omit it. A stale value returns 412.
+// Credential-bound mode requires ExpectedRevision from the last
+// Vault read (400 if omitted, 412 if stale). In "all" mode callers may omit it.
 type CredentialVaultPatchRequest struct {
 	ExpectedRevision *int                          `json:"expectedRevision,omitempty"`
 	Credentials      *CredentialMutationSet        `json:"credentials,omitempty"`

@@ -14,6 +14,7 @@
 
 import asyncio
 import gzip
+import json
 import warnings
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1928,6 +1929,38 @@ def test_credential_vault_route_forwards_egress_auth_header(
     ]
     assert len(egress_headers) == 1
     assert egress_headers[0][1] == "injected-egress-token"
+
+
+@pytest.mark.parametrize(
+    ("guard", "status"),
+    [({}, 400), ({"expectedRevision": 3}, 412), ({"expectedRevision": 3}, 409)],
+)
+def test_credential_vault_patch_preserves_sidecar_guard_and_status(
+    client, auth_headers, monkeypatch, guard, status
+):
+    class StubService:
+        @staticmethod
+        def get_endpoint(sandbox_id, port, resolve_internal=False, use_proxy_host=False):
+            assert (sandbox_id, port, resolve_internal) == ("sbx-123", 18080, True)
+            return Endpoint(endpoint="10.57.1.91:18080")
+
+    payload = {"bindings": {"delete": ["test"]}, **guard}
+
+    class Sidecar(_FakeAsyncClient):
+        async def send(self, req, stream=True):
+            assert req["method"] == "PATCH"
+            assert req["url"] == "http://10.57.1.91:18080/credential-vault"
+            body = b"".join([chunk async for chunk in req["content"]])
+            assert json.loads(body) == payload
+            return _FakeStreamingResponse(
+                status_code=status, headers={"content-type": "text/plain"}, chunks=[b"guard mismatch"]
+            )
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    _set_http_client(client, Sidecar())
+    response = client.patch("/v1/sandboxes/sbx-123/credential-vault", headers=auth_headers, json=payload)
+    assert response.status_code == status
+    assert response.content == b"guard mismatch"
 
 
 def test_credential_vault_route_forwards_exchange_payload_verbatim(

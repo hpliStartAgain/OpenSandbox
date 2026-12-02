@@ -27,6 +27,7 @@ from opensandbox_server.api.schema import (
     CredentialVaultCreateRequest,
     CredentialVaultMutationRequest,
     CredentialVaultState,
+    ErrorResponse,
 )
 from opensandbox_server.services.composite_service import CompositeSandboxService
 from opensandbox_server.services.constants import SandboxErrorCodes
@@ -72,11 +73,27 @@ async def get_credential_vault(request: Request, sandbox_id: str):
     return await _proxy_http_request(request, sandbox_id, 18080, "credential-vault", internal=True)
 
 
-@router.patch("/sandboxes/{sandbox_id}/credential-vault", response_model=CredentialVaultState, response_model_exclude_none=True)
+@router.patch(
+    "/sandboxes/{sandbox_id}/credential-vault",
+    response_model=CredentialVaultState,
+    response_model_exclude_none=True,
+    responses={
+        code: {
+            "description": description,
+            "model": ErrorResponse,
+            "content": {"text/plain": {"schema": {"type": "string"}}},
+        }
+        for code, description in {
+            400: "Invalid mutation, including a missing credential-bound revision.",
+            409: "Conflict, including a stale revision on a classic sidecar in all mode.",
+            412: "A revision or Credential Proxy readiness precondition failed.",
+        }.items()
+    },
+)
 async def patch_credential_vault(
     request: Request, sandbox_id: str, body: CredentialVaultMutationRequest
 ):
-    """Atomically mutate credentials and bindings (server-side merge commit)."""
+    """Apply a Vault mutation. Credential-bound mode requires the revision from the last Vault read."""
     if sandbox_id.startswith("fsb-"):
         return await asyncio.to_thread(_fsb_service().patch_credential_vault, sandbox_id, body)
     return await _proxy_http_request(request, sandbox_id, 18080, "credential-vault", internal=True)

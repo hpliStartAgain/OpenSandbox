@@ -25,8 +25,10 @@ namespace OpenSandbox.Tests;
 
 public class EgressAdapterCredentialVaultTests
 {
-    [Fact]
-    public async Task CreateAsync_ShouldSendCredentialVaultPayloadAndEndpointHeaders()
+    [Theory]
+    [InlineData("https")]
+    [InlineData("http")]
+    public async Task CreateAsync_ShouldSendCredentialVaultPayloadAndEndpointHeaders(string scheme)
     {
         var handler = new CaptureHandler(_ => CredentialVaultStateResponse());
         var adapter = CreateAdapter(handler, new Dictionary<string, string>
@@ -50,7 +52,7 @@ public class EgressAdapterCredentialVaultTests
                     Match = new CredentialMatch
                     {
                         Hosts = ["api.example.com"],
-                        Schemes = ["https"],
+                        Schemes = [scheme],
                         Methods = ["GET"],
                         Paths = ["/v1/*"]
                     },
@@ -89,6 +91,7 @@ public class EgressAdapterCredentialVaultTests
         root.GetProperty("bindings")[0].GetProperty("auth").GetProperty("substitutions")[0].GetProperty("placeholder").GetString().Should().Be("__api_token__");
         root.GetProperty("bindings")[0].GetProperty("auth").GetProperty("substitutions")[0].GetProperty("in")[1].GetString().Should().Be("body");
         root.GetProperty("bindings")[0].GetProperty("match").GetProperty("hosts")[0].GetString().Should().Be("api.example.com");
+        root.GetProperty("bindings")[0].GetProperty("match").GetProperty("schemes")[0].GetString().Should().Be(scheme);
         state.Revision.Should().Be(3);
     }
 

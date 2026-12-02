@@ -948,7 +948,7 @@ def main(argv=None):
             "vault_api": {"method": "PATCH", "path": "/credential-vault",
                           "body": rotate_body(99, SECRET_TWO), "token": TOKEN},
         }]})
-        require(stale[0].get("status") == 409, f"stale expectedRevision must conflict: {stale}")
+        require(stale[0].get("status") == 412, f"stale expectedRevision must conflict: {stale}")
 
         plan = {"requests": [
             {"host": BOUND, "path": "/v1/first", "trust": "mitm"},

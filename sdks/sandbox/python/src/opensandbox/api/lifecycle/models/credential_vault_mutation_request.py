@@ -38,7 +38,8 @@ class CredentialVaultMutationRequest:
     name to be absent, replace and delete require it to exist).
 
         Attributes:
-            expected_revision (int | Unset): Required for Fast Sandbox credential-bound PATCH. A stale revision returns 412.
+            expected_revision (int | Unset): Required in credential-bound mode. Omission returns 400 and a stale revision
+                returns 412 in this mode. Optional in all mode.
             credentials (CredentialMutationSet | Unset):
             bindings (CredentialBindingMutationSet | Unset):
     """
