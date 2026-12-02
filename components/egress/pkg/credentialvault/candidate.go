@@ -164,8 +164,24 @@ func (v *Store) MatchesReload(revision int64, req CreateRequest, pol *policy.Net
 		return false
 	}
 	credentials, bindings, err := v.buildReload(revision, req, pol)
-	return err == nil && reflect.DeepEqual(v.bindings, bindings) &&
-		maps.EqualFunc(v.credentials, credentials, func(a, b record) bool {
+	return err == nil && sameVaultInputs(v.credentials, v.bindings, credentials, bindings)
+}
+
+// SameSubjectVaultInputs compares the complete inputs of two v1 bundles before
+// registration. The destination's policy can only be validated at SET_BINDING.
+func SameSubjectVaultInputs(revision int64, published, incoming VaultFileBody) bool {
+	v := NewSubjectStore()
+	credentials, bindings, err := v.normalizeInputs(CreateRequest(published), revision)
+	if err != nil {
+		return false
+	}
+	nextCredentials, nextBindings, err := v.normalizeInputs(CreateRequest(incoming), revision)
+	return err == nil && sameVaultInputs(credentials, bindings, nextCredentials, nextBindings)
+}
+
+func sameVaultInputs(credentials map[string]record, bindings map[string]Binding, nextCredentials map[string]record, nextBindings map[string]Binding) bool {
+	return reflect.DeepEqual(bindings, nextBindings) &&
+		maps.EqualFunc(credentials, nextCredentials, func(a, b record) bool {
 			return a.SourceType == b.SourceType && reflect.DeepEqual(a.Source, b.Source)
 		})
 }
@@ -347,6 +363,17 @@ func (v *Store) buildCreate(
 	pol *policy.NetworkPolicy,
 	revision int64,
 ) (map[string]record, map[string]Binding, error) {
+	credentials, bindings, err := v.normalizeInputs(req, revision)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := v.validateCandidate(credentials, bindings, pol); err != nil {
+		return nil, nil, err
+	}
+	return credentials, bindings, nil
+}
+
+func (v *Store) normalizeInputs(req CreateRequest, revision int64) (map[string]record, map[string]Binding, error) {
 	credentials := make(map[string]record, len(req.Credentials))
 	bindings := make(map[string]Binding, len(req.Bindings))
 	for _, credential := range req.Credentials {
@@ -368,9 +395,6 @@ func (v *Store) buildCreate(
 			return nil, nil, fmt.Errorf("duplicate binding name %q", normalized.Name)
 		}
 		bindings[normalized.Name] = normalized
-	}
-	if err := v.validateCandidate(credentials, bindings, pol); err != nil {
-		return nil, nil, err
 	}
 	return credentials, bindings, nil
 }

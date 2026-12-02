@@ -17,7 +17,9 @@
 package main
 
 import (
+	"bytes"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -39,6 +41,118 @@ func newRealVaultTestServer(t *testing.T, dir string) (*fastSandboxPolicyServer,
 	require.NoError(t, err)
 	srv.SetVaultFiles(vp)
 	return srv, reg
+}
+
+func TestFastSandboxCredentialBoundPreRegistrationVaultImport(t *testing.T) {
+	dir := t.TempDir()
+	start := func() *fastSandboxPolicyServer {
+		s, _ := newRealVaultTestServer(t, dir)
+		s.startSubjectDrainWithTLSAdmission(true)
+		t.Cleanup(func() { s.subjectDrain.cancel(); <-s.subjectDrain.done })
+		return s
+	}
+	s := start()
+	subj := subject.FromSandboxUID(testUID)
+	file, err := s.vaultFiles.pathFor(subj)
+	require.NoError(t, err)
+	marker, err := s.vaultFiles.markerFor(subj)
+	require.NoError(t, err)
+	source := filepath.Join(t.TempDir(), "bundle.json")
+	restore := func(uid, runtimeID, attachmentID string, revision int64, body credentialvault.VaultFileBody) *httptest.ResponseRecorder {
+		t.Helper()
+		raw, err := credentialvault.EncodeVaultFile("source-runtime", "source-attachment", revision, body)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(source, raw, 0600))
+		return doAction(t, s, snapshotBody(t, uid, runtimeID, attachmentID, "VAULT_IMPORT", source))
+	}
+	replay := func(revision int64, body credentialvault.VaultFileBody) *httptest.ResponseRecorder {
+		return restore(testUID, testFenceR, testFenceA, revision, body)
+	}
+	vault := func() credentialvault.VaultFileBody {
+		body := bundleVaultBody(t)
+		body.Credentials = append(body.Credentials, credentialvault.Credential{
+			Name: "spare", Source: []byte(`{"type":"inline","value":"unused-fixture-a"}`),
+		})
+		return body
+	}
+	read := func(path string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		return data
+	}
+	require.Equal(t, http.StatusOK, replay(7, vault()).Code)
+	original := append(read(file), '\n') // Also detect rewriting an equivalent file with canonical formatting.
+	require.NoError(t, os.WriteFile(file, original, 0600))
+	require.NoError(t, s.vaultFiles.seal(subj))
+	seal := read(marker)
+	s.subjectDrain.cancel()
+	<-s.subjectDrain.done
+	s = start() // Fresh registry and store cache, sharing only the persisted directory.
+	unchanged := func() {
+		t.Helper()
+		require.True(t, bytes.Equal(original, read(file)), "destination file changed")
+		require.True(t, bytes.Equal(seal, read(marker)), "seal changed")
+	}
+
+	changed := vault()
+	changed.Credentials[1].Source = []byte(`{"type":"inline","value":"unused-fixture-b"}`)
+	rec := replay(7, changed)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	require.NotContains(t, rec.Body.String(), "unused-fixture")
+	unchanged()
+	changedBinding := vault()
+	changedBinding.Bindings[0].Match.Paths = []string{"/changed"}
+	require.Equal(t, http.StatusConflict, replay(7, changedBinding).Code)
+	require.Equal(t, http.StatusOK, replay(6, changed).Code)
+	unchanged()
+	require.Equal(t, http.StatusOK, restore("other-uid", testFenceR, testFenceA, 7, changed).Code)
+	unchanged()
+
+	equivalent := vault()
+	equivalent.Credentials[1].Source = []byte(`{ "value": "unused-fixture-a" }`) // default inline source
+	equivalent.Credentials[0], equivalent.Credentials[1] = equivalent.Credentials[1], equivalent.Credentials[0]
+	equivalent.Bindings[0].Match.Hosts = []string{"API.EXAMPLE.COM"}
+	require.Equal(t, http.StatusOK, replay(7, equivalent).Code)
+	require.True(t, bytes.Equal(original, read(file)))
+	require.NoFileExists(t, marker)
+
+	// Simulate a retry with the marker already gone but its directory sync
+	// unconfirmed. Success must require the storage backend to confirm removal.
+	newFile := s.vaultFiles.newFile
+	s.vaultFiles.newFile = func(path string) (vaultFileStore, error) {
+		if path == marker {
+			return nil, os.ErrPermission
+		}
+		return newFile(path)
+	}
+	require.Equal(t, http.StatusServiceUnavailable, replay(7, equivalent).Code)
+	require.True(t, bytes.Equal(original, read(file)))
+	require.Equal(t, http.StatusServiceUnavailable, replay(8, changed).Code)
+	advanced := read(file)
+	vf, _, err := credentialvault.DecodeVaultFile(advanced)
+	require.NoError(t, err)
+	require.EqualValues(t, 8, vf.Revision)
+	s.vaultFiles.newFile = newFile
+	require.Equal(t, http.StatusOK, replay(8, changed).Code)
+	require.True(t, bytes.Equal(advanced, read(file)))
+
+	// A lower revision may legitimately transfer to a different unregistered
+	// attachment, even when the runtime ID did not change.
+	require.NoError(t, s.vaultFiles.seal(subj))
+	require.Equal(t, http.StatusOK, restore(testUID, testFenceR, "new-attachment", 2, changed).Code)
+	vf, _, err = credentialvault.DecodeVaultFile(read(file))
+	require.NoError(t, err)
+	require.EqualValues(t, 2, vf.Revision)
+	require.Equal(t, testFenceR, vf.Incarnation)
+	require.Equal(t, "new-attachment", vf.AttachmentID)
+	require.NoFileExists(t, marker)
+
+	require.NoError(t, s.vaultFiles.seal(subj))
+	original = []byte("{unreadable")
+	require.NoError(t, os.WriteFile(file, original, 0600))
+	require.Equal(t, http.StatusServiceUnavailable, replay(8, changed).Code)
+	unchanged()
 }
 
 // TestVaultPersistenceRealFileEndToEnd runs the persistence story on real

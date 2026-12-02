@@ -36,6 +36,7 @@ import (
 	"strings"
 
 	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
@@ -400,8 +401,18 @@ func (s *fastSandboxPolicyServer) applyVaultImport(ctx context.Context, env *act
 	if recovery := s.vaultRecovery.Load(); recovery != nil {
 		return http.StatusServiceUnavailable, fmt.Errorf("vault persistence recovery required: %s", recovery.reason)
 	}
-	if d := s.subjectDrain; d != nil && d.tlsAdmission && d.registrations[subj] != 0 {
+	d := s.subjectDrain
+	if d != nil && d.tlsAdmission && d.registrations[subj] != 0 {
 		return http.StatusServiceUnavailable, errors.New("subject registered during Vault import")
+	}
+	preRegistration := d != nil && d.tlsAdmission && env.APIVersion == constants.ActionsAPIVersion
+	if preRegistration {
+		if owner, known := s.subjFence[subj]; known {
+			if owner != fence {
+				return http.StatusConflict, errors.New("stale Vault import")
+			}
+			return http.StatusServiceUnavailable, errors.New("Vault import registration unavailable")
+		}
 	}
 	if entry, ok := s.vaults[subj]; ok {
 		if entry.vaultStateUnknown {
@@ -424,16 +435,27 @@ func (s *fastSandboxPolicyServer) applyVaultImport(ctx context.Context, env *act
 		return http.StatusInternalServerError, fmt.Errorf("vault file snapshot: %w", snapErr)
 	}
 	if current.Exists() {
-		curVF, _, decErr := credentialvault.DecodeVaultFile(current.Data())
+		curVF, curBody, decErr := credentialvault.DecodeVaultFile(current.Data())
 		if decErr != nil && errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion) {
 			return http.StatusConflict, errors.New("local vault file uses an unsupported schema; refusing to overwrite it")
 		}
 		if decErr == nil && curVF.Version != credentialvault.VaultFileVersion {
 			return http.StatusConflict, errors.New("local v2 vault state is read-only until lineage-aware writes are supported")
 		}
-		if decErr == nil && curVF.Incarnation == fence.RuntimeInstanceID && curVF.AttachmentID == fence.AttachmentID && curVF.Revision > vf.Revision {
-			log.Infof("subject %s: vault import superseded (local revision %d > bundle revision %d), idempotent ack", subj, curVF.Revision, vf.Revision)
-			return http.StatusOK, nil
+		if preRegistration && decErr != nil {
+			return http.StatusServiceUnavailable, errors.New("local Vault file identity unavailable")
+		}
+		if decErr == nil && curVF.Incarnation == fence.RuntimeInstanceID && curVF.AttachmentID == fence.AttachmentID {
+			if curVF.Revision > vf.Revision {
+				log.Infof("subject %s: vault import superseded (local revision %d > bundle revision %d), idempotent ack", subj, curVF.Revision, vf.Revision)
+				return http.StatusOK, nil
+			}
+			if preRegistration && curVF.Revision == vf.Revision {
+				if !credentialvault.SameSubjectVaultInputs(vf.Revision, curBody, body) {
+					return http.StatusConflict, errors.New("Vault bundle conflicts with the published revision")
+				}
+				return s.vaultFiles.confirmImportUnseal(subj)
+			}
 		}
 	}
 	// Commit-time fence re-validation against our own record (subjFence —
@@ -459,6 +481,11 @@ func (s *fastSandboxPolicyServer) applyVaultImport(ctx context.Context, env *act
 			return fs.SaveRaw(payload)
 		},
 		func() error {
+			if preRegistration {
+				// Keep the newly landed file if confirming the subsequent unseal
+				// fails. A repeated delivery can then finish that exact revision.
+				return nil
+			}
 			if !registered {
 				// Before SET_BINDING: registration reloads and validates.
 				return s.vaultFiles.unseal(subj)
@@ -473,6 +500,11 @@ func (s *fastSandboxPolicyServer) applyVaultImport(ctx context.Context, env *act
 			status = http.StatusServiceUnavailable
 		}
 		return status, errors.New("vault import persistence failure")
+	}
+	if preRegistration {
+		if status, err := s.vaultFiles.confirmImportUnseal(subj); err != nil {
+			return status, err
+		}
 	}
 	if registered {
 		s.recordSubjectSnapshotLocked(subj, fence)
@@ -540,8 +572,8 @@ func (s *fastSandboxPolicyServer) stageRegisteredVaultImport(ctx context.Context
 			}
 			// Complete a matching pause/resume without advancing the receiver's
 			// decision or disturbing a later export of a superseding revision.
-			if err := s.vaultFiles.unsealPublished(subj); err != nil {
-				return nil, http.StatusServiceUnavailable, errors.New("Vault unseal not confirmed")
+			if code, err := s.vaultFiles.confirmImportUnseal(subj); err != nil {
+				return nil, code, err
 			}
 			entry.sealed = false
 			s.setSubjectVaultEntryLocked(subj, entry)
@@ -596,7 +628,14 @@ func (s *fastSandboxPolicyServer) registeredImportPublishedLocked(ctx context.Co
 		store.MatchesReload(vf.Revision, credentialvault.CreateRequest(body), validation)
 }
 
-// A successful registered import confirms removal of the seal, including
+func (p *vaultPersistence) confirmImportUnseal(subj subject.Subject) (int, error) {
+	if err := p.unsealPublished(subj); err != nil {
+		return http.StatusServiceUnavailable, errors.New("Vault unseal not confirmed")
+	}
+	return http.StatusOK, nil
+}
+
+// A successful credential-bound import confirms removal of the seal, including
 // after retrying a previous unlink whose directory sync failed.
 func (p *vaultPersistence) unsealPublished(subj subject.Subject) error {
 	path, err := p.markerFor(subj)
