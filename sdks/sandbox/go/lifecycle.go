@@ -224,8 +224,8 @@ func (c *LifecycleClient) GetCredentialVault(ctx context.Context, sandboxID stri
 
 // PatchCredentialVault atomically mutates server-routed credentials and
 // bindings (delete → replace → add per set; every mentioned name must resolve
-// exactly once). expectedRevision, when set, must match the current revision
-// (412 otherwise): re-read and retry with the fresh revision.
+// exactly once). Fast Sandbox credential-bound mode requires expectedRevision
+// from the last Vault read. It is optional in all mode. A stale revision returns 412.
 func (c *LifecycleClient) PatchCredentialVault(ctx context.Context, sandboxID string, req CredentialVaultPatchRequest) (*CredentialVaultState, error) {
 	var resp CredentialVaultState
 	if err := c.doRequest(ctx, "PATCH", vaultPath(sandboxID, ""), req, &resp); err != nil {
