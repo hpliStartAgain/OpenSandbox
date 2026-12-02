@@ -226,11 +226,15 @@ func newFastSandboxSubjectLaunchOwner(mode fastSandboxInterceptionMode, parent s
 	if err := os.Chmod(parent, 0o711); err != nil {
 		return nil, revision.ErrTransportUnavailable
 	}
+	cfg := fastSandboxSubjectSessionConfig{
+		parent: parent, uid: uid, gid: gid,
+		tlsAdmission: mode.credentialBound, staticPassthrough: mode.staticPassthrough,
+	}
+	if fastSandboxPrivateH2Fixture && mode.credentialBound {
+		cfg.subjectH2Streams, cfg.processH2Streams = 2, 3
+	}
 	return &fastSandboxSubjectLaunchOwner{
-		cfg: fastSandboxSubjectSessionConfig{
-			parent: parent, uid: uid, gid: gid,
-			tlsAdmission: mode.credentialBound, staticPassthrough: mode.staticPassthrough,
-		},
+		cfg:      cfg,
 		sessions: make(map[*mitmproxy.Running]*fastSandboxSubjectSession),
 		// Subject and sidecar revision session owners use the same fixed 1s
 		// grace period, even when the outer shutdown caller allows longer.
