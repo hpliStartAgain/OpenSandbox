@@ -17,7 +17,7 @@ from revision_ipc import _to_wire
 
 
 class TransportCapture:
-    """Install only for a launched subject receiver on the pinned mitmproxy ABI."""
+    """Install only for a launched credential admission receiver on the pinned mitmproxy ABI."""
 
     def __init__(self):
         self._restore = None
@@ -118,11 +118,13 @@ class OriginClient:
     async def _check(self, member, revision, host):
         (ip, port), accepted = member.http_origin
         destination = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
-        data = json.dumps({
-            "subjectKey": member.target.subject_key, "revision": _to_wire(revision),
-            "source": member.address, "destination": destination,
+        check = {
+            "revision": _to_wire(revision), "destination": destination,
             "acceptedBootNanos": accepted, "host": host,
-        }, separators=(",", ":")).encode("ascii")
+        }
+        if member.target is not None:
+            check.update(subjectKey=member.target.subject_key, source=member.address)
+        data = json.dumps(check, separators=(",", ":")).encode("ascii")
         reader, writer = await asyncio.open_unix_connection(self._path, limit=4096)
         try:
             writer.write((
