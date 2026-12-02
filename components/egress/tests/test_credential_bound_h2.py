@@ -74,6 +74,9 @@ class Runtime:
     def token_for(self, client):
         return self.token if client is self.client else None
 
+    def registry_for_token(self, token):
+        return self.registry if token is self.token else None
+
     def finish_request(self, handle):
         self.finished.append(handle)
 

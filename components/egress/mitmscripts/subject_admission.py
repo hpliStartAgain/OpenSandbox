@@ -22,6 +22,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 
+from h2_transport_owner import H2TransportOwner
 from static_passthrough import StaticPassthrough
 from tls_decision import _classify, compile_view
 from tls_registry import (
@@ -149,7 +150,7 @@ def admit_source(owner, address, sni, *, ech_hidden=False, destination_port=None
     ), registry
 
 
-class SubjectAdmissionRuntime:
+class SubjectAdmissionRuntime(H2TransportOwner):
     """Connection ownership stays pinned to the handshake registry across IP reuse.
 
     Requests consume these exact (registry, token, client) memberships. No
@@ -164,6 +165,7 @@ class SubjectAdmissionRuntime:
     def __init__(self, owner):
         self.owner = owner
         self._lock = threading.Lock()
+        self._init_h2_transports()
         self._connections = {}
         self._tokens = {}
         self._clients = {}
@@ -239,18 +241,37 @@ class SubjectAdmissionRuntime:
             item = self._connections.get(id(client))
             return None if item is None or item[2] is not client else item[1]
 
-    def h2_for(self, client):
-        return None
+    def _connection_for_token(self, token):
+        with self._lock:
+            item = self._tokens.get(id(token))
+            return None if item is None or item[1] is not token else item[2]
 
-    def acquire_request(self, token):
+    def registry_for_token(self, token):
+        with self._lock:
+            item = self._tokens.get(id(token))
+            return None if item is None or item[1] is not token else item[0]
+
+    @property
+    def _loop(self):
+        return self._transport[0]
+
+    @property
+    def _proxyserver(self):
+        return self._transport[1]
+
+    @property
+    def _closed(self):
+        return self._drain_stop.is_set()
+
+    def acquire_request(self, token, *, client_stream_id=None):
         with self._lock:
             item = self._tokens.get(id(token))
             if item is None or item[1] is not token:
                 return RequestAdmission("deny", "invalid_token")
             member = self._clients.get(id(item[2]))
-            if member is not None and member.doomed:
+            if member is None or member.doomed:
                 return RequestAdmission("deny", "connection_fenced")
-            return item[0].acquire_request(token)
+            return item[0].acquire_request(token, client_stream_id=client_stream_id)
 
     def resolve_subject_key(self, handle):
         """Return the admitted connection's subject key without address lookup."""
@@ -280,6 +301,15 @@ class SubjectAdmissionRuntime:
                 ctx.log.warn(f"credential proxy: tls-budget-v1 {scope} {occupied} {capacity}")
 
     def client_disconnected(self, client):
+        # A downstream disconnect fences requests immediately. Its source and
+        # registry membership stay pinned until all owned H2 transports settle.
+        with self._lock:
+            member = self._clients.get(id(client))
+            if member is not None and member.client is client:
+                member.doomed = True
+        super().client_disconnected(client)
+
+    def _release_client(self, client):
         with self._lock:
             member = self._clients.get(id(client))
             if member is not None and member.client is client:

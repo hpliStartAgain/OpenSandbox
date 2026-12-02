@@ -94,6 +94,10 @@ class BoundH2Server(Http2Server):
             or token is None
         ):
             raise H2IdentityError("credential proxy: unsupported H2 adapter context")
+        registry = runtime.registry_for_token(token)
+        if registry is None:
+            raise H2IdentityError("credential proxy: missing H2 admission registry")
+        self.registry = registry
         # The upstream class normally shares this configuration across instances.
         # Keep the instance-specific validation setting local to this adapter.
         self.h2_conf = h2.config.H2Configuration(
@@ -146,7 +150,7 @@ class BoundH2Server(Http2Server):
                 original_prepare(frames)
                 return
 
-            state = self.runtime.registry.drain_state(self.token)
+            state = self.registry.drain_state(self.token)
             if (
                 state is not None
                 and state.fenced
@@ -300,7 +304,7 @@ class BoundH2Server(Http2Server):
             if self.failed or self.close_started:
                 return True
             count = len(self._pending) + len(self._claimed) + len(self._refused)
-            if count >= self.runtime.registry.request_capacity:
+            if count >= self.registry.request_capacity:
                 # Association overflow is an abnormal close, never a claim that
                 # an as-yet-unvalidated request is safely retryable.
                 self.fail_closed()
@@ -603,7 +607,7 @@ class BoundH2Server(Http2Server):
         """
         if self.client_closed or self.close_started:
             return False
-        state = self.runtime.registry.drain_state(self.token)
+        state = self.registry.drain_state(self.token)
         if (self.failed or state is None
                 or (state.fenced and state.frozen_last_stream_id is None)
                 or (state.deadline is not None and time.monotonic() >= state.deadline)
@@ -638,7 +642,7 @@ class BoundH2Server(Http2Server):
     def _maintain(self):
         if self.client_closed:
             return
-        state = self.runtime.registry.drain_state(self.token)
+        state = self.registry.drain_state(self.token)
         if (
             state is None
             or (state.fenced and state.frozen_last_stream_id is None)

@@ -238,6 +238,30 @@ class SubjectAdmissionTest(unittest.TestCase):
             self.assertEqual(registry.pending_requests(), ())
         self.assertEqual(runtime.acquire_request(None).reason, "invalid_token")
 
+    def test_overlapping_subject_serials_pin_stream_high_water_to_original_registry(self):
+        runtime, first, token_a, registry_a = self.runtime_connection()
+        self.install(f.B)
+        second = types.SimpleNamespace(peername=("192.0.2.2", 2345))
+        runtime.client_connected(second)
+        self.addCleanup(runtime.client_disconnected, second)
+        token_b = runtime.admit_tls(second, "api.example.com", destination_port=443).token
+        registry_b = self.owner.lookup_source("192.0.2.2").registry
+        self.assertEqual(token_a.serial, token_b.serial)
+        self.assertIsNot(registry_a, registry_b)
+        with patch.object(self.owner, "lookup_source", side_effect=AssertionError("no source lookup")):
+            self.assertIs(runtime.registry_for_token(token_a), registry_a)
+            self.assertIs(runtime.registry_for_token(token_b), registry_b)
+            self.assertIs(runtime._connection_for_token(token_b), second)
+            a = runtime.acquire_request(token_a, client_stream_id=3)
+            b = runtime.acquire_request(token_b, client_stream_id=1)
+            self.assertEqual((a.action, b.action), ("allow", "allow"))
+            self.assertEqual(registry_a.drain_state(token_a).max_admitted_stream_id, 3)
+            self.assertEqual(registry_b.drain_state(token_b).max_admitted_stream_id, 1)
+            runtime.client_disconnected(first)
+            self.assertIsNone(runtime.registry_for_token(token_a))
+            self.assertEqual(registry_b.request_count, 1)
+            runtime.finish_request(b.handle)
+
     def test_requests_deny_fenced_deactivated_and_missing_snapshot(self):
         for state in ("fenced", "deactivated", "missing"):
             with self.subTest(state=state):

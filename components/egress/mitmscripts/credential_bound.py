@@ -202,6 +202,9 @@ class LiveRuntime(H2TransportOwner):
             entry = self._connections.get(id(client_conn))
             return None if entry is None or entry[1] is not client_conn else entry[0]
 
+    def registry_for_token(self, token: AdmissionToken | None) -> Any:
+        return self.registry if self._connection_for_token(token) is not None else None
+
     # -- Request admission path -------------------------------------------
 
     def acquire_request(
