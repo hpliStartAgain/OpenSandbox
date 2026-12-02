@@ -314,25 +314,14 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(ctx context.Context, env *ac
 		s.mu.Unlock()
 		return http.StatusServiceUnavailable, fmt.Errorf("policy persistence recovery required: %s", recovery.reason)
 	}
-	// At-least-once delivery: never roll a newer local revision back. The
-	// guard requires the stored fence to match the envelope — a newer file
-	// under an old incarnation is stale local state the import must
-	// supersede, not ack.
-	if fs, fsErr := s.policyFiles.storeFor(subj); fsErr == nil {
-		if cur, snapErr := fs.Snapshot(); snapErr == nil && cur.Exists() {
-			if curPF, _, decErr := policy.DecodePolicyFile(cur.Data()); decErr == nil &&
-				curPF.Incarnation == fence.RuntimeInstanceID && curPF.AttachmentID == fence.AttachmentID &&
-				curPF.Revision > pf.Revision {
-				s.mu.Unlock()
-				log.Infof("subject %s: policy import superseded (local revision %d > bundle revision %d), idempotent ack", subj, curPF.Revision, pf.Revision)
-				return http.StatusOK, nil
-			}
-		}
-	}
 	registered := s.fenceMatchesLocked(subj, fence)
 	if _, known := s.subjFence[subj]; known && !registered {
 		s.mu.Unlock()
 		return http.StatusConflict, fmt.Errorf("stale policy import (fence mismatch) for subject %s", subj)
+	}
+	if status, err := s.reconcilePolicyImportLocked(subj, fence, pf.Revision, pol, registered); status != 0 {
+		s.mu.Unlock()
+		return status, err
 	}
 	sealed := false
 	if e := s.policies[subj]; e != nil && e.sealed {
@@ -382,6 +371,48 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(ctx context.Context, env *ac
 		log.Infof("subject %s: policy bundle landed for the next registration (revision %d, re-stamped to %s/%s)",
 			subj, pf.Revision, fence.RuntimeInstanceID, fence.AttachmentID)
 	}
+	return http.StatusOK, nil
+}
+
+// Before registration the landed file is the only record of an accepted import.
+// Imports from a different fence may legitimately transfer an incarnation.
+func (s *fastSandboxPolicyServer) reconcilePolicyImportLocked(subj subject.Subject, fence subject.Fencing, revision int64, pol *policy.NetworkPolicy, registered bool) (int, error) {
+	file, err := s.policyFiles.storeFor(subj)
+	if err != nil {
+		return http.StatusInternalServerError, errors.New("policy import destination unavailable")
+	}
+	image, err := file.Snapshot()
+	if err != nil {
+		return http.StatusInternalServerError, errors.New("policy import destination unavailable")
+	}
+	if !image.Exists() {
+		return 0, nil
+	}
+	strict := !registered && s.subjectDrain != nil && s.subjectDrain.tlsAdmission
+	stored, body, err := policy.DecodePolicyFile(image.Data())
+	if strict && err != nil {
+		return http.StatusServiceUnavailable, errors.New("landed Policy identity unavailable")
+	}
+	if err != nil || stored.Incarnation != fence.RuntimeInstanceID || stored.AttachmentID != fence.AttachmentID || stored.Revision < revision {
+		return 0, nil
+	}
+	if stored.Revision > revision {
+		return http.StatusOK, nil
+	}
+	if !strict {
+		return 0, nil
+	}
+	previous, err := policy.ParsePolicy(string(body))
+	if err != nil {
+		return http.StatusServiceUnavailable, errors.New("landed Policy content unavailable")
+	}
+	if !previous.SameUserPolicy(pol) {
+		return http.StatusConflict, errors.New("Policy import differs from the landed policy at this revision")
+	}
+	if err := s.policyFiles.unsealPublished(subj); err != nil {
+		return http.StatusServiceUnavailable, errors.New("landed Policy unseal not confirmed")
+	}
+	delete(s.policies, subj)
 	return http.StatusOK, nil
 }
 
