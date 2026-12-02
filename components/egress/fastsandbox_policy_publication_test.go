@@ -20,6 +20,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -278,6 +280,65 @@ func TestFastSandboxCredentialBoundPolicyRetiredAuthority(t *testing.T) {
 			require.Equal(t, 503, doPolicy(t, s, http.MethodGet, testUID, "", "").Code)
 			require.Equal(t, 503, readinessHook(t, s, testUID, testFenceR, testFenceA).Code)
 			require.Equal(t, 200, doAction(t, s, removeBody(t, testUID, testFenceR, testFenceA)).Code)
+		})
+	}
+}
+
+func TestFastSandboxCredentialBoundPolicyImport(t *testing.T) {
+	for _, outcome := range []string{"revision_rejected", "internal_error"} {
+		t.Run(outcome, func(t *testing.T) {
+			s, nft, fault := policyPublicationServer(t, outcome)
+			bindPublicationSubject(t, s, testUID, testIP, true)
+			subj := subject.FromSandboxUID(testUID)
+			path := filepath.Join(t.TempDir(), "bundle.json")
+			export := doAction(t, s, snapshotBody(t, testUID, testFenceR, testFenceA, "POLICY_EXPORT", path))
+			require.Equal(t, 200, export.Code, export.Body.String())
+			writeBundle := func(rev int64) {
+				data, err := policy.EncodePolicyFile("origin", "attachment", rev, []byte(policyAllowAlt()))
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(path, data, 0600))
+			}
+			writeBundle(2)
+			importBody := snapshotBody(t, testUID, testFenceR, testFenceA, "POLICY_IMPORT", path)
+			result := make(chan int, 1)
+			go func() { result <- doAction(t, s, importBody).Code }()
+			select {
+			case <-fault.retryReached:
+			case code := <-result:
+				t.Fatalf("Policy import returned %d before Prepare", code)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Policy import did not reach Prepare")
+			}
+			require.True(t, s.policyFiles.isSealed(subj))
+			require.EqualValues(t, 1, checkedPolicyFileRevision(t, s, testUID))
+			require.Equal(t, 409, doPolicy(t, s, http.MethodGet, testUID, "", "").Code)
+			close(fault.retryRelease)
+			if outcome == "revision_rejected" {
+				require.Equal(t, 503, <-result)
+				require.True(t, s.policyFiles.isSealed(subj))
+				require.EqualValues(t, 1, checkedPolicyFileRevision(t, s, testUID))
+				return
+			}
+			select {
+			case <-fault.reached:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Policy import did not reach Commit")
+			}
+			require.True(t, s.policyFiles.isSealed(subj))
+			require.EqualValues(t, 1, checkedPolicyFileRevision(t, s, testUID))
+			require.Nil(t, nft.DNSReplyPermit(subj, netip.MustParseAddr(testIP)))
+			require.Equal(t, 503, doPolicy(t, s, http.MethodGet, testUID, "", "").Code)
+			close(fault.release)
+			require.Equal(t, 200, <-result)
+			require.False(t, s.policyFiles.isSealed(subj))
+			require.EqualValues(t, 2, checkedPolicyFileRevision(t, s, testUID))
+			writeBundle(13)
+			resp := doAction(t, s, importBody)
+			require.Equal(t, 200, resp.Code, resp.Body.String())
+			require.EqualValues(t, 13, checkedPolicyFileRevision(t, s, testUID))
+			writeBundle(2)
+			require.Equal(t, 200, doAction(t, s, importBody).Code)
+			require.EqualValues(t, 13, checkedPolicyFileRevision(t, s, testUID))
 		})
 	}
 }

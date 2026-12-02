@@ -416,7 +416,7 @@ func (s *fastSandboxPolicyServer) dispatchAction(ctx context.Context, env *actio
 	case actionhandler.OperationPolicyExport:
 		return s.applyPolicyExport(env)
 	case actionhandler.OperationPolicyImport:
-		return s.applyPolicyImport(env)
+		return s.applyPolicyImport(ctx, env)
 	case actionhandler.OperationSetBinding:
 		if !env.Binding.IsRemoval() {
 			input, err := env.Binding.InputString()

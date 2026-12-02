@@ -25,6 +25,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -232,7 +233,7 @@ func (s *fastSandboxPolicyServer) policyExportSourceImageLocked(subj subject.Sub
 // Unregistered (before SET_BINDING), only the file lands — the
 // registration-time reload validates it; registered, the policy installs
 // into the live record and a rejected bundle is a 400 with last-good kept.
-func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope) (int, error) {
+func (s *fastSandboxPolicyServer) applyPolicyImport(ctx context.Context, env *actionhandler.Envelope) (int, error) {
 	subj := subject.FromSandboxUID(env.Sandbox.UID)
 	fence := subject.FromRevision(env)
 	source := strings.TrimSpace(env.Snapshot.Path)
@@ -240,6 +241,10 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope)
 		return http.StatusBadRequest, fmt.Errorf("policy bundle source %q must not live under a per-subject state directory", source)
 	}
 
+	registration, status, err := s.captureSubjectImport(subj, fence)
+	if err != nil {
+		return status, err
+	}
 	// Read before locking; a missing/oversized/unreadable source is
 	// permanent — the fastlet retry cannot repair it.
 	data, err := readPolicyBundle(source)
@@ -259,6 +264,16 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope)
 	pol, parseErr := policy.ParsePolicy(string(body))
 	if parseErr != nil {
 		return http.StatusBadRequest, fmt.Errorf("invalid policy bundle content: %v", parseErr)
+	}
+	if registration != nil {
+		write, code, err := s.stageRegisteredPolicyImport(ctx, registration, fence, pf.Revision, pol)
+		if err != nil || write == nil {
+			return code, err
+		}
+		if write.confirmed(ctx) {
+			return http.StatusOK, nil
+		}
+		return http.StatusServiceUnavailable, errors.New("Policy publication not confirmed")
 	}
 	// The authorized incarnation transfer.
 	payload, err := policy.EncodePolicyFile(fence.RuntimeInstanceID, fence.AttachmentID, pf.Revision, body)
@@ -288,6 +303,10 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope)
 	if err := s.checkSnapshotMutationLocked(subj); err != nil {
 		s.mu.Unlock()
 		return http.StatusServiceUnavailable, err
+	}
+	if d := s.subjectDrain; d != nil && d.tlsAdmission && d.registrations[subj] != 0 {
+		s.mu.Unlock()
+		return http.StatusServiceUnavailable, errors.New("subject registered during Policy import")
 	}
 	// The latch freezes every policy file mutation; only a restart
 	// reconciles (relay-write parity).
@@ -364,6 +383,50 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope)
 			subj, pf.Revision, fence.RuntimeInstanceID, fence.AttachmentID)
 	}
 	return http.StatusOK, nil
+}
+
+// A bundle may skip revisions or replay the published revision. A newer
+// local policy supersedes the bundle only after the current receiver has
+// acknowledged it and the authoritative file matches the published policy.
+func (s *fastSandboxPolicyServer) stageRegisteredPolicyImport(ctx context.Context, registration *vaultWriteTicket, fence subject.Fencing, revision int64, pol *policy.NetworkPolicy) (*stagedPolicyWrite, int, error) {
+	s.policyCommitMu.Lock()
+	defer s.policyCommitMu.Unlock()
+	subj := registration.subj
+	s.mu.Lock()
+	d := s.subjectDrain
+	if ctx.Err() != nil || !d.currentVaultRegistration(registration) || d.vaultWriters[subj] != nil || len(d.vaultWriters) >= fastSandboxRevisionMaxSubjects || s.subjectRebindingLocked(subj) || s.policyRecovery.Load() != nil || !s.subjectSnapshotAcknowledgedLocked(subj, fence) {
+		s.mu.Unlock()
+		return nil, http.StatusServiceUnavailable, errors.New("Policy import admission changed")
+	}
+	if err := s.checkSnapshotMutationLocked(subj); err != nil {
+		s.mu.Unlock()
+		return nil, http.StatusServiceUnavailable, err
+	}
+	current := s.policies[subj]
+	if current != nil && current.revision > revision {
+		prior := s.pendingPolicies[subj]
+		s.mu.Unlock()
+		_, _, err := s.publishedPolicyFile(subj, fence, current.revision, prior)
+		if err != nil {
+			return nil, http.StatusServiceUnavailable, err
+		}
+		s.mu.Lock()
+		valid := d.currentVaultRegistration(registration) && s.subjectSnapshotAcknowledgedLocked(subj, fence)
+		s.mu.Unlock()
+		if !valid {
+			return nil, http.StatusServiceUnavailable, errors.New("Policy import registration changed")
+		}
+		return nil, http.StatusOK, nil
+	}
+	ticket := d.newVaultWriteTicket(subj)
+	s.mu.Unlock()
+	write, code, err := s.stagePolicyPublication(ticket, fence, pol, revision, true)
+	if err != nil {
+		s.mu.Lock()
+		d.releaseVaultWrite(ticket)
+		s.mu.Unlock()
+	}
+	return write, code, err
 }
 
 // installImportedPolicyLocked binds the imported revision into the live

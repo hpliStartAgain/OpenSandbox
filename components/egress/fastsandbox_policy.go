@@ -293,12 +293,20 @@ func (s *fastSandboxPolicyServer) commitRelayPolicyWrite(w http.ResponseWriter, 
 		if r.Method == http.MethodDelete {
 			pol = policy.DefaultDenyPolicy()
 		}
-		respond, code, err := s.stagePolicyPublication(r, ticket, fence, pol, newRev, created)
+		write, code, err := s.stagePolicyPublication(ticket, fence, pol, newRev, false)
 		if err != nil {
 			http.Error(w, err.Error(), code)
 			return nil
 		}
-		return respond
+		return func(w http.ResponseWriter) {
+			if !write.confirmed(r.Context()) {
+				http.Error(w, "Policy publication not confirmed", http.StatusServiceUnavailable)
+			} else if r.Method == http.MethodDelete {
+				w.WriteHeader(http.StatusNoContent)
+			} else {
+				writeJSON(w, putResponseStatus(created), policyRelayDocument{Revision: newRev, Policy: write.raw})
+			}
+		}
 	}
 	if r.Method == http.MethodDelete {
 		s.deleteRelayPolicy(w, subj, fence, newRev)
