@@ -150,6 +150,8 @@ type SubjectRevisionIPCConfig struct {
 	TLSAdmission          bool
 	TLSCapacity           int
 	ProcessTLSCapacity    int
+	SubjectH2Streams      int
+	ProcessH2Streams      int
 	// DrainTimeoutSeconds bounds subject transport retirement after a binding
 	// transition. It is shipped and validated only when TLSAdmission is set.
 	DrainTimeoutSeconds int
@@ -172,6 +174,12 @@ func validateSubjectRevisionIPCConfig(cfg Config) error {
 		subject.ProcessTLSCapacity < 1 || subject.ProcessTLSCapacity > 1<<20 ||
 		subject.DrainTimeoutSeconds < 1 || subject.DrainTimeoutSeconds > 300) {
 		return errInvalidRevisionIPCConfig
+	}
+	if subject.SubjectH2Streams != 0 || subject.ProcessH2Streams != 0 {
+		if !subject.TLSAdmission || subject.SubjectH2Streams < 1 || subject.SubjectH2Streams > 1<<20 ||
+			subject.ProcessH2Streams < 1 || subject.ProcessH2Streams > 1<<20 {
+			return errInvalidRevisionIPCConfig
+		}
 	}
 	count := 0
 	for _, path := range cfg.ScriptPaths {
@@ -235,6 +243,10 @@ func buildMitmdumpChildEnv(base []string, home string, cfg Config) []string {
 			// parse_handoff treats a missing value as an error, including for
 			// an empty policy, so admission must ship it explicitly.
 			constants.EnvMitmproxyPassthroughHosts+"=[]")
+	}
+	if s.SubjectH2Streams > 0 {
+		clean = append(clean, subjectRevisionEnvPrefix+"H2_SUBJECT_STREAMS="+strconv.Itoa(s.SubjectH2Streams),
+			subjectRevisionEnvPrefix+"H2_PROCESS_STREAMS="+strconv.Itoa(s.ProcessH2Streams))
 	}
 	return clean
 }
@@ -384,6 +396,9 @@ func buildMitmdumpArgs(cfg Config) []string {
 
 	if cfg.SubjectRevisionIPC != nil && cfg.SubjectRevisionIPC.TLSAdmission {
 		args = append(args, "--set", "http2=false")
+		if cfg.SubjectRevisionIPC.SubjectH2Streams > 0 {
+			args = append(args, "--set", "connection_strategy=lazy")
+		}
 	}
 
 	args = append(args, "-s", systemScriptPath)

@@ -505,9 +505,16 @@ def tls_clienthello(data: ClientHelloData) -> None:
             pass
 
 
+def _h2_runtime() -> Any:
+    subject = _subject_admission_runtime()
+    if subject is not None:
+        return subject if getattr(subject, "h2_enabled", False) else None
+    return _live_runtime
+
+
 def next_layer(data: Any) -> None:
     """Install a fixed-version H2 instance before the selected HttpLayer starts."""
-    live = _live_runtime
+    live = _h2_runtime()
     client = data.context.client
     if live is None or getattr(client, "alpn", None) != b"h2":
         return
@@ -552,25 +559,25 @@ def next_layer(data: Any) -> None:
 
 
 def server_connect(data: Any) -> None:
-    live = _live_runtime
+    live = _h2_runtime()
     if live is not None:
         live.server_connect(data)
 
 
 def server_connect_error(data: Any) -> None:
-    live = _live_runtime
+    live = _h2_runtime()
     if live is not None:
         live.server_connect_error(data)
 
 
 def server_connected(data: Any) -> None:
-    live = _live_runtime
+    live = _h2_runtime()
     if live is not None:
         live.server_connected(data)
 
 
 def server_disconnected(data: Any) -> None:
-    live = _live_runtime
+    live = _h2_runtime()
     if live is not None:
         live.server_disconnected(data)
 
@@ -2212,7 +2219,9 @@ async def requestheaders(flow: http.HTTPFlow) -> None:
         flow.metadata[FLOW_SUBJECT_REQUEST_KEY] = True
         client = getattr(flow, "client_conn", None)
         version = (flow.request.http_version or "").upper()
-        if (getattr(client, "alpn", None) == b"h2"
+        is_h2 = getattr(client, "alpn", None) == b"h2" and version in ("HTTP/2", "HTTP/2.0")
+        permitted_h2 = is_h2 and getattr(subject, "h2_enabled", False)
+        if not permitted_h2 and (getattr(client, "alpn", None) == b"h2"
                 or version in ("HTTP/2", "HTTP/2.0")
                 or ((flow.request.scheme or "").lower() == "https" and version != "HTTP/1.1")):
             flow.metadata[FLOW_REJECTION_KEY] = True
