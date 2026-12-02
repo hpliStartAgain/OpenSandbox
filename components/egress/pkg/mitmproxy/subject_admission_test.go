@@ -10,13 +10,10 @@ import (
 	"testing"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
 	"github.com/stretchr/testify/require"
 )
 
-// The subject child reads the static passthrough policy only from its handoff:
-// main.go rejects an operator-set value for fast-sandbox, and the child env
-// builder strips inheritance. parse_handoff treats a missing value as an error,
-// so admission must ship the policy explicitly or the child fatals at load().
 func TestSubjectAdmissionStaticPassthroughHandoff(t *testing.T) {
 	cfg := subjectLaunchHandoff()
 	require.NoError(t, json.Unmarshal([]byte(`{"TLSAdmission":true,"TLSCapacity":32,"ProcessTLSCapacity":131072,"DrainTimeoutSeconds":30}`), &cfg))
@@ -25,6 +22,23 @@ func TestSubjectAdmissionStaticPassthroughHandoff(t *testing.T) {
 	env := buildMitmdumpChildEnv([]string{constants.EnvMitmproxyPassthroughHosts + `=["stale.example"]`}, "/home", child)
 	require.Contains(t, env, constants.EnvMitmproxyPassthroughHosts+"=[]")
 	require.NotContains(t, env, constants.EnvMitmproxyPassthroughHosts+`=["stale.example"]`)
+
+	cfg.StaticPassthrough, err = mitmpassthrough.Parse(`["EXAMPLE.com.","*.Logs.Example.com","example.com"]`, true)
+	require.NoError(t, err)
+	child, err = WithSubjectRevision(Config{}, cfg)
+	require.NoError(t, err)
+	prefix := constants.EnvMitmproxyPassthroughHosts + "="
+	env = buildMitmdumpChildEnv([]string{prefix + "null", prefix + "[]"}, "/home", child)
+	var handoffs []string
+	for _, v := range env {
+		if strings.HasPrefix(v, prefix) {
+			handoffs = append(handoffs, v)
+		}
+	}
+	require.Equal(t, []string{prefix + `["*.logs.example.com","example.com"]`}, handoffs)
+	cfg.TLSAdmission = false
+	_, err = WithSubjectRevision(Config{}, cfg)
+	require.Error(t, err)
 
 	disabled, err := WithSubjectRevision(Config{}, subjectLaunchHandoff())
 	require.NoError(t, err)

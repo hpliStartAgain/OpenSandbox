@@ -55,20 +55,19 @@ func TestFSBAllAndSidecarStartupDifferential(t *testing.T) {
 			t.Setenv(constants.EnvMitmproxyExtraPorts, "8443")
 			t.Setenv(constants.EnvMitmproxySslInsecure, "true")
 			t.Setenv(constants.EnvUpstreamProxy, "https://fixture.invalid:443")
-			oldHome, oldMode := fsbMitmproxyHome, startupFSBInterceptionMode
+			oldHome := fsbMitmproxyHome
 			fsbMitmproxyHome = func() (string, error) {
 				t.Fatal("legacy startup must not read credential-bound configuration")
 				return "", nil
 			}
-			t.Cleanup(func() { fsbMitmproxyHome, startupFSBInterceptionMode = oldHome, oldMode })
+			t.Cleanup(func() { fsbMitmproxyHome = oldHome })
 			before := os.Environ()
 			mode, err := revisionRuntimeStartup(profile)
 			require.NoError(t, err)
 			require.Equal(t, fastSandboxInterceptionMode{explicit: profile == constants.ProfileFastSandbox}, mode)
 			require.Equal(t, before, os.Environ())
 			if profile == constants.ProfileFastSandbox {
-				startupFSBInterceptionMode = &mode
-				owner, err := newFastSandboxSubjectLaunchOwner(false, -1, -1)
+				owner, err := newFastSandboxSubjectLaunchOwner(mode, "", -1, -1)
 				require.NoError(t, err)
 				require.Nil(t, owner)
 			}

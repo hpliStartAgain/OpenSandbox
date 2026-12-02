@@ -563,20 +563,48 @@ func (v *Store) validateExchangeAdmission(credentials map[string]record) error {
 	return nil
 }
 
+// ValidateImportedTLSBindings checks an unregistered subject's bundle before its
+// network policy exists. Registration still runs full Vault validation.
+func ValidateImportedTLSBindings(bindings []Binding, config mitmpassthrough.Config) error {
+	if config.Empty() {
+		return nil
+	}
+	for _, b := range bindings {
+		b.Match = cloneMatch(b.Match)
+		if err := normalizeMatch(&b.Match); err != nil {
+			return fmt.Errorf("binding %q: %w", b.Name, err)
+		}
+		if err := validateTLSBinding(b, config); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateTLSBinding(b Binding, config mitmpassthrough.Config) error {
+	if !slices.Contains(b.Match.Schemes, "https") {
+		return nil
+	}
+	for _, host := range b.Match.Hosts {
+		// Match the snapshot's exclusion of wildcards with an empty DNS language.
+		if strings.HasPrefix(host, "*.") && len(host[2:]) > 251 {
+			continue
+		}
+		selector, err := hostselector.ParseCanonical(host)
+		if err != nil {
+			return fmt.Errorf("binding %q host %q: invalid credential TLS selector: %w", b.Name, host, err)
+		}
+		if config.Overlaps(selector) {
+			return fmt.Errorf("binding %q host %q: credential TLS binding overlaps static passthrough", b.Name, host)
+		}
+	}
+	return nil
+}
+
 func (v *Store) validateBindingPolicy(b Binding, pol *policy.NetworkPolicy) error {
-	if v.liveAdmission && slices.Contains(b.Match.Schemes, "https") {
-		for _, host := range b.Match.Hosts {
-			// Match the snapshot's exclusion of wildcards with an empty DNS language.
-			if strings.HasPrefix(host, "*.") && len(host[2:]) > 251 {
-				continue
-			}
-			selector, err := hostselector.ParseCanonical(host)
-			if err != nil {
-				return fmt.Errorf("binding %q host %q: invalid credential TLS selector: %w", b.Name, host, err)
-			}
-			if v.staticPassthrough.Overlaps(selector) {
-				return fmt.Errorf("binding %q host %q: credential TLS binding overlaps static passthrough", b.Name, host)
-			}
+	if v.liveAdmission || !v.staticPassthrough.Empty() {
+		if err := validateTLSBinding(b, v.staticPassthrough); err != nil {
+			return err
 		}
 	}
 	for _, host := range b.Match.Hosts {

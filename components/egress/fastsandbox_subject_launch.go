@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/revision"
 )
@@ -35,9 +36,10 @@ const fastSandboxRevisionMaxSubjects = 4096
 const fastSandboxRevisionRetainedBudget int64 = 2 * fastSandboxRevisionMaxSubjects * defaultRevisionMaxSnapshotSize
 
 type fastSandboxSubjectSessionConfig struct {
-	parent       string
-	uid, gid     int
-	tlsAdmission bool
+	parent            string
+	uid, gid          int
+	tlsAdmission      bool
+	staticPassthrough mitmpassthrough.Config
 }
 
 // This is a shared-subject process session, not a sidecar ProcessSession. Its
@@ -115,6 +117,7 @@ func newFastSandboxSubjectSession(cfg fastSandboxSubjectSessionConfig) (*fastSan
 	}
 	if cfg.tlsAdmission {
 		s.handoff.TLSAdmission = true
+		s.handoff.StaticPassthrough = cfg.staticPassthrough
 		s.handoff.TLSCapacity = constants.EnvIntRange(constants.EnvFSBTLSCapacity, constants.DefaultFSBTLSCapacity, 1, 1<<20)
 		s.handoff.ProcessTLSCapacity = constants.EnvIntRange(constants.EnvFSBProcessTLSCapacity, constants.DefaultFSBProcessTLSCapacity, 1, 1<<20)
 		// Same operator setting, default and range as the sidecar live bundle.
@@ -204,26 +207,22 @@ type fastSandboxSubjectLaunchOwner struct {
 	stop     func(*mitmproxy.Running)
 }
 
-func newFastSandboxSubjectLaunchOwner(enabled bool, uid, gid int) (*fastSandboxSubjectLaunchOwner, error) {
-	// The existing caller supplies its installation gate. Once startup has
-	// resolved the profile, use only that immutable result, including for restarts.
-	mode := fastSandboxInterceptionMode{installReceiver: enabled}
-	if startupFSBInterceptionMode != nil {
-		mode = *startupFSBInterceptionMode
-	}
-	enabled = mode.installReceiver
-	if !enabled {
+func newFastSandboxSubjectLaunchOwner(mode fastSandboxInterceptionMode, parent string, uid, gid int) (*fastSandboxSubjectLaunchOwner, error) {
+	if !mode.installReceiver {
 		return nil, nil
 	}
-	if err := os.MkdirAll(defaultRevisionSessionParent, 0o711); err != nil {
+	if err := os.MkdirAll(parent, 0o711); err != nil {
 		return nil, revision.ErrTransportUnavailable
 	}
 	// The same parent is used by sidecar sessions; retain its established mode.
-	if err := os.Chmod(defaultRevisionSessionParent, 0o711); err != nil {
+	if err := os.Chmod(parent, 0o711); err != nil {
 		return nil, revision.ErrTransportUnavailable
 	}
 	return &fastSandboxSubjectLaunchOwner{
-		cfg:      fastSandboxSubjectSessionConfig{parent: defaultRevisionSessionParent, uid: uid, gid: gid, tlsAdmission: mode.credentialBound},
+		cfg: fastSandboxSubjectSessionConfig{
+			parent: parent, uid: uid, gid: gid,
+			tlsAdmission: mode.credentialBound, staticPassthrough: mode.staticPassthrough,
+		},
 		sessions: make(map[*mitmproxy.Running]*fastSandboxSubjectSession),
 		// Subject and sidecar revision session owners use the same fixed 1s
 		// grace period, even when the outer shutdown caller allows longer.
