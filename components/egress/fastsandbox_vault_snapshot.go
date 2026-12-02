@@ -23,6 +23,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -319,7 +320,7 @@ func (s *fastSandboxPolicyServer) exportSourceImageLocked(subj subject.Subject, 
 // validates it; registered under the envelope fence, the content is
 // validated on a scratch store before anything durable happens, and a
 // rejected bundle is a 400 with last-good kept.
-func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) (int, error) {
+func (s *fastSandboxPolicyServer) applyVaultImport(ctx context.Context, env *actionhandler.Envelope) (int, error) {
 	if s.vaultFiles == nil {
 		return http.StatusInternalServerError, errors.New("vault import requires vault persistence (OPENSANDBOX_EGRESS_VAULT_DIR)")
 	}
@@ -330,6 +331,10 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		return http.StatusBadRequest, fmt.Errorf("vault bundle source %q must not live under a per-subject state directory", source)
 	}
 
+	registration, status, err := s.captureVaultImport(subj, fence)
+	if err != nil {
+		return status, err
+	}
 	// Read before locking; a missing/oversized/unreadable source is
 	// permanent — the fastlet retry cannot repair it.
 	data, err := readVaultBundle(source)
@@ -348,6 +353,22 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	}
 	if vf.Version != credentialvault.VaultFileVersion {
 		return http.StatusConflict, fmt.Errorf("v%d vault bundles are read-only until lineage-aware import is supported", vf.Version)
+	}
+	if registration != nil {
+		publication, status, err := s.stageRegisteredVaultImport(ctx, registration, fence, vf, body)
+		if err != nil || publication == nil {
+			return status, err
+		}
+		wait, cancel := context.WithTimeout(ctx, subjectLifecycleDeadline)
+		defer cancel()
+		select {
+		case outcome := <-publication:
+			if outcome.ok {
+				return http.StatusOK, nil
+			}
+		case <-wait.Done():
+		}
+		return http.StatusServiceUnavailable, errors.New(vaultProxyInstallationNotConfirmed)
 	}
 	// The authorized incarnation transfer.
 	payload, err := credentialvault.EncodeVaultFile(fence.RuntimeInstanceID, fence.AttachmentID, vf.Revision, body)
@@ -377,6 +398,9 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	// reconciles (relay-write parity).
 	if recovery := s.vaultRecovery.Load(); recovery != nil {
 		return http.StatusServiceUnavailable, fmt.Errorf("vault persistence recovery required: %s", recovery.reason)
+	}
+	if d := s.subjectDrain; d != nil && d.tlsAdmission && d.registrations[subj] != 0 {
+		return http.StatusServiceUnavailable, errors.New("subject registered during Vault import")
 	}
 	if entry, ok := s.vaults[subj]; ok {
 		if entry.vaultStateUnknown {
@@ -455,6 +479,78 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 			subj, vf.Revision, fence.RuntimeInstanceID, fence.AttachmentID)
 	}
 	return http.StatusOK, nil
+}
+
+// Unregistered imports land for later SET_BINDING. A registered import owns
+// its exact proxy incarnation before opening the driver-provided bundle.
+func (s *fastSandboxPolicyServer) captureVaultImport(subj subject.Subject, fence subject.Fencing) (*vaultWriteTicket, int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.subjectDrain
+	if d == nil || !d.tlsAdmission || d.registrations[subj] == 0 {
+		return nil, 0, nil
+	}
+	if !s.fenceMatchesLocked(subj, fence) {
+		return nil, http.StatusConflict, errors.New("stale Vault import")
+	}
+	if err := s.checkSnapshotMutationLocked(subj); err != nil {
+		return nil, http.StatusServiceUnavailable, err
+	}
+	if d.current == nil || d.current.ctx.Err() != nil || s.subjectRebindingLocked(subj) {
+		return nil, http.StatusServiceUnavailable, errors.New("Vault import admission unavailable")
+	}
+	return &vaultWriteTicket{
+		subj: subj, epoch: d.current, registration: d.registrations[subj], authority: d.authorityGenerations[subj],
+	}, 0, nil
+}
+
+func (s *fastSandboxPolicyServer) stageRegisteredVaultImport(ctx context.Context, registration *vaultWriteTicket, fence subject.Fencing, vf credentialvault.VaultFile, body credentialvault.VaultFileBody) (<-chan vaultPublicationResult, int, error) {
+	s.policyCommitMu.Lock()
+	defer s.policyCommitMu.Unlock()
+	validation := s.vaultValidationPolicy(registration.subj)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	subj := registration.subj
+	d := s.subjectDrain
+	if ctx.Err() != nil || !d.currentVaultRegistration(registration) || d.vaultWriters[subj] != nil || len(d.vaultWriters) >= fastSandboxRevisionMaxSubjects || s.subjectRebindingLocked(subj) || s.vaultRecoveryActive() {
+		return nil, http.StatusServiceUnavailable, errors.New("Vault import admission changed")
+	}
+	store := s.vaultForLocked(subj, fence)
+	entry := s.vaults[subj]
+	if !s.subjectVaultAuthoritativeLocked(subj) || store == nil || entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
+		return nil, http.StatusServiceUnavailable, errors.New("published v1 Vault unavailable")
+	}
+	if current := s.subjectDrain.snapshots[subj]; current != nil && current.vaultRevision > vf.Revision {
+		if !s.subjectSnapshotAcknowledgedLocked(subj, fence) {
+			return nil, http.StatusServiceUnavailable, errors.New(vaultProxyInstallationNotConfirmed)
+		}
+		return nil, http.StatusOK, nil
+	}
+	candidate, err := store.PrepareReload(vf.Revision, credentialvault.CreateRequest(body), validation)
+	if err != nil {
+		return nil, http.StatusBadRequest, errors.New("invalid Vault bundle")
+	}
+	ticket := d.newVaultWriteTicket(subj)
+	wait, code, err := s.stageVaultPublicationLocked(ctx, ticket, fence, store, candidate, "import")
+	if err != nil {
+		d.releaseVaultWrite(ticket)
+		candidate.Discard()
+	}
+	return wait, code, err
+}
+
+// A successful registered import confirms removal of the seal, including
+// after retrying a previous unlink whose directory sync failed.
+func (p *vaultPersistence) unsealPublished(subj subject.Subject) error {
+	path, err := p.markerFor(subj)
+	if err != nil {
+		return err
+	}
+	file, err := p.newFile(path)
+	if err != nil {
+		return err
+	}
+	return restoreVaultFile(file, policy.NewFileSnapshot(path, nil, false))
 }
 
 // installImportedVaultLocked binds the imported revision into the live

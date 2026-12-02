@@ -379,10 +379,7 @@ func (v *Store) Patch(req MutationRequest, pol *policy.NetworkPolicy) (State, er
 func (v *Store) Reload(revision int64, req CreateRequest, pol *policy.NetworkPolicy) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if revision < 1 {
-		return fmt.Errorf("vault reload revision %d must be positive", revision)
-	}
-	credentials, bindings, err := v.buildCreate(req, pol, revision)
+	credentials, bindings, err := v.buildReload(revision, req, pol)
 	if err != nil {
 		return err
 	}

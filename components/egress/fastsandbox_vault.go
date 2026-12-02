@@ -270,7 +270,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 			return func() { writeVaultRelayError(w, err) }
 		}
 		if ticket != nil {
-			wait, code, err := s.stageVaultPublicationLocked(r.Context(), ticket, fence, store, candidate, r.Method, created)
+			wait, code, err := s.stageVaultPublicationLocked(r.Context(), ticket, fence, store, candidate, vaultMutationAction(r.Method, created))
 			if err != nil {
 				candidate.Discard()
 				return func() { http.Error(w, err.Error(), code) }

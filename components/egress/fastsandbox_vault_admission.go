@@ -34,9 +34,13 @@ type vaultWriteTicket struct {
 	cancelled               chan struct{}
 }
 
-func (d *fastSandboxSubjectDrain) ownsVaultWrite(t *vaultWriteTicket) bool {
+func (d *fastSandboxSubjectDrain) currentVaultRegistration(t *vaultWriteTicket) bool {
 	return d.current == t.epoch && t.epoch.ctx.Err() == nil && d.registrations[t.subj] == t.registration &&
-		d.authorityGenerations[t.subj] == t.authority && d.vaultWriters[t.subj] == t
+		d.authorityGenerations[t.subj] == t.authority
+}
+
+func (d *fastSandboxSubjectDrain) ownsVaultWrite(t *vaultWriteTicket) bool {
+	return d.currentVaultRegistration(t) && d.vaultWriters[t.subj] == t
 }
 
 // Called under s.mu before membership or authority changes.
@@ -85,16 +89,8 @@ func (s *fastSandboxPolicyServer) admitVaultWrite(ctx context.Context, subj subj
 		s.mu.Unlock()
 		return nil, http.StatusServiceUnavailable
 	}
-	t := &vaultWriteTicket{
-		subj: subj, epoch: d.current,
-		registration: d.registrations[subj], authority: d.authorityGenerations[subj],
-		turn: make(chan struct{}), cancelled: make(chan struct{}),
-	}
+	t := d.newVaultWriteTicket(subj)
 	if active == nil {
-		if d.vaultWriters == nil {
-			d.vaultWriters = make(map[subject.Subject]*vaultWriteTicket)
-		}
-		d.vaultWriters[subj] = t
 		s.mu.Unlock()
 		return t, 0
 	}
@@ -116,4 +112,20 @@ func (s *fastSandboxPolicyServer) admitVaultWrite(ctx context.Context, subj subj
 		return nil, http.StatusServiceUnavailable
 	}
 	return t, 0
+}
+
+// Called under s.mu after checking membership, capacity and the child epoch.
+func (d *fastSandboxSubjectDrain) newVaultWriteTicket(subj subject.Subject) *vaultWriteTicket {
+	t := &vaultWriteTicket{
+		subj: subj, epoch: d.current,
+		registration: d.registrations[subj], authority: d.authorityGenerations[subj],
+		turn: make(chan struct{}), cancelled: make(chan struct{}),
+	}
+	if d.vaultWriters == nil {
+		d.vaultWriters = make(map[subject.Subject]*vaultWriteTicket)
+	}
+	if d.vaultWriters[subj] == nil {
+		d.vaultWriters[subj] = t
+	}
+	return t
 }
