@@ -613,7 +613,7 @@ func hasTerminalPodFailureCondition(conditions []sandboxv1alpha1.BatchSandboxCon
 // and no pods have been allocated yet. In this case we skip writing the initial
 // Pending status — the next reconcile after allocation will write Succeed directly.
 func isInitialUnallocatedSandbox(batchSbx *sandboxv1alpha1.BatchSandbox, view runtimeView) bool {
-	return view.status.Replicas == 0 && batchSbx.Status.Phase == "" &&
+	return view.status.Phase == sandboxv1alpha1.BatchSandboxPhasePending && view.status.Replicas == 0 && batchSbx.Status.Phase == "" &&
 		batchSbx.Spec.Replicas != nil && *batchSbx.Spec.Replicas > 0 &&
 		!hasTrueBatchSandboxCondition(
 			view.status.Conditions,

@@ -44,9 +44,17 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_RUNTIME_MOUNT_PATH,
     OPENSANDBOX_RUNTIME_VOLUME_NAME,
 )
-from opensandbox_server.services.interception_mode import MODE_KEY_ENV, new_mode_readback_key
+from opensandbox_server.services.interception_mode import (
+    MODE_CHECK, MODE_ENTRYPOINT, MODE_KEY_ENV, MODE_STATE_PATH, new_mode_readback_key,
+)
 from opensandbox_server.services.helpers import upstream_proxy_egress_env
 from opensandbox_server.services.k8s.workload_provider import EgressWorkloadSettings
+
+# Shared with the BatchSandbox controller. The template itself must stay locked
+# so replay by another controller or restore cannot authorize a new Pod.
+CREDENTIAL_BOUND_OWNER = "sandbox.opensandbox.io/credential-bound-owner"
+CREDENTIAL_BOUND_POD = "sandbox.opensandbox.io/credential-bound-pod"
+CREDENTIAL_BOUND_GATE = "sandbox.opensandbox.io/credential-bound-startup"
 
 _IPV6_DISABLE_PATH = "/proc/sys/net/ipv6/conf/all/disable_ipv6"
 
@@ -227,7 +235,7 @@ def mode_readback_container(spec: dict) -> Optional[dict]:
     ):
         return None
     sidecars = [
-        container for container in spec.get("containers") or []
+        container for container in [*(spec.get("containers") or []), *(spec.get("initContainers") or [])]
         if isinstance(container, dict) and container.get("name") == "egress"
     ]
     return sidecars[0] if len(sidecars) == 1 else None
@@ -236,11 +244,59 @@ def mode_readback_container(spec: dict) -> Optional[dict]:
 def provision_mode_readback(pod_spec: dict, settings: Optional[EgressWorkloadSettings]) -> None:
     if settings is None or not settings.credential_proxy_enabled:
         return
+    if settings.require_credential_bound and pod_spec.get("hostNetwork"):
+        raise ValueError("credential-bound startup requires a dedicated Pod network")
     sidecar = mode_readback_container(pod_spec)
-    if sidecar is not None:
-        env = sidecar.get("env") or []
-        sidecar["env"] = [item for item in env if item.get("name") != MODE_KEY_ENV]
-        sidecar["env"].append({"name": MODE_KEY_ENV, "value": new_mode_readback_key()})
+    if sidecar is None:
+        if settings.require_credential_bound:
+            raise ValueError("credential-bound startup requires a private PID namespace and an isolated egress sidecar")
+        return
+    env = sidecar.get("env") or []
+    sidecar["env"] = [item for item in env if item.get("name") != MODE_KEY_ENV]
+    sidecar["env"].append({"name": MODE_KEY_ENV, "value": new_mode_readback_key()})
+    if not settings.require_credential_bound:
+        return
+    # A native sidecar's successful startup probe precedes the remaining init
+    # containers and the workload. Its private emptyDir persists across restarts.
+    state_volume = "egress-credential-startup"
+    volumes = pod_spec.setdefault("volumes", [])
+    init = pod_spec.setdefault("initContainers", [])
+    containers = pod_spec["containers"]
+    if any(volume.get("name") == state_volume for volume in volumes) or any(
+        mount.get("name") == state_volume
+        for container in [*init, *containers] for mount in container.get("volumeMounts") or []
+    ):
+        raise ValueError("credential-bound startup volume name is reserved")
+    volumes.append({"name": state_volume, "emptyDir": {}})
+    sidecar.setdefault("volumeMounts", []).append({"name": state_volume, "mountPath": MODE_STATE_PATH})
+    gates = pod_spec.setdefault("schedulingGates", [])
+    if any(gate.get("name") == CREDENTIAL_BOUND_GATE for gate in gates):
+        raise ValueError("credential-bound scheduling gate is reserved")
+    gates.append({"name": CREDENTIAL_BOUND_GATE})
+    # The UID check also covers a saved Pod manifest with its gate already removed.
+    uid_env = {
+        "OPENSANDBOX_POD_UID": "metadata.uid",
+        "OPENSANDBOX_AUTHORIZED_POD_UID": f"metadata.annotations['{CREDENTIAL_BOUND_POD}']",
+    }
+    sidecar["env"] = [item for item in sidecar["env"] if item["name"] not in uid_env]
+    sidecar["env"].extend(
+        {"name": name, "valueFrom": {"fieldRef": {"fieldPath": path}}}
+        for name, path in uid_env.items()
+    )
+    sidecar["command"] = [
+        "/bin/sh", "-ec",
+        'test -n "$OPENSANDBOX_POD_UID" && '
+        'test "$OPENSANDBOX_POD_UID" = "$OPENSANDBOX_AUTHORIZED_POD_UID" && '
+        f'exec {MODE_ENTRYPOINT}',
+    ]
+    sidecar.pop("args", None)
+    sidecar["restartPolicy"] = "Always"
+    sidecar["startupProbe"] = {
+        "exec": {"command": ["python3", MODE_CHECK]},
+        "periodSeconds": 1, "timeoutSeconds": 2, "failureThreshold": 60,
+    }
+    containers.remove(sidecar)
+    init.insert(0, sidecar)
 
 
 def apply_egress_to_spec(
