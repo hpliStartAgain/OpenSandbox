@@ -126,6 +126,9 @@ type fastSandboxPolicyServer struct {
 	// (relay writers from different server replicas do not serialize with
 	// each other or with a concurrent SET_BINDING commit).
 	policyCommitMu sync.Mutex
+	// A receiver epoch change may cancel waits immediately. It serializes
+	// with the short local enforcement/publication interval after receipt.
+	policyPublishEpoch sync.RWMutex
 
 	// Under gwMu, publish gateway ownership only after nft replacement succeeds so failed cleanup stays retryable.
 	// appliedGateways caches the last gateway set committed to the kernel; nil means unknown/ambiguous

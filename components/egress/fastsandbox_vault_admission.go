@@ -46,6 +46,9 @@ func (d *fastSandboxSubjectDrain) ownsVaultWrite(t *vaultWriteTicket) bool {
 // Called under s.mu before membership or authority changes.
 func (d *fastSandboxSubjectDrain) revokeVaultWrites(subj subject.Subject) {
 	if active := d.vaultWriters[subj]; active != nil {
+		if p := active.publication; p != nil && p.policy != nil && p.policy.gateAttempted {
+			d.markPublicationFailureLocked(subj, "policy_publication_unconfirmed")
+		}
 		delete(d.vaultWriters, subj)
 		close(active.cancelled)
 		if active.next != nil {
@@ -80,7 +83,7 @@ func (s *fastSandboxPolicyServer) admitVaultWrite(ctx context.Context, subj subj
 		s.mu.Unlock()
 		return nil, 0
 	}
-	if current, ok := d.fences[subj]; d.promotionFailures[subj] || !ok || !current.Matches(fence) || d.registrations[subj] == 0 || d.current == nil || d.current.ctx.Err() != nil {
+	if current, ok := d.fences[subj]; d.promotionFailures[subj] != "" || !ok || !current.Matches(fence) || d.registrations[subj] == 0 || d.current == nil || d.current.ctx.Err() != nil {
 		s.mu.Unlock()
 		return nil, http.StatusServiceUnavailable
 	}
@@ -128,4 +131,11 @@ func (d *fastSandboxSubjectDrain) newVaultWriteTicket(subj subject.Subject) *vau
 		d.vaultWriters[subj] = t
 	}
 	return t
+}
+
+func (d *fastSandboxSubjectDrain) markPublicationFailureLocked(subj subject.Subject, reason string) {
+	if d.promotionFailures == nil {
+		d.promotionFailures = make(map[subject.Subject]string)
+	}
+	d.promotionFailures[subj] = reason
 }
