@@ -396,6 +396,32 @@ func TestFastSandboxCredentialBoundVaultUncertainPromotion(t *testing.T) {
 	}
 }
 
+func TestFastSandboxCredentialBoundVaultImportRejectsV2File(t *testing.T) {
+	s, _, _ := fastSandboxTestServer(t)
+	mutationPersistence(t, s)
+	h := attachMutationReceiver(t, s)
+	s.mu.Lock()
+	s.subjectDrain.tlsAdmission = true
+	s.mu.Unlock()
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA)
+	subj := subject.FromSandboxUID(testUID)
+	s.mu.Lock()
+	entry := s.vaults[subj]
+	entry.fileMeta.version = credentialvault.VaultFileVersion2
+	s.setSubjectVaultEntryLocked(subj, entry)
+	s.mu.Unlock()
+	source, _ := mutationBundles(t, 7)
+	response := doAction(t, s, snapshotBody(t, testUID, testFenceR, testFenceA, "VAULT_IMPORT", source))
+	require.Equal(t, http.StatusConflict, response.Code)
+	require.Contains(t, response.Body.String(), "v2 vault state is read-only")
+	file, err := s.vaultFiles.storeFor(subj)
+	require.NoError(t, err)
+	image, err := file.Snapshot()
+	require.NoError(t, err)
+	require.False(t, image.Exists())
+}
+
 func TestFastSandboxCredentialBoundVaultImportPublication(t *testing.T) {
 	for _, rejected := range []bool{true, false} {
 		t.Run(fmt.Sprintf("rejected-%t", rejected), func(t *testing.T) {
