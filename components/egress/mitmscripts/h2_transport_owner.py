@@ -80,6 +80,7 @@ class H2TransportOwner:
         self._h2_transports: dict[asyncio.Task, _H2Transport] = {}
         self._h2_disconnected: set[int] = set()
         self._h2_wakeup_hooks: dict[int, tuple[Any, Any, Any, set]] = {}
+        self._h2_closing_hooks = {}
         self._h2_exit_started = False
 
     def h2_for(self, client_conn: Any) -> Any:
@@ -213,6 +214,11 @@ class H2TransportOwner:
             try:
                 if not self._on_h2_loop():
                     raise ValueError(_H2_OWNERSHIP_ERROR)
+                if getattr(adapter, "_stream_budget", None) is not None:
+                    # The pinned handler can deregister before its hook tasks
+                    # finish. Retain this exact instance through their callbacks.
+                    handler = self._h2_handler(adapter)
+                    self._h2_closing_hooks[id(adapter)] = (handler, set())
                 # A completed request may have just released its handle while
                 # its idle transport is still live. Include observed tasks too.
                 for conn, owner in adapter.owned_upstreams():
@@ -503,6 +509,18 @@ class H2TransportOwner:
             or self.token_for(client) is not adapter.token
         ):
             return
+        closing = self._h2_closing_hooks.get(id(adapter))
+        if closing is not None:
+            handler, tracked = closing
+            def completed(task):
+                tracked.discard(task)
+                self._release_h2_if_terminal(adapter)
+            for task in tuple(handler.hook_tasks):
+                if not task.done() and task not in tracked:
+                    tracked.add(task)
+                    task.add_done_callback(completed)
+            if tracked or adapter.resolver_pending():
+                return
         if any(item.adapter is adapter and not item.terminal for item in self._h2_transports.values()):
             return
         # Each still-associated active upstream must have its own terminal proof.
@@ -523,6 +541,7 @@ class H2TransportOwner:
         with self._lock:
             self._h2.pop(id(client), None)
         self._h2_disconnected.discard(id(client))
+        self._h2_closing_hooks.pop(id(adapter), None)
         self._release_client(client)
 
     def _h2_open_writer(self, item: _H2Transport, current: Any) -> None:

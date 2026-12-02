@@ -74,6 +74,7 @@ class _Request:
     handle: Any
     application_done: bool = False
     response_done: bool = False
+    resolver: Any = None
     request_ended: bool = False
     peer_reset: bool = False
     # Only a live request retains this association; no stream/task history.
@@ -267,6 +268,27 @@ class BoundH2Server(Http2Server):
         self._claim(identity, flow)
         self._refused[identity.stream_id] = flow
         flow.kill()
+
+    def may_publish_resolve(self, flow, handle):
+        record = self._active.get(handle.client_stream_id)
+        return (record is not None and record.flow is flow and record.handle is handle
+                and not record.peer_reset and not self.is_closed(handle.client_stream_id)
+                and not self.failed and not self.close_started and not self.client_closed
+                and self.runtime.token_for(flow.client_conn) is handle.connection
+                and self.runtime.h2_for(flow.client_conn) is self)
+
+    def retain_resolver(self, handle, future):
+        record = self._active[handle.client_stream_id]
+        record.resolver = future
+        def finished(work):
+            if not work.cancelled():
+                work.exception()  # also consume failures after a timeout
+            if self.client_closed:
+                self.runtime._release_h2_if_terminal(self)
+        future.add_done_callback(finished)
+
+    def resolver_pending(self):
+        return any(rec.resolver is not None and not rec.resolver.done() for rec in self._active.values())
 
     def application_done(self, flow) -> None:
         for record in self._active.values():
@@ -604,6 +626,10 @@ class BoundH2Server(Http2Server):
     def _request_finished(self, sid, record, upstream_done):
         return (
             record.application_done
+            and (record.resolver is None or record.resolver.done())
+            and not (self._stream_budget is not None and any(
+                isinstance(stream, layers.HttpStream) and stream.stream_id == sid
+                for stream in self.http_layer.command_sources.values()))
             and sid not in self.http_layer.streams
             and self.is_closed(sid)
             and not self.h2_conn.stream_buffers.get(sid)
