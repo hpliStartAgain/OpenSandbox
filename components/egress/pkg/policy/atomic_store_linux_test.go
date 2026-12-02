@@ -224,6 +224,9 @@ func TestAtomicPolicyFileMutationFaults(t *testing.T) {
 					} else {
 						require.ErrorIs(t, err, errAtomicInjected)
 					}
+					if phase == "write" || phase == "rename-before" {
+						require.IsType(t, (*FileMutationError)(nil), err)
+					}
 					var phaseErr *FileMutationError
 					require.ErrorAs(t, err, &phaseErr)
 					require.NotContains(t, err.Error(), string(old))

@@ -60,6 +60,8 @@ func atomicFileError(phase string, err error) error {
 // StagedFile holds a synced replacement in its pinned parent directory. The
 // owner must call Promote or Discard. The first call decides its disposition.
 // Repeated Promote returns the original outcome, or an error after Discard.
+// Discard after Promote leaves the published path intact and returns the
+// promotion error, if any, so Discard can also be deferred as cleanup.
 type StagedFile interface {
 	Promote() (FileMutationState, error)
 	Discard() error

@@ -446,7 +446,9 @@ func (s *AtomicPolicyFile) prepareTemp(dir *os.File, data []byte, metadata *Poli
 			}
 		}
 		if err != nil {
-			err = errors.Join(err, s.removeTemp(dir, tempName))
+			if cleanupErr := s.removeTemp(dir, tempName); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+			}
 		}
 	}()
 	if n, writeErr := temp.Write(data); writeErr != nil || n != len(data) {
@@ -498,7 +500,11 @@ func (s *AtomicPolicyFile) publishTemp(dir *os.File, tempName string) (FileMutat
 	// unchanged. In particular, remote filesystems can report a failed rename
 	// after the server has already committed it.
 	if err := s.ops.rename(dir, tempName, s.name); err != nil {
-		return FileUnknown, errors.Join(atomicFileError("rename", err), s.removeTemp(dir, tempName))
+		err = atomicFileError("rename", err)
+		if cleanupErr := s.removeTemp(dir, tempName); cleanupErr != nil {
+			err = errors.Join(err, cleanupErr)
+		}
+		return FileUnknown, err
 	}
 	if err := s.ops.syncDir(dir); err != nil {
 		return FileUnknown, atomicFileError("directory-sync", err)

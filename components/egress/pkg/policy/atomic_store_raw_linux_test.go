@@ -126,6 +126,7 @@ func TestAtomicPolicyFileStageRaw(t *testing.T) {
 				stateAgain, errAgain := staged.Promote()
 				require.Equal(t, state, stateAgain)
 				require.Equal(t, err, errAgain)
+				require.Equal(t, err, staged.Discard())
 				want := "candidate"
 				if phase == "rename-before" {
 					want = "published"
@@ -134,5 +135,32 @@ func TestAtomicPolicyFileStageRaw(t *testing.T) {
 			}
 			assertNoAtomicTemps(t, dir)
 		})
+	}
+}
+
+func TestStagedFilePreservesModeAndDefaultsToPrivate(t *testing.T) {
+	for _, exists := range []bool{false, true} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "candidate.json")
+		var mode os.FileMode = 0600
+		if exists {
+			mode = 0640
+			require.NoError(t, os.WriteFile(path, []byte("source"), mode))
+			require.NoError(t, os.Chmod(path, mode))
+		}
+		store, err := NewAtomicPolicyFile(path)
+		require.NoError(t, err)
+		staged, err := store.StageRaw([]byte("candidate"))
+		require.NoError(t, err)
+		if !exists {
+			_, err := os.Stat(path)
+			require.ErrorIs(t, err, os.ErrNotExist)
+		}
+		state, err := staged.Promote()
+		require.NoError(t, err)
+		require.Equal(t, FileCommitted, state)
+		require.NoError(t, staged.Discard())
+		assertAtomicFileImage(t, path, []byte("candidate"), true, mode)
+		assertNoAtomicTemps(t, dir)
 	}
 }
