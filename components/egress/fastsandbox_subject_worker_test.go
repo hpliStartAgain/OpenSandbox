@@ -929,7 +929,7 @@ func startSnapshotFaultForUID(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfi
 				}
 			}
 		}
-		if isTarget && (failOperation == "readiness" || failOperation == "vault-write") && event.Path == "/v2/revisions/prepare" && !firstPrepare {
+		if isTarget && (failOperation == "readiness" || failOperation == "vault-write" || failOperation == "vault-publication") && event.Path == "/v2/revisions/prepare" && !firstPrepare {
 			fault.retryOnce.Do(func() { close(fault.retryReached) })
 			select {
 			case <-fault.retryRelease:
@@ -958,8 +958,8 @@ func startSnapshotFaultForUID(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfi
 			fault.once.Do(func() { close(fault.reached) })
 			return
 		}
-		loseCommit := outcome == "" && failOperation != "prepare-timeout" && failOperation != "prepare-disconnect" && failOperation != "vault-write"
-		if (loseCommit || failOperation == "commit-after") && isTarget && strings.HasSuffix(r.URL.Path, "/active") {
+		loseCommit := outcome == "" && failOperation != "prepare-timeout" && failOperation != "prepare-disconnect" && failOperation != "vault-write" && failOperation != "vault-publication"
+		if (loseCommit || failOperation == "commit-after" || failOperation == "vault-publication") && isTarget && strings.HasSuffix(r.URL.Path, "/active") {
 			select {
 			case <-fault.release:
 			case <-r.Context().Done():
@@ -988,7 +988,7 @@ func startSnapshotFaultForUID(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfi
 				return
 			}
 		}
-		if failOperation == "commit-after" && isTarget && strings.HasSuffix(event.Path, "/commit") {
+		if (failOperation == "commit-after" || failOperation == "vault-publication" && duplicateCommit) && isTarget && strings.HasSuffix(event.Path, "/commit") {
 			replace := false
 			fault.once.Do(func() { replace = true; close(fault.reached) })
 			if replace {

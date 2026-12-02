@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"net/http"
@@ -36,6 +37,11 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	"github.com/alibaba/opensandbox/internal/safego"
+)
+
+var (
+	errVaultPublicationPending = errors.New("subject vault publication pending")
+	errSubjectExportInProgress = errors.New("subject snapshot export in progress")
 )
 
 // fastSandboxNftApplier is the per-subject nft surface used by the fast-sandbox control plane
@@ -95,6 +101,8 @@ type fastSandboxPolicyServer struct {
 	subjFence map[subject.Subject]subject.Fencing
 	// Set once during attach, then read-only; nil outside experimental subject mode.
 	subjectDrain *fastSandboxSubjectDrain
+	// A credential-bound export holds its registration across the unlocked bundle copy.
+	snapshotExports map[subject.Subject]uint64
 
 	// vaultFiles owns the per-subject vault files; nil keeps the vault
 	// memory-only (the default, and the sidecar posture).
@@ -492,6 +500,9 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 	if !registered || !s.fenceMatchesLocked(subj, fence) || s.subjAtt[subj].IP != ip {
 		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
 	}
+	if s.vaultPublicationUnreadableLocked(subj) {
+		return vaultAccessResult{err: &vaultAccessError{http.StatusServiceUnavailable, errVaultPublicationPending.Error()}}
+	}
 	store := s.vaultForLocked(subj, fence)
 	if s.vaultSealedLocked(subj) {
 		return vaultAccessResult{err: &vaultAccessError{http.StatusConflict, "subject vault is sealed"}}
@@ -666,6 +677,12 @@ func (s *fastSandboxPolicyServer) reloadAlwaysRules() (bool, error) {
 func (s *fastSandboxPolicyServer) applyAlwaysOverlay(deny, allow []policy.EgressRule) error {
 	s.policyCommitMu.Lock()
 	defer s.policyCommitMu.Unlock()
+	s.mu.Lock()
+	busy := s.hasVaultPublicationLocked()
+	s.mu.Unlock()
+	if busy {
+		return errVaultPublicationPending
+	}
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
 

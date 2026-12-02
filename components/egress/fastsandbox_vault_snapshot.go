@@ -66,6 +66,48 @@ func reservesPathUnder(dir, path string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// Protected by s.mu. A registration is unique even across same-fence replay.
+func (s *fastSandboxPolicyServer) snapshotExportingLocked(subj subject.Subject) bool {
+	registration := s.snapshotExports[subj]
+	return registration != 0 && s.subjectDrain != nil && s.subjectDrain.registrations[subj] == registration
+}
+
+func (s *fastSandboxPolicyServer) reserveSnapshotExportLocked(subj subject.Subject) (uint64, error) {
+	if d := s.subjectDrain; d != nil && d.tlsAdmission {
+		registration := d.registrations[subj]
+		if registration == 0 {
+			return 0, errors.New("subject registration unavailable for snapshot export")
+		}
+		if s.snapshotExportingLocked(subj) {
+			return 0, errSubjectExportInProgress
+		}
+		if s.snapshotExports == nil {
+			s.snapshotExports = make(map[subject.Subject]uint64)
+		}
+		s.snapshotExports[subj] = registration
+		return registration, nil
+	}
+	return 0, nil
+}
+
+func (s *fastSandboxPolicyServer) releaseSnapshotExport(subj subject.Subject, registration uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snapshotExports[subj] == registration {
+		delete(s.snapshotExports, subj)
+	}
+}
+
+func (s *fastSandboxPolicyServer) checkSnapshotMutationLocked(subj subject.Subject) error {
+	if s.vaultPublicationBusyLocked(subj) {
+		return errVaultPublicationPending
+	}
+	if s.snapshotExportingLocked(subj) {
+		return errSubjectExportInProgress
+	}
+	return nil
+}
+
 // applyVaultExport copies the subject's vault file into the bundle target and
 // marks the subject sealed (SnapshotTransfer.Seal absent/true — the
 // checkpoint flow); Seal=false is the seal-free template carry: the record
@@ -106,14 +148,25 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 		return http.StatusOK, nil
 	}
 
-	// Phase 1: guards + consistent source image.
+	// Pair the export reservation with the existing policy commit ordering.
+	s.policyCommitMu.Lock()
 	s.mu.Lock()
 	snap, status, err := s.exportSourceImageLocked(subj, fence, regFence, registered)
-	if err != nil {
-		s.mu.Unlock()
-		return status, err
+	var registration uint64
+	if err == nil {
+		registration, err = s.reserveSnapshotExportLocked(subj)
+		if err != nil {
+			status = http.StatusServiceUnavailable
+		}
 	}
 	s.mu.Unlock()
+	s.policyCommitMu.Unlock()
+	if err != nil {
+		return status, err
+	}
+	if registration != 0 {
+		defer s.releaseSnapshotExport(subj, registration)
+	}
 
 	// Phase 2: no lock held across the driver-owned write.
 	if snap.Exists() {
@@ -130,8 +183,13 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	// Phase 3: re-check + seal; the fence is re-read fresh so a rebind
 	// during the copy fails the export.
 	regFence, registered = s.reg.Fence(subj)
+	s.policyCommitMu.Lock()
+	defer s.policyCommitMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if registration != 0 && s.subjectDrain.registrations[subj] != registration {
+		return http.StatusConflict, errors.New("subject registration changed during snapshot export")
+	}
 	live, status, err := s.exportSourceImageLocked(subj, fence, regFence, registered)
 	if err != nil {
 		return status, err
@@ -189,6 +247,9 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 func (s *fastSandboxPolicyServer) exportSourceImageLocked(subj subject.Subject, fence subject.Fencing, regFence subject.Fencing, registered bool) (*policy.PolicyFileSnapshot, int, error) {
 	if s.subjectRebindingLocked(subj) {
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress")
+	}
+	if s.vaultPublicationBusyLocked(subj) {
+		return nil, http.StatusServiceUnavailable, errVaultPublicationPending
 	}
 	if !registered {
 		return nil, http.StatusNotFound, fmt.Errorf("vault export for unknown subject %s", subj)
@@ -308,6 +369,9 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	defer s.mu.Unlock()
 	if s.subjectRebindingLocked(subj) {
 		return http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress")
+	}
+	if err := s.checkSnapshotMutationLocked(subj); err != nil {
+		return http.StatusServiceUnavailable, err
 	}
 	// The latch freezes every vault file mutation; only a restart
 	// reconciles (relay-write parity).
