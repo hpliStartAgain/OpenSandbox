@@ -1,0 +1,28 @@
+name: OSEP-0023 fork runner qualification
+on:
+  push:
+    branches: [osep0023/fork-runner-check]
+permissions: {}
+jobs:
+  probe:
+    if: github.repository == 'hpliStartAgain/OpenSandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Check VM creation, scratch storage and kernel modules
+        run: |
+          uname -m
+          df -h / /mnt
+          free -h
+          docker version --format '{{.Server.Version}}'
+          sudo modprobe xfs
+          sudo modprobe br_netfilter
+          sudo losetup -f
+          sudo python3 - <<'PY'
+          import fcntl, os
+          with open('/dev/kvm', 'rb+', buffering=0) as kvm:
+              print('KVM API version', fcntl.ioctl(kvm, 0xAE00))
+              vm = fcntl.ioctl(kvm, 0xAE01, 0)
+              os.close(vm)
+              print('KVM_CREATE_VM succeeded')
+          PY
