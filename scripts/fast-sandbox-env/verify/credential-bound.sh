@@ -79,6 +79,11 @@ if ! declare -F cb_h2_fixture >/dev/null; then
 	source "$CB_SELF_DIR/credential-bound-h2.sh"
 fi
 
+if cb_h2_fixture; then
+	# shellcheck source=credential-bound-h2-probes.sh
+	source "$CB_SELF_DIR/credential-bound-h2-probes.sh"
+fi
+
 CB_CLIENT_SRC="$CB_SELF_DIR/credential-bound-client.py"
 CB_ORIGIN_SRC="$CB_SELF_DIR/credential-bound-origin.py"
 CB_FIXTURE_LABEL="opensandbox.io/fast-sandbox-env-fixture=credential-bound-origin"
@@ -96,6 +101,7 @@ CB_NET=""
 CB_WORK_DIR=""
 CB_PREV_EXIT_TRAP=""
 CB_RESULT=""
+CB_PROBE_TAG=""
 CB_RC=0
 CB_LAST_ID=""
 CB_ACK_REV=""
@@ -274,6 +280,7 @@ cb_extract() { # <cli-output> -> the last CBV-RESULT JSON (empty when none)
 # printed no result (CLI/transport failure, not a network verdict).
 cb_guest_once() { # <sandbox-id> <tag>
 	local out rc=0
+	CB_PROBE_TAG="$2"
 	out="$(osb_api command run "$1" -- python3 "$CB_GUEST_DIR/client.py" once \
 		--host "$MITM_ECHO_DOMAIN" --ip "$CB_ORIGIN_IP" --port "$MITM_ECHO_PORT" \
 		--cafile "$CB_GUEST_CAFILE" --tag "$2" 2>>"$LOGS_DIR/cb-guest.err")" || rc=$?
@@ -513,11 +520,11 @@ cb_until_ac3() { # <description> <attempts> <a-id> <a-code> <b-id> <tag>
 # The guest's local_ip precedes source NAT and can be identical across slots.
 # Read the installed egress dispatch map instead; missing/ambiguous data is
 # never evidence of reuse. Kubernetes UIDs use the same nft name sanitization.
-cb_source_ip() { # <id> -> exactly one installed IPv4 source for this subject
+cb_source_ip() { # <id> [expected uid] -> exactly one installed IPv4 source for this subject
 	local uid rules
 	cb_placement "$1" || return 1
 	uid="$(cb_sandbox_uid "$1")" || return 1
-	[[ "$uid" =~ ^[a-z0-9-]+$ ]] || return 1
+	[[ "$uid" =~ ^[a-z0-9-]+$ && "$uid" == "${2:-$uid}" ]] || return 1
 	rules="$(kubectl -n "$RESOURCE_NS" exec "$CB_POD_NAME" -c egress -- \
 		nft -j list map inet opensandbox-fast-sandbox dispatch_v4 2>/dev/null)" || return 1
 	printf '%s' "$rules" | jq -er --arg chain "subj_s_${uid//-/_}" '
@@ -538,6 +545,10 @@ cb_ac6_reused() { # <cand-id> <pred-uid> <pred-ip> <pred-fastlet-pod-uid>
 	cb_on_pod "$1" "$4" || return 1
 	uid="$(cb_sandbox_uid "$1")" || true
 	[[ -n "$uid" && "$uid" != "$2" ]] || fail "AC6: same Pod and source address but the sandbox identity did not change"
+	if cb_h2_fixture; then
+		[[ "$(cb_source_ip "$1" "$uid")" == "$ip" ]] && cb_on_pod "$1" "$4" || fail "T17: successor's installed address or placement changed"
+		cb_h2_record_reuse "$2" "$1" "$uid" "$ip"
+	fi
 }
 
 # --- log scan
@@ -781,6 +792,9 @@ credential_bound_verify() {
 	cb_until "AC6: predecessor B still bound — MITM leaf, origin sees B's value" 60 "$sbx_b" ac6-pred "$code_b"
 	ip_p="$(cb_source_ip "$sbx_b")" || true
 	uid_p="$(cb_sandbox_uid "$sbx_b")" || true
+	if cb_h2_fixture && [[ "$(cb_source_ip "$sbx_b" "$uid_p")" != "$ip_p" ]]; then
+		fail "T17: predecessor's installed address changed"
+	fi
 	[[ -n "$ip_p" && -n "$uid_p" ]] || fail "AC6: could not capture B's installed source address/uid"
 	cb_on_pod "$sbx_b" "$pod_uid" || fail "AC6: predecessor B is no longer on Fastlet Pod UID $pod_uid"
 	log "credential-bound: AC6 predecessor B source address $ip_p, uid $uid_p, Fastlet Pod UID $pod_uid ($pod)"
@@ -794,10 +808,6 @@ credential_bound_verify() {
 		if cb_ac6_reused "$sbx_c" "$uid_p" "$ip_p" "$pod_uid"; then
 			pass "AC6: source address $ip_p on Fastlet Pod UID $pod_uid reused by a new identity ($sbx_c) — origin leaf, no old credential"
 			reused=1
-			if cb_h2_fixture; then
-				jq -nc --arg address "$ip_p" --arg uid "$uid_p" --arg next "$sbx_c" --arg pod "$pod_uid" \
-					'{ac6:"PASS",reusedAddress:$address,predecessorUID:$uid,successorSandboxId:$next,fastletPodUID:$pod}' >> "$CB_H2_REPORT"
-			fi
 			break
 		fi
 		# Keep earlier clean-slot choices occupied, including off-Pod ones.
