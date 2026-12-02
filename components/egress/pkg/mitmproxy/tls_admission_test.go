@@ -144,7 +144,7 @@ print("credential proxy: tls-admission-v1 decrypt binding_host \t")
 	require.NoError(t, cmd.Start())
 	// Consume until EOF before Wait closes StdoutPipe, exactly preserving every
 	// producer record instead of synthesizing a Go strings.Reader fixture.
-	forwardMitmdumpOutput(stdout)
+	forwardMitmdumpOutput(nil, stdout)
 	require.NoError(t, cmd.Wait(), "Python producer failed: %s", stderr.String())
 	require.NoError(t, telemetry.ForceFlush(ctx))
 	select {

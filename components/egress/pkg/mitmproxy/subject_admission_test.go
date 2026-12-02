@@ -100,3 +100,14 @@ func TestSubjectAdmissionHTTP1OnlyAndDisabledExactArgs(t *testing.T) {
 	require.Equal(t, expectedEnv, buildMitmdumpChildEnv([]string{"PATH=/bin", "KEEP=value"}, "/home", off))
 	require.NotContains(t, buildMitmdumpArgs(Config{ListenPort: 18080}), "http2=false")
 }
+
+func TestSubjectConnectionSampleFraming(t *testing.T) {
+	for _, suffix := range []string{"v2 0 0", "v1 0 1 host", "v1 -1 2", "v1 1048576 1", "v1 user 1"} {
+		_, ok := credentialProxyMessage("credential proxy: tls-connections-" + suffix)
+		require.False(t, ok)
+	}
+	active, draining, ok := tlsConnectionsEvent("credential proxy: tls-connections-v1 4 2")
+	require.True(t, ok)
+	require.EqualValues(t, 4, active)
+	require.EqualValues(t, 2, draining)
+}

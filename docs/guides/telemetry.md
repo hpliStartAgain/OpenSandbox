@@ -250,6 +250,7 @@ Meter: `opensandbox/egress` · Service name: `opensandbox-egress-<version>`.
 | `egress.dns.query.failed_total` | Counter | - | Queries the proxy could not resolve, by `reason`. |
 | `egress.dns.reply.failed_total` | Counter | - | Reply writes that failed after a decision, by `stage`. A nonzero count means a query was handled but its answer never reached the client. |
 | `egress.mitm.tls.connections_total` | Counter | - | Experimental live sidecar TLS admission decisions, by closed `mode`, `decision`, and `reason` labels; not successful handshakes or HTTP requests. |
+| `egress.mitm.tls.active_connections` | Gauge | `{connection}` | Sampled number of decrypted Fast Sandbox connections by `state=active\|draining` and `profile=fast-sandbox`. |
 | `egress.mitm.tls.registry.occupancy` | Histogram | `{slot}` | Experimental Fast Sandbox occupied TLS connection slots, observed at each admission/release, by `profile` and `scope`. Event observations, not a current-connection gauge. |
 | `egress.mitm.tls.registry.configured_budget` | Histogram | `{slot}` | Configured TLS connection budget at the same observations, by `profile` and `scope`. Per-subject capacity is not reserved. |
 | `egress.credential_vault.transitions_total` | Counter | - | Experimental Fast Sandbox credential-bound worker IPC calls, by closed `transition` and `result` labels. Counts calls, including retries and reconciles; not user operations. |
@@ -289,6 +290,8 @@ Collection uses best-effort `ctx.log.warn` events forwarded to Go. Record failur
 ### Experimental Fast Sandbox budget and transition metrics
 
 These metrics exist only for the experimental Fast Sandbox credential-bound mode, that is, when the per-child TLS admission flag is on. Revision-only children, a disabled flag and the legacy sidecar record none of them. No configuration is added.
+
+The Fast Sandbox credential-bound proxy samples held TLS connections every five seconds during the drain sweep. A transport counts once as `draining` when it is fenced, has a connection retirement deadline, or still owns a request with a retirement deadline. Other held decrypted transports count as `active`. A retired subject contributes until disconnect. The Go process resets both values when the proxy exits or is replaced.
 
 `egress.mitm.tls.registry.occupancy` and `egress.mitm.tls.registry.configured_budget` are recorded from addon budget events at each admission and release. `profile` is always `fast-sandbox`; `scope` is `process` or `subject`. Both use slot buckets from `0` to `1048576`. They are event-weighted observations: a subject observation is not an aggregate gauge, and neither histogram reports how many connections are open now.
 

@@ -495,6 +495,30 @@ class SubjectDrainTest(unittest.TestCase):
     def registry(self, address="192.0.2.1"):
         return self.owner.lookup_source(address).registry
 
+    def test_connection_gauge_samples_live_and_draining_subjects(self):
+        def expect(active, draining):
+            with self.assertLogs("subject_admission", level="WARNING") as captured:
+                self.runtime.drain_sweep_once(sample=True)
+            self.assertEqual([record.getMessage() for record in captured.records],
+                             [f"credential proxy: tls-connections-v1 {active} {draining}"])
+
+        self.publish()
+        self.publish(target=f.B)
+        a, token = self.connect()
+        b, _ = self.connect("192.0.2.2")
+        expect(2, 0)
+        old = self.runtime.acquire_request(token)
+        self.publish(policy=2)
+        expect(1, 1)
+        self.runtime.finish_request(old.handle)
+        expect(2, 0)
+        self.owner.lifecycle("unload", f.command(3, f.B))
+        expect(1, 1)
+        self.runtime.client_disconnected(b)
+        expect(1, 0)
+        self.runtime.client_disconnected(a)
+        expect(0, 0)
+
     def test_last_binding_removal_fences_before_commit_receipt(self):
         self.publish()
         client, token = self.connect()

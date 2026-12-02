@@ -17,6 +17,7 @@ outside this index.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from contextlib import suppress
@@ -30,6 +31,7 @@ from tls_registry import (
 
 # Same cadence as the sidecar drain thread; the page size is the registry maximum.
 _DRAIN_INTERVAL_SECONDS = 0.5
+_CONNECTION_SAMPLE_SECONDS = 5
 _DRAIN_PAGE_LIMIT = 128
 # Lifecycle teardown waits at most this long for confirmed disconnects; the
 # Go lifecycle command deadline is 2s and includes the IPC round trip.
@@ -127,6 +129,14 @@ class SubjectRegistry(BoundConnectionRegistry):
         # Both snapshot and selector revision are published under this lock.
         # Never consult receiver installation state or source-IP pull caches.
         return self._dispatch_snapshot
+
+    def connection_counts(self):
+        with self._lock:
+            if self._closed:
+                return 0, len(self._entries)
+            draining = self._request_fenced.union(self._connection_deadlines)
+            draining.update(self._requests[serial].connection.serial for serial in self._request_deadlines)
+            return len(self._entries) - len(draining), len(draining)
 
     def budget_observations(self):
         with self._lock, self._accounting._lock:
@@ -491,15 +501,20 @@ class SubjectAdmissionRuntime:
             thread.join(timeout=2)
 
     def _drain_loop(self):
+        next_sample = 0
         while not self._drain_stop.wait(_DRAIN_INTERVAL_SECONDS):
             try:
-                self.drain_sweep_once()
+                now = time.monotonic()
+                sample = now >= next_sample
+                if sample:
+                    next_sample = now + _CONNECTION_SAMPLE_SECONDS
+                self.drain_sweep_once(sample=sample)
             except Exception:  # noqa: BLE001 - diagnostics must never kill the loop
                 with suppress(Exception):
                     from mitmproxy import ctx
                     ctx.log.warn("credential proxy: subject drain error")
 
-    def drain_sweep_once(self):
+    def drain_sweep_once(self, *, sample=False):
         """Request closure of every held transport whose retirement expired.
 
         Only registries that still hold a runtime membership are inspected,
@@ -512,7 +527,12 @@ class SubjectAdmissionRuntime:
         with self._lock:
             registries = {id(item[0]): item[0] for item in self._connections.values()}
         attempts = 0
+        active = draining = 0
         for registry in registries.values():
+            if sample:
+                live, retiring = registry.connection_counts()
+                active += live
+                draining += retiring
             cursor = 0
             while True:
                 tokens = registry.expired_connections(after_serial=cursor, limit=_DRAIN_PAGE_LIMIT)
@@ -523,6 +543,8 @@ class SubjectAdmissionRuntime:
                         attempts += 1
                 if len(tokens) < _DRAIN_PAGE_LIMIT:
                     break
+        if sample:
+            logging.getLogger(__name__).warning("credential proxy: tls-connections-v1 %d %d", active, draining)
         return attempts
 
     def _member_client(self, registry, token):
