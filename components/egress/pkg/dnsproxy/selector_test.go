@@ -16,6 +16,7 @@ package dnsproxy
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"testing"
@@ -193,4 +194,35 @@ func TestQueryPolicySelectorPerQueryOnResolved(t *testing.T) {
 	require.Empty(t, installed["10.0.0.6"], "failed subject must not inherit another subject's grants")
 	require.Empty(t, installed["10.0.0.7"])
 	require.Equal(t, 1, fallbackCalls, "selected callbacks must not fall back to proxy-wide installation")
+}
+
+func TestCutoverDropsLateDNSReplies(t *testing.T) {
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeTXT} {
+		for _, infra := range []bool{false, true} {
+			t.Run(fmt.Sprintf("qtype-%d/infra-%t", qtype, infra), func(t *testing.T) {
+				p := selectorProxy(t)
+				notified := false
+				notify := func(string, []nftables.ResolvedIP) { notified = true }
+				p.SetQueryPolicySelector(func(netip.Addr) (*QueryPolicy, string) {
+					return &QueryPolicy{Policy: nil, OnResolved: func(domain string, ips []nftables.ResolvedIP) error { notify(domain, ips); return nil }}, ""
+				})
+				if infra {
+					p.SetInfraDomain("example.com", notify)
+				}
+				finished := false
+				p.SetReplyPermit(func(netip.Addr) func(func()) bool {
+					return func(func()) bool { finished = true; return false }
+				})
+				q := new(dns.Msg)
+				q.SetQuestion("example.com.", qtype)
+				w := &fakeRespWriter{remote: addrFromIP("10.0.0.5")}
+				p.serveDNS(w, q)
+				require.True(t, finished)
+				require.False(t, notified)
+				require.Len(t, w.msgs, 1)
+				require.Equal(t, dns.RcodeServerFailure, w.msgs[0].Rcode)
+				require.Empty(t, w.msgs[0].Answer)
+			})
+		}
+	}
 }
