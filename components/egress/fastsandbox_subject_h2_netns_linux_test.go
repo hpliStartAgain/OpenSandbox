@@ -29,7 +29,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -180,8 +179,14 @@ func TestFastSandboxPrivateSubjectH2Namespace(t *testing.T) {
 	up.EnableHTTP2 = true
 	up.StartTLS()
 	t.Cleanup(up.Close)
-	ca := filepath.Join(t.TempDir(), "origin-ca.pem")
-	require.NoError(t, os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: up.Certificate().Raw}), 0600))
+	receiverUID, receiverGID, receiverHome, err := mitmproxy.LookupUser(mitmproxy.RunAsUser)
+	require.NoError(t, err)
+	inputs, err := os.MkdirTemp("", "fsb-h2-inputs-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(inputs)) })
+	require.NoError(t, os.Chown(inputs, int(receiverUID), int(receiverGID)))
+	ca := filepath.Join(inputs, "origin-ca.pem")
+	require.NoError(t, os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: up.Certificate().Raw}), 0644))
 	t.Setenv(constants.EnvMitmproxyUpstreamExtraCA, ca)
 	port, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -194,7 +199,7 @@ func TestFastSandboxPrivateSubjectH2Namespace(t *testing.T) {
 	parent, err := os.MkdirTemp("", "fsb-h2-")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(parent)) })
-	o, err := newFastSandboxSubjectLaunchOwner(fastSandboxInterceptionMode{installReceiver: true, credentialBound: true}, parent, os.Getuid(), os.Getgid())
+	o, err := newFastSandboxSubjectLaunchOwner(fastSandboxInterceptionMode{installReceiver: true, credentialBound: true}, parent, int(receiverUID), int(receiverGID))
 	require.NoError(t, err)
 	if !fastSandboxPrivateH2Fixture {
 		require.Zero(t, o.cfg.subjectH2Streams)
@@ -202,13 +207,11 @@ func TestFastSandboxPrivateSubjectH2Namespace(t *testing.T) {
 		// An ordinary build can exercise the private receiver only in this test.
 		o.cfg.subjectH2Streams, o.cfg.processH2Streams = 2, 3
 	}
-	caller, err := user.Current()
-	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	// A private process signal injects an uncertain transport report on a real
 	// captured adapter. Only this disposable child loads the test addon.
-	probe := filepath.Join(t.TempDir(), "subject_fault.py")
+	probe := filepath.Join(inputs, "subject_fault.py")
 	const addon = `import asyncio
 import signal
 from pathlib import Path
@@ -227,9 +230,9 @@ def running():
         Path(__file__).with_suffix(".observed").touch()
     asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, report)
 `
-	require.NoError(t, os.WriteFile(probe, []byte(addon), 0600))
+	require.NoError(t, os.WriteFile(probe, []byte(addon), 0644))
 	exited := make(chan error, 1)
-	cfg := mitmproxy.Config{ListenPort: listen, ListenHost: "127.0.0.1", UserName: caller.Username}
+	cfg := mitmproxy.Config{ListenPort: listen, ListenHost: "127.0.0.1", UserName: mitmproxy.RunAsUser}
 	firstCfg := cfg
 	firstCfg.ScriptPaths = []string{probe}
 	firstCfg.OnExit = func(err error) { exited <- err }
@@ -249,7 +252,7 @@ def running():
 	reg("b", "127.0.0.3")
 	reg("d", "127.0.0.4")
 	roots := x509.NewCertPool()
-	publicCA, err := os.ReadFile(filepath.Join(caller.HomeDir, ".mitmproxy", "mitmproxy-ca-cert.pem"))
+	publicCA, err := os.ReadFile(filepath.Join(receiverHome, ".mitmproxy", "mitmproxy-ca-cert.pem"))
 	require.NoError(t, err)
 	require.True(t, roots.AppendCertsFromPEM(publicCA))
 	connect := func(src string) (*http2.ClientConn, *testSubjectH2Peer) {

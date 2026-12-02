@@ -35,11 +35,16 @@ cb_h2_confirmed_receipt() { # <Fastlet Pod>
 	kubectl -n "$RESOURCE_NS" exec "$1" -c egress -- sh -ec '
 		set -f
 		set -- $(awk "$1" /proc/net/unix)
-		[ "$#" -eq 1 ] && cat "${1%/*}/h2-acceptance.json"
-	' sh "$selector" 2>/dev/null | jq -cse 'select(length == 1) | .[0] | select(.capability == "bound-h2-v1" and .subjectStreams == 2 and .processStreams == 3
+		[ "$#" -eq 1 ] || exit 1
+		digest="$(printf %s "$1" | sha256sum)"
+		printf "\"%s\"\n" "${digest%% *}"
+		cat "${1%/*}.h2-acceptance.json"
+	' sh "$selector" 2>/dev/null | jq -cse 'select(length == 2) | .[0] as $socket |
+		.[1] | select(($socket | test("^[0-9a-f]{64}$")) and .socketPathSHA256 == $socket
+		and .capability == "bound-h2-v1" and .subjectStreams == 2 and .processStreams == 3
 		and (.controlGenerationSHA256 | test("^[0-9a-f]{64}$")) and (.imageSourceRevision | test("^[0-9a-f]{40}$"))
 		and (.imageDockerfileSHA256 | test("^[0-9a-f]{64}$"))) |
-		{capability,subjectStreams,processStreams,controlGenerationSHA256,imageSourceRevision,imageDockerfileSHA256}'
+		{capability,subjectStreams,processStreams,controlGenerationSHA256,socketPathSHA256,imageSourceRevision,imageDockerfileSHA256}'
 }
 
 cb_h2_report_begin() { # <native|overlaybd> <template id>
