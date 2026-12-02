@@ -15,6 +15,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -497,6 +498,102 @@ func TestFastSandboxCredentialBoundVaultImportPublication(t *testing.T) {
 			require.EqualValues(t, 7, revisionOnDisk())
 		})
 	}
+}
+
+func TestFastSandboxCredentialBoundRepeatedVaultImport(t *testing.T) {
+	s, _, _ := fastSandboxTestServer(t)
+	mutationPersistence(t, s)
+	h := attachMutationReceiver(t, s)
+	s.mu.Lock()
+	s.subjectDrain.tlsAdmission = true
+	s.mu.Unlock()
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA)
+	subj := subject.FromSandboxUID(testUID)
+	dir := t.TempDir()
+	source := filepath.Join(dir, "import.json")
+	restore := func(rev int64, body credentialvault.VaultFileBody) int {
+		raw, err := credentialvault.EncodeVaultFile("source-r", "source-a", rev, body)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(source, raw, 0600))
+		return doAction(t, s, snapshotBody(t, testUID, testFenceR, testFenceA, "VAULT_IMPORT", source)).Code
+	}
+	seal := func() {
+		require.Equal(t, 200, doAction(t, s, snapshotBody(t, testUID, testFenceR, testFenceA, "VAULT_EXPORT", filepath.Join(dir, "export.json"))).Code)
+		require.True(t, s.vaultFiles.isSealed(subj))
+	}
+	body := func() credentialvault.VaultFileBody {
+		b := bundleVaultBody(t)
+		b.Credentials = append(b.Credentials,
+			credentialvault.Credential{Name: "spare-a", Source: []byte(`{"type":"inline","value":"first"}`)},
+			credentialvault.Credential{Name: "spare-b", Source: []byte(`{"type":"inline","value":"second"}`)})
+		return b
+	}
+	require.Equal(t, 200, restore(7, body()))
+	id := checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA)
+	path, err := s.vaultFiles.pathFor(subj)
+	require.NoError(t, err)
+	image, err := os.ReadFile(path)
+	require.NoError(t, err)
+	checkFile := func() {
+		current, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(image, current), "idempotent imports must preserve the authoritative file")
+	}
+
+	seal()
+	different := body()
+	different.Credentials[1].Source, different.Credentials[2].Source = different.Credentials[2].Source, different.Credentials[1].Source
+	require.Equal(t, 409, restore(7, different)) // identical rendered bindings and redaction set
+	differentBinding := body()
+	differentBinding.Bindings[0].Match.Paths = []string{"/changed"}
+	require.Equal(t, 409, restore(7, differentBinding))
+	checkFile()
+	require.True(t, s.vaultFiles.isSealed(subj))
+	require.Equal(t, id, checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA))
+
+	equivalent := body()
+	equivalent.Credentials[0].Source = []byte(`{ "value": "sekret" }`) // default inline source
+	equivalent.Credentials[0], equivalent.Credentials[2] = equivalent.Credentials[2], equivalent.Credentials[0]
+	equivalent.Bindings[0].Match.Hosts = []string{"API.EXAMPLE.COM"}
+	require.Equal(t, 200, restore(7, equivalent))
+	checkFile()
+	require.False(t, s.vaultFiles.isSealed(subj))
+	require.Equal(t, id, checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA))
+
+	seal()
+	require.Equal(t, 200, restore(6, different))
+	require.True(t, s.vaultFiles.isSealed(subj), "a superseded delivery cannot unseal a newer export")
+	checkFile()
+	for _, fixture := range []struct {
+		name, runtime string
+		body          credentialvault.VaultFileBody
+	}{
+		{"different source", testFenceR, different},
+		{"stale fence", "stale", body()},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			raw, err := credentialvault.EncodeVaultFile(fixture.runtime, testFenceA, 7, fixture.body)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, raw, 0600))
+			require.Equal(t, 503, restore(7, equivalent))
+			require.Equal(t, 503, restore(6, different))
+			require.True(t, s.vaultFiles.isSealed(subj))
+			require.NoError(t, os.WriteFile(path, image, 0600))
+		})
+	}
+	require.NoError(t, os.Remove(path))
+	require.Equal(t, 503, restore(6, different))
+	require.NoError(t, os.WriteFile(path, image, 0600))
+	s.mu.Lock()
+	ack := s.subjectDrain.acked[subj]
+	ack.identity.PolicyEpoch++
+	s.subjectDrain.acked[subj] = ack
+	s.mu.Unlock()
+	require.Equal(t, 503, restore(7, equivalent))
+	require.Equal(t, 503, restore(6, different))
+	require.True(t, s.vaultFiles.isSealed(subj))
+	checkFile()
 }
 
 func TestFastSandboxCredentialBoundVaultCallerRevision(t *testing.T) {
