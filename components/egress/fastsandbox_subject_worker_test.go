@@ -1669,3 +1669,8 @@ func TestFastSandboxSubjectSnapshotConfirmedRejectionRetiresInstaller(t *testing
 	}
 	require.Equal(t, []string{"/v2/subjects/register", "/v2/revisions/prepare"}, paths, "no retry, Abort, Readback or later install without a new Register")
 }
+
+// A receiver fixture has no published mitmdump PID and cannot attest to HTTP sockets.
+func (s *fastSandboxPolicyServer) publishSubjectClient(client *revision.SubjectLifecycleClient, handoff mitmproxy.SubjectRevisionIPCConfig) {
+	s.publishSubjectProcess(client, handoff, 0)
+}

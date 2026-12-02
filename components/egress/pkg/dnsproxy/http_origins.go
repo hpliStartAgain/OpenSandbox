@@ -29,18 +29,21 @@ import (
 // It is independent of the process nft address sets, whose leases can be
 // refreshed by traffic and do not preserve the original DNS name.
 type HTTPOrigins struct {
-	mu           sync.Mutex
-	byIP         map[netip.Addr]*originLease
-	blockedUntil time.Time
-	now          func() time.Time
+	mu                 sync.Mutex
+	byIP               map[netip.Addr]*originLease
+	blockedUntil       time.Time
+	blockedAcceptUntil int64
+	bootNow            func() int64
+	now                func() time.Time
 }
 
 const maxHTTPOriginIPs = 128
 const maxHTTPOriginTTL = 5 * time.Minute
 
 type originLease struct {
-	host    string // empty while overlapping names make this address ambiguous
-	expires time.Time
+	firstBoot, expiresBoot int64
+	host                   string // empty while overlapping names make this address ambiguous
+	expires                time.Time
 }
 
 // HTTPDestination pins the DNS association visible at transparent TCP accept.
@@ -51,7 +54,7 @@ type HTTPDestination struct {
 }
 
 func NewHTTPOrigins() *HTTPOrigins {
-	return &HTTPOrigins{byIP: make(map[netip.Addr]*originLease), now: time.Now}
+	return &HTTPOrigins{byIP: make(map[netip.Addr]*originLease), now: time.Now, bootNow: originBootTime}
 }
 
 // Revoke makes existing connections and in-flight DNS results unusable.
@@ -91,6 +94,23 @@ func (o *HTTPOrigins) Allows(pin HTTPDestination, host string) bool {
 	return host != "" && strings.EqualFold(pin.lease.host, host) && asciiHost(host)
 }
 
+// AllowsAt checks the continuous association for a connection accepted in the
+// same Linux time namespace. acceptedBoot is CLOCK_BOOTTIME in nanoseconds
+// captured by the trusted transparent listener, never a request field from the
+// workload. A later answer, even for the same name, cannot upgrade a connection.
+func (o *HTTPOrigins) AllowsAt(original netip.AddrPort, host string, acceptedBoot int64) bool {
+	if original.Port() != 80 || original.Addr().Zone() != "" || !asciiHost(host) || acceptedBoot <= 0 {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	lease := o.byIP[original.Addr().Unmap()]
+	now := o.bootNow()
+	return lease != nil && lease.host != "" && strings.EqualFold(lease.host, host) &&
+		lease.firstBoot > 0 && lease.firstBoot < acceptedBoot && acceptedBoot <= now &&
+		o.blockedAcceptUntil < acceptedBoot && now < lease.expiresBoot && o.now().Before(lease.expires)
+}
+
 func (o *HTTPOrigins) observe(query, reply *dns.Msg, received time.Time) {
 	host, addresses := forwardOrigins(query, reply)
 	if host == "" {
@@ -112,22 +132,25 @@ func (o *HTTPOrigins) observe(query, reply *dns.Msg, received time.Time) {
 			delete(o.byIP, ip)
 		}
 	}
+	boot := o.bootNow()
 	for ip, ttl := range addresses {
 		expiry := received.Add(min(ttl, maxHTTPOriginTTL))
 		if !now.Before(expiry) {
 			continue
 		}
+		expiresBoot := boot + int64(expiry.Sub(now))
 		prior := o.byIP[ip]
-		if prior != nil && now.Before(prior.expires) {
+		if prior != nil && now.Before(prior.expires) && (boot == 0 || boot < prior.expiresBoot) {
 			if prior.host == host {
 				prior.expires = expiry
+				prior.expiresBoot = expiresBoot
 			} else {
 				// A reused or shared address cannot identify one plaintext
 				// origin. Replacing the lease permanently fences old pins.
 				if prior.expires.After(expiry) {
 					expiry = prior.expires
 				}
-				o.byIP[ip] = &originLease{expires: expiry}
+				o.byIP[ip] = &originLease{expires: expiry, expiresBoot: max(prior.expiresBoot, expiresBoot)}
 			}
 			continue
 		}
@@ -141,6 +164,7 @@ func (o *HTTPOrigins) observe(query, reply *dns.Msg, received time.Time) {
 				// A dropped observation may alias a later association. Keep
 				// the generation untrusted until the discarded leases expire.
 				for _, previous := range o.byIP {
+					o.blockedAcceptUntil = max(o.blockedAcceptUntil, previous.expiresBoot)
 					if previous.expires.After(o.blockedUntil) {
 						o.blockedUntil = previous.expires
 					}
@@ -149,7 +173,7 @@ func (o *HTTPOrigins) observe(query, reply *dns.Msg, received time.Time) {
 				clear(o.byIP)
 			}
 		}
-		o.byIP[ip] = &originLease{host: host, expires: expiry}
+		o.byIP[ip] = &originLease{host: host, expires: expiry, firstBoot: boot, expiresBoot: expiresBoot}
 	}
 }
 
