@@ -366,3 +366,19 @@ func TestFastSandboxCredentialBoundPolicyImport(t *testing.T) {
 		})
 	}
 }
+
+func TestFastSandboxCredentialBoundPolicyAfterVaultFileReplay(t *testing.T) {
+	s, _, fault := policyPublicationServer(t, "internal_error")
+	// Restore before SET_BINDING, just as a Fastlet moving a restored
+	// registration to a fresh egress process would deliver the bundle.
+	source, _ := mutationBundles(t, 7)
+	require.Equal(t, 200, doAction(t, s, snapshotBody(t, testUID, testFenceR, testFenceA, "VAULT_IMPORT", source)).Code)
+	bindPublicationSubject(t, s, testUID, testIP, true)
+	close(fault.retryRelease)
+	close(fault.release)
+	resp := doPolicy(t, s, http.MethodPut, testUID, policyPutDoc(*vaultAllowPolicy(), 1, false, true), "")
+	require.Equal(t, 200, resp.Code, resp.Body.String())
+	rev, _ := mustPolicyRevision(t, resp)
+	require.EqualValues(t, 2, rev)
+	require.Equal(t, 200, doVault(t, s, http.MethodGet, testUID, "", "").Code)
+}
