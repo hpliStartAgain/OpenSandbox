@@ -210,3 +210,39 @@ func TestFastSandboxCredentialBoundOverlayLoaderRestoresPreviousConfig(t *testin
 	waitReadiness(t, s, "not-ready", testFenceR, testFenceA)
 	require.NotNil(t, nft.DNSReplyPermit(denying, netip.MustParseAddr("10.0.0.6")))
 }
+
+func TestFastSandboxCredentialBoundOverlayRecoveryGate(t *testing.T) {
+	s, nft, wire := policyPublicationServer(t, "internal_error")
+	initialOverlay(s)
+	bindPublicationSubject(t, s, testUID, testIP, true)
+	subj := subject.FromSandboxUID(testUID)
+	ip := netip.MustParseAddr(testIP)
+	prior := s.publishedOverlay
+	rule, err := policy.ParseValidatedEgressRule("allow", "operator.example")
+	require.NoError(t, err)
+	rules := []policy.EgressRule{rule}
+	s.policyRecovery.Store(&policyRecoveryState{reason: "test restore unconfirmed"})
+	require.Error(t, s.applyAlwaysOverlay(nil, rules))
+	require.Nil(t, s.overlayTx)
+	require.Equal(t, prior, s.publishedOverlay)
+	require.NotNil(t, nft.DNSReplyPermit(subj, ip))
+	// Reset the fixture latch before admitting a separate transaction.
+	s.policyRecovery.Store(nil)
+	done := make(chan error, 1)
+	go func() { done <- s.applyAlwaysOverlay(nil, rules) }()
+	select {
+	case <-wire.retryReached:
+	case err := <-done:
+		t.Fatalf("overlay stopped before receipt: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("overlay did not reach Prepare")
+	}
+	s.vaultRecovery.Store(&vaultRecoveryState{reason: "test state uncertain"})
+	close(wire.retryRelease)
+	close(wire.release)
+	require.Error(t, <-done)
+	require.Equal(t, prior, s.publishedOverlay)
+	require.NotNil(t, s.overlayTx)
+	require.Nil(t, nft.DNSReplyPermit(subj, ip))
+	require.Equal(t, 503, readinessHook(t, s, testUID, testFenceR, testFenceA).Code)
+}
