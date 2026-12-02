@@ -1,0 +1,211 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build linux
+
+package fastsandboxnft
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	"github.com/alibaba/opensandbox/egress/pkg/subject"
+	"github.com/stretchr/testify/require"
+)
+
+// Run only in a private network and mount namespace. Two source addresses
+// share a client namespace, a routed peer hosts the external endpoint, and
+// DNAT redirects a second port to a listener in the router namespace.
+func TestSubjectCutoverKernelFlows(t *testing.T) {
+	switch os.Getenv("OPENSANDBOX_NFT_TEST") {
+	case "1":
+		cmd := exec.Command("unshare", "--mount", "--net", os.Args[0], "-test.run=^TestSubjectCutoverKernelFlows$", "-test.v")
+		cmd.Env = append(os.Environ(), "OPENSANDBOX_NFT_TEST=cutover-netns")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		t.Logf("%s", out)
+		return
+	case "cutover-netns":
+	default:
+		t.Skip("requires nft, iproute2 and private network/mount namespaces")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	setup := `
+mount -t tmpfs none /run
+ip netns add client
+ip netns add peer
+ip link add lan type veth peer name eth0 netns client
+ip link add wan type veth peer name eth0 netns peer
+ip addr add 10.88.0.1/24 dev lan
+ip addr add 10.89.0.1/24 dev wan
+ip link set lan up
+ip link set wan up
+ip netns exec client ip link set eth0 up
+ip netns exec client ip addr add 10.88.0.2/24 dev eth0
+ip netns exec client ip addr add 10.88.0.3/24 dev eth0
+ip netns exec client ip route add default via 10.88.0.1
+ip netns exec peer ip link set eth0 up
+ip netns exec peer ip addr add 10.89.0.2/24 dev eth0
+ip netns exec peer ip route add default via 10.89.0.1
+if [ "$(cat /proc/sys/net/ipv4/ip_forward)" != 1 ]; then
+	mount -t proc proc /proc
+	sysctl -qw net.ipv4.ip_forward=1
+fi
+nft -f - <<'EOF'
+add table inet test_redirect
+add chain inet test_redirect gateway { type nat hook prerouting priority dstnat; }
+add rule inet test_redirect gateway ip saddr 10.88.0.0/24 tcp dport 80 redirect to :18081
+EOF
+`
+	out, err := exec.CommandContext(ctx, "sh", "-eu", "-c", setup).CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	a := NewApplier(nil, Options{SubjectCutover: true, MitmRedirectPort: 18081})
+	s := subject.FromSandboxUID("subject")
+	other := subject.FromSandboxUID("other")
+	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`)
+	require.NoError(t, err)
+	lease := []nftables.ResolvedIP{{Addr: netip.MustParseAddr("10.89.0.2"), TTL: time.Hour}}
+	for st, ip := range map[subject.Subject]string{s: "10.88.0.2", other: "10.88.0.3"} {
+		att := testSlot("test", ip)
+		att.Gateway = netip.MustParseAddr("10.88.0.1")
+		require.NoError(t, a.ApplyDenyFirst(ctx, st, att))
+		require.NoError(t, a.ApplyPolicy(ctx, st, pol))
+		require.NoError(t, a.AddResolvedIPs(ctx, st, "example.com", lease))
+	}
+	start := func(ns, role, local, dest string) (io.WriteCloser, *bufio.Scanner) {
+		args := []string{os.Args[0], "-test.run=^TestSubjectCutoverSocket$"}
+		if ns != "" {
+			args = append([]string{"ip", "netns", "exec", ns}, args...)
+		}
+		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+		cmd.Env = append(os.Environ(), "CUTOVER_SOCKET_ROLE="+role, "CUTOVER_SOCKET_LOCAL="+local, "CUTOVER_SOCKET_DEST="+dest)
+		cmd.Stderr = os.Stderr
+		in, err := cmd.StdinPipe()
+		require.NoError(t, err)
+		out, err := cmd.StdoutPipe()
+		require.NoError(t, err)
+		require.NoError(t, cmd.Start())
+		t.Cleanup(func() { in.Close(); cmd.Process.Kill(); cmd.Wait() })
+		return in, bufio.NewScanner(out)
+	}
+	read := func(sc *bufio.Scanner) string {
+		require.True(t, sc.Scan(), "socket worker exited: %v", sc.Err())
+		return sc.Text()
+	}
+	_, listenRemote := start("peer", "listen", "10.89.0.2:18080", "")
+	require.Equal(t, "ready", read(listenRemote))
+	_, listenLocal := start("", "listen", "0.0.0.0:18081", "")
+	require.Equal(t, "ready", read(listenLocal))
+	connect := func(source, port string, want string) func(string) {
+		in, sc := start("client", "dial", source, "10.89.0.2:"+port)
+		require.Equal(t, want, read(sc))
+		return func(expect string) {
+			_, err := fmt.Fprintln(in, "send")
+			require.NoError(t, err)
+			require.Equal(t, expect, read(sc))
+		}
+	}
+	direct := connect("10.88.0.2", "18080", "ready")
+	redirect := connect("10.88.0.2", "80", "ready")
+	otherDirect := connect("10.88.0.3", "18080", "ready")
+	direct("echo")
+	redirect("echo")
+	otherDirect("echo")
+	gate, err := a.BeginPolicyCutover(ctx, s)
+	require.NoError(t, err)
+	direct("blocked")
+	redirect("blocked")
+	otherDirect("echo")
+	connect("10.88.0.2", "18080", "blocked")
+	connect("10.88.0.2", "80", "blocked")
+	connect("10.88.0.3", "80", "ready")("echo")
+	// Rebuild the shared table while the cutover is live. B's replacement
+	// explicitly permits the destination after the reload clears all leases.
+	allow, err := policy.ParsePolicy(`{"defaultAction":"allow"}`)
+	require.NoError(t, err)
+	require.NoError(t, a.ApplyAlwaysRulesReload(ctx, nil, map[subject.Subject]*policy.NetworkPolicy{s: pol, other: allow}))
+	direct("blocked")
+	otherDirect("echo")
+	gateRetry, err := a.BeginPolicyCutover(ctx, s)
+	require.NoError(t, err)
+	require.Same(t, gate, gateRetry)
+	require.NoError(t, a.ApplyPolicy(ctx, s, policy.DefaultDenyPolicy()))
+	require.NoError(t, a.EndPolicyCutover(ctx, gate))
+	direct("blocked")
+	redirect("blocked")
+	otherDirect("echo")
+	connect("10.88.0.2", "18080", "blocked")
+	connect("10.88.0.2", "80", "blocked")
+	// A successor policy permits fresh direct and redirected connections.
+	require.NoError(t, a.ApplyPolicy(ctx, s, pol))
+	require.NoError(t, a.AddResolvedIPs(ctx, s, "example.com", lease))
+	connect("10.88.0.2", "18080", "ready")("echo")
+	connect("10.88.0.2", "80", "ready")("echo")
+}
+
+func TestSubjectCutoverSocket(t *testing.T) {
+	local := os.Getenv("CUTOVER_SOCKET_LOCAL")
+	switch os.Getenv("CUTOVER_SOCKET_ROLE") {
+	case "listen":
+		ln, err := net.Listen("tcp4", local)
+		require.NoError(t, err)
+		defer ln.Close()
+		fmt.Println("ready")
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer conn.Close(); io.Copy(conn, conn) }()
+		}
+	case "dial":
+		d := net.Dialer{Timeout: 350 * time.Millisecond, LocalAddr: &net.TCPAddr{IP: net.ParseIP(local)}}
+		conn, err := d.Dial("tcp4", os.Getenv("CUTOVER_SOCKET_DEST"))
+		if err != nil {
+			fmt.Println("blocked")
+			return
+		}
+		defer conn.Close()
+		fmt.Println("ready")
+		sc := bufio.NewScanner(os.Stdin)
+		for sc.Scan() {
+			require.Equal(t, "send", strings.TrimSpace(sc.Text()))
+			require.NoError(t, conn.SetDeadline(time.Now().Add(350*time.Millisecond)))
+			_, err := conn.Write([]byte{'x'})
+			if err == nil {
+				var b [1]byte
+				_, err = io.ReadFull(conn, b[:])
+			}
+			if err == nil {
+				fmt.Println("echo")
+			} else {
+				fmt.Println("blocked")
+			}
+		}
+	default:
+		t.Skip("used by TestSubjectCutoverKernelFlows")
+	}
+}
