@@ -157,7 +157,7 @@ func (s *fastSandboxPolicyServer) stageOverlayMembers(tx *subjectOverlayReload, 
 	s.mu.Lock()
 	d := s.subjectDrain
 	initial := s.overlayTx == nil
-	if d == nil || d.current == nil || d.current.ctx.Err() != nil || len(d.fences) > fastSandboxRevisionMaxSubjects || len(d.promotionFailures) > 0 || len(s.snapshotExports) > 0 || initial && len(d.vaultWriters) > 0 {
+	if s.policyRecovery.Load() != nil || s.vaultRecoveryActive() || d == nil || d.current == nil || d.current.ctx.Err() != nil || len(d.fences) > fastSandboxRevisionMaxSubjects || len(d.promotionFailures) > 0 || len(s.snapshotExports) > 0 || initial && len(d.vaultWriters) > 0 {
 		s.mu.Unlock()
 		return errVaultPublicationPending
 	}
@@ -179,6 +179,11 @@ func (s *fastSandboxPolicyServer) stageOverlayMembers(tx *subjectOverlayReload, 
 	}
 	var inputs []input
 	for subj, fence := range d.fences {
+		entry := s.policies[subj]
+		if s.subjectRebindingLocked(subj) || entry != nil && entry.degraded != "" {
+			s.mu.Unlock()
+			return errVaultPublicationPending
+		}
 		if _, found := tx.members[subj]; found {
 			continue
 		}
@@ -190,7 +195,7 @@ func (s *fastSandboxPolicyServer) stageOverlayMembers(tx *subjectOverlayReload, 
 		}
 		m := &subjectOverlayMember{subj: subj, fence: fence}
 		var public int64
-		if entry := s.policies[subj]; entry != nil {
+		if entry != nil {
 			public = entry.revision
 		}
 		inputs = append(inputs, input{member: m, store: store, user: s.pendingPolicies[subj], public: public, prior: d.snapshots[subj], registration: d.registrations[subj], authority: d.authorityGenerations[subj]})
@@ -270,6 +275,10 @@ func (s *fastSandboxPolicyServer) publishOverlay(tx *subjectOverlayReload, drive
 	defer s.policyPublishEpoch.RUnlock()
 	s.mu.Lock()
 	d := s.subjectDrain
+	if s.policyRecovery.Load() != nil || s.vaultRecoveryActive() {
+		s.mu.Unlock()
+		return errVaultPublicationPending
+	}
 	if len(d.fences) != len(tx.members) {
 		s.mu.Unlock()
 		return errors.New("operator membership changed before publication")
@@ -278,7 +287,8 @@ func (s *fastSandboxPolicyServer) publishOverlay(tx *subjectOverlayReload, drive
 	policies := make(map[subject.Subject]*policy.NetworkPolicy, len(tx.members))
 	for subj, m := range tx.members {
 		t := m.ticket
-		if !d.ownsVaultWrite(t) || !t.publication.matchesACK(t, m.intent, d.acked[subj]) {
+		entry := s.policies[subj]
+		if s.subjectRebindingLocked(subj) || entry != nil && entry.degraded != "" || !d.ownsVaultWrite(t) || !t.publication.matchesACK(t, m.intent, d.acked[subj]) {
 			s.mu.Unlock()
 			return errors.New("operator receiver acknowledgement changed")
 		}
