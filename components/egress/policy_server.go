@@ -554,7 +554,7 @@ func (s *policyServer) handleCredentialVaultWriteRevision(w http.ResponseWriter,
 			return
 		}
 		if req.ExpectedRevision == nil {
-			http.Error(w, "expectedRevision is required while the experimental revision runtime is enabled", http.StatusBadRequest)
+			http.Error(w, "expectedRevision is required in credential-bound mode", http.StatusBadRequest)
 			return
 		}
 		state, err = s.mutateRevisionVaultRequest(r, func(store *credentialvault.Store, pol *policy.NetworkPolicy) (*credentialvault.MutationCandidate, error) {
@@ -620,7 +620,7 @@ func writeRevisionMutationError(w http.ResponseWriter, err error) {
 	case errors.Is(err, revision.ErrInvalid):
 		http.Error(w, "invalid credential vault mutation", http.StatusBadRequest)
 	case errors.Is(err, errRevisionExpectedRevision):
-		http.Error(w, errRevisionExpectedRevision.Error(), http.StatusConflict)
+		http.Error(w, errRevisionExpectedRevision.Error(), http.StatusPreconditionFailed)
 	default:
 		credentialvault.WriteError(w, err)
 	}

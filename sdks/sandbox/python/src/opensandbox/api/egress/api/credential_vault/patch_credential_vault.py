@@ -97,6 +97,10 @@ def sync_detailed(
 ) -> Response[CredentialVaultState | str]:
     """Atomically mutate sandbox-local credentials and bindings
 
+     In credential-bound mode, send the revision from the last Vault read as
+    `expectedRevision`. Omission returns 400 and a stale revision returns 412.
+    In all mode the guard is optional and a stale revision returns 409.
+
     Args:
         body (CredentialVaultMutationRequest):
 
@@ -126,6 +130,10 @@ def sync(
 ) -> CredentialVaultState | str | None:
     """Atomically mutate sandbox-local credentials and bindings
 
+     In credential-bound mode, send the revision from the last Vault read as
+    `expectedRevision`. Omission returns 400 and a stale revision returns 412.
+    In all mode the guard is optional and a stale revision returns 409.
+
     Args:
         body (CredentialVaultMutationRequest):
 
@@ -149,6 +157,10 @@ async def asyncio_detailed(
     body: CredentialVaultMutationRequest,
 ) -> Response[CredentialVaultState | str]:
     """Atomically mutate sandbox-local credentials and bindings
+
+     In credential-bound mode, send the revision from the last Vault read as
+    `expectedRevision`. Omission returns 400 and a stale revision returns 412.
+    In all mode the guard is optional and a stale revision returns 409.
 
     Args:
         body (CredentialVaultMutationRequest):
@@ -176,6 +188,10 @@ async def asyncio(
     body: CredentialVaultMutationRequest,
 ) -> CredentialVaultState | str | None:
     """Atomically mutate sandbox-local credentials and bindings
+
+     In credential-bound mode, send the revision from the last Vault read as
+    `expectedRevision`. Omission returns 400 and a stale revision returns 412.
+    In all mode the guard is optional and a stale revision returns 409.
 
     Args:
         body (CredentialVaultMutationRequest):

@@ -548,7 +548,7 @@ class CredentialVaultMutationRequest(BaseModel):
 
     expected_revision: Optional[int] = Field(
         default=None,
-        description="Required for Fast Sandbox credential-bound PATCH. A stale revision returns 412.",
+        description="Required in credential-bound mode. Omission returns 400 and a stale revision returns 412 in this mode. Optional in all mode.",
     )
     credentials: Optional[CredentialMutationSet] = Field(
         default=None, description="Credential mutations (add/replace/delete)."

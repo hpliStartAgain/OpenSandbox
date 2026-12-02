@@ -59,8 +59,8 @@ class CredentialVault(Protocol):
     ) -> CredentialVaultState:
         """Atomically patch sandbox-local credentials and bindings.
 
-        Pass the revision from the last Vault read as expected_revision for
-        Fast Sandbox credential-bound mode. It is optional in explicit `all` mode.
+        Pass the revision from the last Vault read as expected_revision in
+        credential-bound mode. It is optional in explicit `all` mode.
         """
         ...
 

@@ -120,7 +120,7 @@ func TestRevisionWriteHandlerPatchRejectsStaleRevision(t *testing.T) {
 	liveWriteCreate(t, s)
 
 	stale := liveWriteDo(t, s, http.MethodPatch, liveWritePatchBody(99))
-	require.Equal(t, http.StatusConflict, stale.Code)
+	require.Equal(t, http.StatusPreconditionFailed, stale.Code)
 	state, err := s.credentialVault.Sanitized()
 	require.NoError(t, err)
 	require.Equal(t, int64(1), state.Revision)

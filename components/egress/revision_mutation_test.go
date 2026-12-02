@@ -634,7 +634,7 @@ func TestRevisionSanitizePrepareErrorClassification(t *testing.T) {
 		want error
 		code int
 	}{
-		{"conflict-without-expectedRevision-text", fmt.Errorf("private: %w", credentialvault.ErrRevisionConflict), errRevisionExpectedRevision, http.StatusConflict},
+		{"conflict-without-expectedRevision-text", fmt.Errorf("private: %w", credentialvault.ErrRevisionConflict), errRevisionExpectedRevision, http.StatusPreconditionFailed},
 		{"validation-with-expectedRevision-text", errors.New("private name expectedRevision"), revision.ErrInvalid, http.StatusBadRequest},
 		{"invalid", errors.New("private invalid data"), revision.ErrInvalid, http.StatusBadRequest},
 		{"not-found", fmt.Errorf("private: %w", credentialvault.ErrNotFound), credentialvault.ErrNotFound, http.StatusNotFound},

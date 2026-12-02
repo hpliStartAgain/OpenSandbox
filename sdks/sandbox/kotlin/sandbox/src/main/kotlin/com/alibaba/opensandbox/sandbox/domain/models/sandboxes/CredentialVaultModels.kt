@@ -658,7 +658,7 @@ class CredentialBindingMutationSet private constructor(
  * Credential Vault patch request.
  */
 class CredentialVaultPatchRequest private constructor(
-    /** Use the revision from the last Vault read. Fast Sandbox credential-bound mode requires it. It is optional in explicit `all` mode. */
+    /** Use the revision from the last Vault read. Credential-bound mode requires it. It is optional in explicit `all` mode. */
     val expectedRevision: Int?,
     val credentials: CredentialMutationSet?,
     val bindings: CredentialBindingMutationSet?,
