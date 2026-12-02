@@ -1,0 +1,283 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/fastsandboxnft"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
+	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	"github.com/alibaba/opensandbox/egress/pkg/revision"
+	"github.com/alibaba/opensandbox/egress/pkg/subject"
+	"github.com/stretchr/testify/require"
+)
+
+func policyPublicationServer(t *testing.T, outcome string) (*fastSandboxPolicyServer, *fastsandboxnft.Applier, *snapshotFault) {
+	t.Helper()
+	s, _, _ := fastSandboxTestServer(t)
+	mutationPersistence(t, s)
+	nft := fastsandboxnft.NewApplier((&policyPortNFTRunner{}).run, fastsandboxnft.Options{SubjectCutover: true, MitmRedirectPort: 18081})
+	s.nft = nft
+	o := subjectTestOwner(t)
+	launch, configs := subjectAddonLauncher(t, o)
+	_, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+	require.NoError(t, err)
+	h := (*configs)[0].SubjectRevisionIPC
+	fault, proxy := startSnapshotFaultForUID(t, h, testUID, outcome, "policy-publication")
+	proxy.TLSAdmission = true
+	client, err := revision.NewSubjectLifecycleClient(proxy.SocketPath, proxy.SessionToken, proxy.ControlGeneration)
+	require.NoError(t, err)
+	readinessDrain(t, s)
+	s.publishSubjectClient(client, proxy)
+	return s, nft, fault
+}
+
+func bindPublicationSubject(t *testing.T, s *fastSandboxPolicyServer, uid, ip string, active bool) {
+	t.Helper()
+	resp := doAction(t, s, bindBody(t, uid, ip, testFenceR, testFenceA, 1, vaultAllowPolicy()))
+	require.Equal(t, 200, resp.Code, resp.Body.String())
+	if active {
+		waitReadiness(t, s, uid, testFenceR, testFenceA)
+	}
+	subj := subject.FromSandboxUID(uid)
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.subjectSnapshotAcknowledgedLocked(subj, s.subjFence[subj])
+	}, 5*time.Second, 5*time.Millisecond)
+}
+
+func checkedPolicyFileRevision(t *testing.T, s *fastSandboxPolicyServer, uid string) int64 {
+	t.Helper()
+	file, err := s.policyFiles.storeFor(subject.FromSandboxUID(uid))
+	require.NoError(t, err)
+	im, err := file.Snapshot()
+	require.NoError(t, err)
+	require.True(t, im.Exists())
+	doc, _, err := policy.DecodePolicyFile(im.Data())
+	require.NoError(t, err)
+	return doc.Revision
+}
+
+func TestFastSandboxCredentialBoundPolicyStagedPublication(t *testing.T) {
+	s, nft, fault := policyPublicationServer(t, "internal_error")
+	bindPublicationSubject(t, s, testUID, testIP, true)
+	otherUID := "other-policy"
+	bindPublicationSubject(t, s, otherUID, "10.0.0.6", true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	body := policyPutDoc(*vaultAllowPolicy(), 1, false, true)
+	req := httptest.NewRequest(http.MethodPut, constants.PolicyRelayPathPrefix+testUID, strings.NewReader(body)).WithContext(ctx)
+	result := make(chan *httptest.ResponseRecorder, 1)
+	go func() { w := httptest.NewRecorder(); s.Handler().ServeHTTP(w, req); result <- w }()
+	select {
+	case <-fault.retryReached:
+	case w := <-result:
+		t.Fatalf("policy write ended before Prepare: %d %s", w.Code, w.Body)
+	case <-time.After(5 * time.Second):
+		t.Fatal("policy did not reach Prepare")
+	}
+	subj := subject.FromSandboxUID(testUID)
+	ip := netip.MustParseAddr(testIP)
+	require.NotNil(t, nft.DNSReplyPermit(subj, ip))
+	rev, _ := mustPolicyRevision(t, doPolicy(t, s, http.MethodGet, testUID, "", ""))
+	require.EqualValues(t, 1, rev)
+	require.EqualValues(t, 1, checkedPolicyFileRevision(t, s, testUID))
+	close(fault.retryRelease)
+	select {
+	case <-fault.reached:
+	case w := <-result:
+		t.Fatalf("policy write ended before Commit readback: %d %s", w.Code, w.Body)
+	case <-time.After(5 * time.Second):
+		t.Fatal("policy did not commit")
+	}
+	require.Nil(t, nft.DNSReplyPermit(subj, ip))
+	require.Equal(t, 503, doPolicy(t, s, http.MethodGet, testUID, "", "").Code)
+	require.Equal(t, 503, doVault(t, s, http.MethodGet, testUID, "", "").Code)
+	require.Equal(t, 503, readinessHook(t, s, testUID, testFenceR, testFenceA).Code)
+	require.EqualValues(t, 1, checkedPolicyFileRevision(t, s, testUID))
+	require.ErrorIs(t, s.applyAlwaysOverlay(nil, nil), errVaultPublicationPending)
+	other := doPolicy(t, s, http.MethodPut, otherUID, body, "")
+	require.Equal(t, 200, other.Code, other.Body.String())
+
+	queued := make(chan int, 1)
+	go func() { queued <- doVault(t, s, http.MethodPost, testUID, vaultCredential(), "").Code }()
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		w := s.subjectDrain.vaultWriters[subj]
+		return w != nil && w.next != nil
+	}, time.Second, time.Millisecond)
+	require.Equal(t, 503, doPolicy(t, s, http.MethodDelete, testUID, "", "").Code)
+	cancel()
+	require.Equal(t, 503, (<-result).Code)
+	close(fault.release)
+	require.Equal(t, 201, <-queued)
+	require.NotNil(t, nft.DNSReplyPermit(subj, ip))
+	require.EqualValues(t, 2, checkedPolicyFileRevision(t, s, testUID))
+	rev, _ = mustPolicyRevision(t, doPolicy(t, s, http.MethodGet, testUID, "", ""))
+	require.EqualValues(t, 2, rev)
+	require.Equal(t, 409, doPolicy(t, s, http.MethodDelete, testUID, "", "").Code)
+	require.Equal(t, 204, doVault(t, s, http.MethodDelete, testUID, "", "").Code)
+	resp := doPolicy(t, s, http.MethodDelete, testUID, "", "")
+	require.Equal(t, 204, resp.Code, resp.Body.String())
+	require.EqualValues(t, 3, checkedPolicyFileRevision(t, s, testUID))
+}
+
+func TestFastSandboxCredentialBoundPolicyPrepareRefusal(t *testing.T) {
+	s, nft, fault := policyPublicationServer(t, "revision_rejected")
+	bindPublicationSubject(t, s, testUID, testIP, true)
+	close(fault.retryRelease)
+	resp := doPolicy(t, s, http.MethodPut, testUID, policyPutDoc(policyAllowAlt(), 1, false, true), "")
+	require.Equal(t, 503, resp.Code, resp.Body.String())
+	require.NotNil(t, nft.DNSReplyPermit(subject.FromSandboxUID(testUID), netip.MustParseAddr(testIP)))
+	require.EqualValues(t, 1, checkedPolicyFileRevision(t, s, testUID))
+	rev, _ := mustPolicyRevision(t, doPolicy(t, s, http.MethodGet, testUID, "", ""))
+	require.EqualValues(t, 1, rev)
+	require.Empty(t, s.subjectLifecycleDegraded())
+}
+
+func TestFastSandboxCredentialBoundPolicyBeforeReady(t *testing.T) {
+	s, nft, fault := policyPublicationServer(t, "internal_error")
+	bindPublicationSubject(t, s, testUID, testIP, false)
+	close(fault.retryRelease)
+	close(fault.release)
+	resp := doPolicy(t, s, http.MethodPut, testUID, policyPutDoc(policyAllowAlt(), 1, false, true), "")
+	require.Equal(t, 200, resp.Code, resp.Body.String())
+	require.Nil(t, nft.DNSReplyPermit(subject.FromSandboxUID(testUID), netip.MustParseAddr(testIP)))
+	waitReadiness(t, s, testUID, testFenceR, testFenceA)
+	require.NotNil(t, nft.DNSReplyPermit(subject.FromSandboxUID(testUID), netip.MustParseAddr(testIP)))
+}
+
+type policyCutoverFault struct {
+	*fastsandboxnft.Applier
+	failBegin atomic.Bool
+	failApply atomic.Bool
+}
+
+func (n *policyCutoverFault) BeginPolicyCutover(ctx context.Context, subj subject.Subject) (*fastsandboxnft.PolicyCutover, error) {
+	gate, err := n.Applier.BeginPolicyCutover(ctx, subj)
+	if err == nil && n.failBegin.Swap(false) {
+		return nil, errors.New("injected lost nft gate receipt")
+	}
+	return gate, err
+}
+
+func (n *policyCutoverFault) ApplyPolicy(ctx context.Context, subj subject.Subject, pol *policy.NetworkPolicy) error {
+	if subj == subject.FromSandboxUID(testUID) && n.failApply.Load() {
+		return errors.New("injected candidate enforcement failure")
+	}
+	return n.Applier.ApplyPolicy(ctx, subj, pol)
+}
+
+func TestFastSandboxCredentialBoundPolicyCutoverFailure(t *testing.T) {
+	for _, afterCommit := range []bool{false, true} {
+		name := "gate-reply-lost"
+		if afterCommit {
+			name = "enforcement-after-commit"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, nft, fault := policyPublicationServer(t, "internal_error")
+			driver := &policyCutoverFault{Applier: nft}
+			s.nft = driver
+			bindPublicationSubject(t, s, testUID, testIP, true)
+			driver.failApply.Store(afterCommit)
+			driver.failBegin.Store(!afterCommit)
+			close(fault.retryRelease)
+			close(fault.release)
+			body := policyPutDoc(policyAllowAlt(), 1, false, true)
+			resp := doPolicy(t, s, http.MethodPut, testUID, body, "")
+			require.Equal(t, 503, resp.Code, resp.Body.String())
+			subj := subject.FromSandboxUID(testUID)
+			ip := netip.MustParseAddr(testIP)
+			require.EqualValues(t, 1, checkedPolicyFileRevision(t, s, testUID))
+			if !afterCommit {
+				require.False(t, driver.failBegin.Load())
+				require.NotNil(t, nft.DNSReplyPermit(subj, ip))
+				require.Empty(t, s.subjectLifecycleDegraded())
+				current, _ := mustPolicyRevision(t, doPolicy(t, s, http.MethodGet, testUID, "", ""))
+				require.EqualValues(t, 1, current)
+				fault.mu.Lock()
+				aborted := false
+				for _, ev := range fault.events {
+					if ev.Revision.PolicyEpoch != 2 {
+						continue
+					}
+					require.NotEqual(t, "/v2/revisions/commit", ev.Path)
+					aborted = aborted || ev.Path == "/v2/revisions/abort"
+				}
+				fault.mu.Unlock()
+				require.True(t, aborted)
+				return
+			}
+			require.Nil(t, nft.DNSReplyPermit(subj, ip))
+			require.Contains(t, s.subjectLifecycleDegraded(), "policy_publication_unconfirmed")
+			require.Equal(t, 503, doPolicy(t, s, http.MethodGet, testUID, "", "").Code)
+			require.Equal(t, 503, doVault(t, s, http.MethodGet, testUID, "", "").Code)
+			readinessReceiver(t, s)
+			require.Equal(t, 503, readinessHook(t, s, testUID, testFenceR, testFenceA).Code)
+			bindPublicationSubject(t, s, "other-policy", "10.0.0.6", true)
+			require.Equal(t, 200, doPolicy(t, s, http.MethodPut, "other-policy", body, "").Code)
+			require.Equal(t, 200, doAction(t, s, removeBody(t, testUID, testFenceR, testFenceA)).Code)
+			require.NotContains(t, s.subjectLifecycleDegraded(), "policy_publication_unconfirmed")
+		})
+	}
+}
+
+func TestFastSandboxCredentialBoundPolicyRetiredAuthority(t *testing.T) {
+	for _, childReplaced := range []bool{true, false} {
+		name := "same-fence-reregistration"
+		if childReplaced {
+			name = "child-replacement"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, nft, fault := policyPublicationServer(t, "internal_error")
+			bindPublicationSubject(t, s, testUID, testIP, true)
+			close(fault.retryRelease)
+			body := policyPutDoc(policyAllowAlt(), 1, false, true)
+			result := make(chan int, 1)
+			go func() { result <- doPolicy(t, s, http.MethodPut, testUID, body, "").Code }()
+			select {
+			case <-fault.reached:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Commit did not reach receiver")
+			}
+			if childReplaced {
+				readinessReceiver(t, s)
+			} else {
+				resp := doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 2, vaultAllowPolicy()))
+				require.Equal(t, 200, resp.Code, resp.Body.String())
+			}
+			require.Equal(t, 503, <-result)
+			close(fault.release)
+			require.Contains(t, s.subjectLifecycleDegraded(), "policy_publication_unconfirmed")
+			require.Nil(t, nft.DNSReplyPermit(subject.FromSandboxUID(testUID), netip.MustParseAddr(testIP)))
+			require.EqualValues(t, 1, checkedPolicyFileRevision(t, s, testUID))
+			require.Equal(t, 503, doPolicy(t, s, http.MethodGet, testUID, "", "").Code)
+			require.Equal(t, 503, readinessHook(t, s, testUID, testFenceR, testFenceA).Code)
+			require.Equal(t, 200, doAction(t, s, removeBody(t, testUID, testFenceR, testFenceA)).Code)
+		})
+	}
+}

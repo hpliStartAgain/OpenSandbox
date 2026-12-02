@@ -106,6 +106,27 @@ func (a *Applier) BeginPolicyCutover(ctx context.Context, s subject.Subject) (*P
 	return inst.gate, nil
 }
 
+// HoldPolicyCutoverForReady preserves deny-first for a registration whose
+// policy is still pending data-plane readiness. Only the lifecycle owner's
+// later ApplyPolicy opens this interval.
+func (a *Applier) HoldPolicyCutoverForReady(gate *PolicyCutover) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if gate == nil {
+		return errors.New("missing policy cutover")
+	}
+	inst, ok := a.subjects[gate.subject]
+	if !ok || inst.gate != gate || !gate.confirmed || inst.pol != nil {
+		return errors.New("deny-first policy cutover changed")
+	}
+	gate.implicit = true
+	// The explicit gate retired the previous DNS epoch. The gate itself
+	// holds new lookups until the real ready hook successfully applies policy.
+	inst.dns = &dnsEpoch{}
+	a.subjects[gate.subject] = inst
+	return nil
+}
+
 // EndPolicyCutover opens a confirmed interval after the owner installs and
 // publishes the intended policy. Established traffic still traverses the
 // subject's current original-destination policy in both directions.

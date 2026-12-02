@@ -929,14 +929,15 @@ func startSnapshotFaultForUID(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfi
 				}
 			}
 		}
-		if isTarget && (failOperation == "readiness" || failOperation == "vault-write" || failOperation == "vault-publication") && event.Path == "/v2/revisions/prepare" && !firstPrepare {
+		policyFault := isTarget && failOperation == "policy-publication" && event.Revision.PolicyEpoch == 2
+		if isTarget && event.Path == "/v2/revisions/prepare" && ((failOperation == "readiness" || failOperation == "vault-write" || failOperation == "vault-publication") && !firstPrepare || policyFault) {
 			fault.retryOnce.Do(func() { close(fault.retryReached) })
 			select {
 			case <-fault.retryRelease:
 			case <-r.Context().Done():
 				return
 			}
-			if failOperation == "vault-write" && outcome != "" {
+			if failOperation == "vault-write" && outcome != "" || policyFault && outcome == "revision_rejected" {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusConflict)
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": outcome})
@@ -959,7 +960,7 @@ func startSnapshotFaultForUID(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfi
 			return
 		}
 		loseCommit := outcome == "" && failOperation != "prepare-timeout" && failOperation != "prepare-disconnect" && failOperation != "vault-write" && failOperation != "vault-publication"
-		if (loseCommit || failOperation == "commit-after" || failOperation == "vault-publication") && isTarget && strings.HasSuffix(r.URL.Path, "/active") {
+		if (loseCommit || failOperation == "commit-after" || failOperation == "vault-publication" || failOperation == "policy-publication") && isTarget && strings.HasSuffix(r.URL.Path, "/active") {
 			select {
 			case <-fault.release:
 			case <-r.Context().Done():
@@ -988,7 +989,7 @@ func startSnapshotFaultForUID(t *testing.T, h *mitmproxy.SubjectRevisionIPCConfi
 				return
 			}
 		}
-		if (failOperation == "commit-after" || failOperation == "vault-publication" && duplicateCommit) && isTarget && strings.HasSuffix(event.Path, "/commit") {
+		if (failOperation == "commit-after" || failOperation == "vault-publication" && duplicateCommit || policyFault) && isTarget && strings.HasSuffix(event.Path, "/commit") {
 			replace := false
 			fault.once.Do(func() { replace = true; close(fault.reached) })
 			if replace {

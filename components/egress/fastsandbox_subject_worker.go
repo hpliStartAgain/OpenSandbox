@@ -58,10 +58,10 @@ type fastSandboxSubjectDrain struct {
 	queue                subjectIntentQueue
 	installOutages       map[revision.SubjectTarget]bool
 	degraded             map[string]bool
-	promotionFailures    map[subject.Subject]bool // authoritative v1 file needs reconciliation
-	unknownVaults        map[subject.Subject]bool // live Vaults invalidated under the current registered fence
-	snapshotFailures     map[subject.Subject]bool // current committed inputs could not produce a replayable snapshot
-	revertPending        map[subject.Subject]bool // failed readiness rollback; retry before the next ACK gate
+	promotionFailures    map[subject.Subject]string // authoritative v1 file needs reconciliation
+	unknownVaults        map[subject.Subject]bool   // live Vaults invalidated under the current registered fence
+	snapshotFailures     map[subject.Subject]bool   // current committed inputs could not produce a replayable snapshot
+	revertPending        map[subject.Subject]bool   // failed readiness rollback; retry before the next ACK gate
 	deadline             time.Duration
 	snapshots            map[subject.Subject]*fastSandboxSubjectSnapshot // immutable latest committed inputs, retained across child restart
 	fences               map[subject.Subject]subject.Fencing             // successful registrations minus actual retirements; observation only
@@ -121,7 +121,7 @@ type fastSandboxSubjectACK struct {
 // change to the legacy rehydrate or relay recovery protocol.
 func (s *fastSandboxPolicyServer) subjectVaultAuthoritativeLocked(subj subject.Subject) bool {
 	entry := s.vaults[subj]
-	return !entry.vaultStateUnknown && entry.degraded == "" && (s.subjectDrain == nil || !s.subjectDrain.promotionFailures[subj])
+	return !entry.vaultStateUnknown && entry.degraded == "" && (s.subjectDrain == nil || s.subjectDrain.promotionFailures[subj] == "")
 }
 
 // Every Vault entry publication passes here under s.mu. Entry authority, not
@@ -244,6 +244,8 @@ func (d *fastSandboxSubjectDrain) signal() {
 // fences mirrors successful registrations and actual Unregister/eviction,
 // independently of best-effort file purges. No registry lock is needed here.
 func (s *fastSandboxPolicyServer) publishSubjectClient(client *revision.SubjectLifecycleClient, handoff mitmproxy.SubjectRevisionIPCConfig) {
+	s.policyPublishEpoch.Lock()
+	defer s.policyPublishEpoch.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.subjectDrain
@@ -284,6 +286,8 @@ func (s *fastSandboxPolicyServer) publishSubjectClient(client *revision.SubjectL
 }
 
 func (s *fastSandboxPolicyServer) detachSubjectClient(client *revision.SubjectLifecycleClient) {
+	s.policyPublishEpoch.Lock()
+	defer s.policyPublishEpoch.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.subjectDrain
@@ -544,8 +548,12 @@ func (s *fastSandboxPolicyServer) subjectLifecycleDegraded() []string {
 		return nil
 	}
 	var reasons []string
-	if len(s.subjectDrain.promotionFailures) > 0 {
-		reasons = append(reasons, "vault_promotion_unconfirmed")
+	publicationReasons := make(map[string]bool)
+	for _, reason := range s.subjectDrain.promotionFailures {
+		if !publicationReasons[reason] {
+			reasons = append(reasons, reason)
+			publicationReasons[reason] = true
+		}
 	}
 	if len(s.subjectDrain.unknownVaults) != 0 {
 		reasons = append(reasons, "vault_state_unknown")
@@ -924,6 +932,7 @@ type fastSandboxSubjectInstaller struct {
 
 type fastSandboxInstallTransport struct {
 	revision.Transport
+	afterPrepare    func(context.Context) error
 	beforeCommit    func() bool
 	prepareRejected bool // a staged writer received a definitive Prepare refusal
 	rejection       *revision.SubjectTransportRejection
@@ -953,6 +962,13 @@ func (t *fastSandboxInstallTransport) Prepare(ctx context.Context, id revision.I
 		// Let the coordinator confirm the exact Abort before allowing another write.
 		t.prepareRejected = true
 		return revision.Identity{}, err
+	}
+	if err == nil && ack == id && t.afterPrepare != nil {
+		if err := t.afterPrepare(ctx); err != nil {
+			// No Commit has been sent. Confirm Abort for this exact prepare.
+			t.prepareRejected = true
+			return revision.Identity{}, err
+		}
 	}
 	return t.localIdentity(ack), t.observe(err)
 }
@@ -1025,6 +1041,9 @@ func subjectInstallReason(installer *fastSandboxSubjectInstaller, err error) str
 // Apply with the same payload and a new decision epoch.
 func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPolicyServer, epoch *fastSandboxSubjectEpoch, intent fastSandboxSubjectIntent, installer *fastSandboxSubjectInstaller) bool {
 	if t := intent.vaultTicket; t != nil {
+		installer.transport.afterPrepare = func(ctx context.Context) error {
+			return s.preparePolicyCutover(ctx, t)
+		}
 		installer.transport.beforeCommit = func() bool {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -1034,7 +1053,11 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 			t.publication.committing = true
 			return true
 		}
-		defer func() { installer.transport.beforeCommit = nil; installer.transport.prepareRejected = false }()
+		defer func() {
+			installer.transport.beforeCommit = nil
+			installer.transport.afterPrepare = nil
+			installer.transport.prepareRejected = false
+		}()
 	}
 	commandCtx, cancel := context.WithTimeout(epoch.ctx, d.deadline)
 	stop := context.AfterFunc(ctx, cancel)
@@ -1058,6 +1081,9 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 		s.mu.Lock()
 		observe := d.observeTransitionLocked(ctx, epoch)
 		acknowledged := false
+		if t := intent.vaultTicket; refused && t != nil && d.ownsVaultWrite(t) && t.publication != nil && t.publication.policy != nil {
+			t.publication.policy.rejected = true
+		}
 		if d.current == epoch {
 			if installed && s.subjectIntentCurrentLocked(intent) && intent.registration == d.registrations[intent.subj] && intent.authorityGeneration == d.authorityGenerations[intent.subj] {
 				// A newer mirror may already exist. Stamp only the acknowledged
@@ -1071,6 +1097,9 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 					ack.emptySnapshot = intent.snapshot
 				}
 				d.acked[intent.subj] = ack
+				if t := intent.vaultTicket; t != nil {
+					t.publication.receipt = ack
+				}
 				d.wakeACKWaitersLocked(intent.subj)
 				acknowledged = true
 			}

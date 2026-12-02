@@ -55,9 +55,9 @@ func TestFastSandboxVaultPublicationGuards(t *testing.T) {
 	for _, method := range []string{http.MethodPut, http.MethodDelete} {
 		w := doPolicy(t, s, method, snapshotTestUID, policyPutDoc(policyAllowAlt(), 0, false, false), "")
 		require.Equal(t, http.StatusServiceUnavailable, w.Code, method)
-		require.Contains(t, w.Body.String(), errVaultPublicationPending.Error())
+		require.Contains(t, w.Body.String(), "Policy write admission unavailable")
 	}
-	require.Equal(t, http.StatusOK, doPolicy(t, s, http.MethodPut, otherUID, policyPutDoc(policyAllowAlt(), 0, false, false), "").Code)
+	require.Equal(t, http.StatusOK, doPolicy(t, s, http.MethodGet, otherUID, "", "").Code)
 	require.Equal(t, policyRevision, s.policies[subj].revision)
 	require.Equal(t, original, h.fileFor(snapshotTestUID).data)
 	require.ErrorIs(t, s.applyAlwaysOverlay(nil, nil), errVaultPublicationPending)

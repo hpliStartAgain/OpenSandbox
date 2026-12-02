@@ -28,6 +28,7 @@ import (
 )
 
 type vaultPublication struct {
+	policy       *registeredPolicyMutation // set for Policy writes sharing this registration's writer
 	store        *credentialvault.Store
 	candidate    *credentialvault.MutationCandidate
 	snapshot     *fastSandboxSubjectSnapshot
@@ -36,7 +37,8 @@ type vaultPublication struct {
 	payload      []byte
 	beforeDigest [sha256.Size]byte
 	beforeExists bool
-	committing   bool // guarded by s.mu, set before the first receiver Commit
+	committing   bool                  // guarded by s.mu, set before the first receiver Commit
+	receipt      fastSandboxSubjectACK // exact installed identity, including the wire decision epoch
 }
 
 type vaultPublicationResult struct {
@@ -55,12 +57,12 @@ func (s *fastSandboxPolicyServer) vaultPublicationLocked(subj subject.Subject) *
 
 func (s *fastSandboxPolicyServer) vaultPublicationBusyLocked(subj subject.Subject) bool {
 	d := s.subjectDrain
-	return d != nil && (d.promotionFailures[subj] || s.vaultPublicationLocked(subj) != nil)
+	return d != nil && (d.promotionFailures[subj] != "" || s.vaultPublicationLocked(subj) != nil)
 }
 
 func (s *fastSandboxPolicyServer) vaultPublicationUnreadableLocked(subj subject.Subject) bool {
 	p := s.vaultPublicationLocked(subj)
-	return p != nil && p.committing || s.subjectDrain != nil && s.subjectDrain.promotionFailures[subj]
+	return p != nil && p.committing || s.subjectDrain != nil && s.subjectDrain.promotionFailures[subj] != ""
 }
 
 func (s *fastSandboxPolicyServer) hasVaultPublicationLocked() bool {
@@ -141,11 +143,27 @@ func (s *fastSandboxPolicyServer) stageVaultPublicationLocked(ctx context.Contex
 			}
 		}
 	}
-	t.publication = p
-	intent := d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: t.subj, fence: fence, target: mustSubjectTarget(t.subj, fence), epoch: t.epoch, snapshot: p.snapshot, registration: t.registration, vaultTicket: t, writeACK: make(chan bool, 1)})
+	intent := d.enqueuePublicationLocked(t, fence, p)
 	result := make(chan vaultPublicationResult, 1)
 	go s.finishVaultPublication(t, p, intent, action, result)
 	return result, 0, nil
+}
+
+// Vault DELETE removes its file. Every Policy mutation writes a record,
+// including the default-deny tombstone.
+func (p *vaultPublication) fileShouldExist() bool {
+	return p.policy != nil || p.candidate.Exists()
+}
+
+func (p *vaultPublication) matchesACK(t *vaultWriteTicket, intent fastSandboxSubjectIntent, ack fastSandboxSubjectACK) bool {
+	return ack == p.receipt && ack.registration == t.registration && ack.authorityGeneration == t.authority &&
+		ack.controlEpoch == t.epoch.handoff.ControlGeneration && ack.fence.Matches(intent.fence) &&
+		ack.digest == p.snapshot.digest && ack.identity.VaultRevision == p.snapshot.vaultRevision && ack.identity.PolicyEpoch == p.snapshot.policyEpoch
+}
+
+func (d *fastSandboxSubjectDrain) enqueuePublicationLocked(t *vaultWriteTicket, fence subject.Fencing, p *vaultPublication) fastSandboxSubjectIntent {
+	t.publication = p
+	return d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: t.subj, fence: fence, target: mustSubjectTarget(t.subj, fence), epoch: t.epoch, snapshot: p.snapshot, registration: t.registration, vaultTicket: t, writeACK: make(chan bool, 1)})
 }
 
 // After an uncertain filesystem operation, reconcile only the two exact images
@@ -159,17 +177,17 @@ func (p *vaultPublication) persist(attempt int) error {
 		if err != nil {
 			return err
 		}
-		if image.Exists() == p.candidate.Exists() && (!image.Exists() || bytes.Equal(image.Data(), p.payload)) {
+		if image.Exists() == p.fileShouldExist() && (!image.Exists() || bytes.Equal(image.Data(), p.payload)) {
 			return restoreVaultFile(p.file, image)
 		}
 		if image.Exists() != p.beforeExists || image.Exists() && sha256.Sum256(image.Data()) != p.beforeDigest {
-			return errors.New("unrecognized Vault file during promotion")
+			return errors.New("unrecognized published file during promotion")
 		}
 	}
 	var state policy.FileMutationState
 	var err error
 	switch {
-	case !p.candidate.Exists():
+	case !p.fileShouldExist():
 		state, err = p.file.Delete()
 	case attempt == 0:
 		state, err = p.staged.Promote()
@@ -177,7 +195,7 @@ func (p *vaultPublication) persist(attempt int) error {
 		state, err = p.file.SaveRaw(p.payload)
 	}
 	if err == nil && state != policy.FileCommitted {
-		return errors.New("Vault file publication did not confirm durability")
+		return errors.New("file publication did not confirm durability")
 	}
 	return err
 }
@@ -206,10 +224,7 @@ func (s *fastSandboxPolicyServer) finishVaultPublication(t *vaultWriteTicket, p 
 			s.policyCommitMu.Unlock()
 			return
 		}
-		ack := d.acked[t.subj]
-		exact := installed && ack.registration == t.registration && ack.authorityGeneration == t.authority &&
-			ack.controlEpoch == t.epoch.handoff.ControlGeneration && ack.fence.Matches(intent.fence) &&
-			ack.digest == p.snapshot.digest && ack.identity.VaultRevision == p.snapshot.vaultRevision && ack.identity.PolicyEpoch == p.snapshot.policyEpoch
+		exact := installed && p.matchesACK(t, intent, d.acked[t.subj])
 		retry := false
 		if exact {
 			err := p.persist(attempt)
@@ -235,10 +250,7 @@ func (s *fastSandboxPolicyServer) finishVaultPublication(t *vaultWriteTicket, p 
 			if !outcome.ok {
 				// A new child must not replay the old memory image during
 				// backoff if rename or unlink may already have succeeded.
-				if d.promotionFailures == nil {
-					d.promotionFailures = make(map[subject.Subject]bool)
-				}
-				d.promotionFailures[t.subj] = true
+				d.markPublicationFailureLocked(t.subj, "vault_promotion_unconfirmed")
 			}
 		}
 		if !retry {
