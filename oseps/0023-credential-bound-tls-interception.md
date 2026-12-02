@@ -212,6 +212,8 @@ Fast Sandbox takes the effective mode from operator-owned Pool/profile configura
 
 ### Effective Mode Verification
 
+The experimental sidecar launcher verifies the runtime privately at bootstrap. Its authenticated Unix IPC readback must identify a live credential-bound receiver and match the committed bootstrap revision, including the digest. A replaced child must confirm its own bootstrap. See [sidecar startup](../docs/architecture/network/egress.md#transparent-tls-interception-l7).
+
 **Current status:** R18 and the response-verification design below apply only if a public mode field is introduced by a later design. They are not prerequisites for the operator-owned Fast Sandbox rollout and do not add SDK behavior or server changes to 1.2.2. The following paragraphs retain the future public-field design for reference.
 
 Keep the existing create route. Add `credentialProxy.interceptionMode` to create and sandbox-get responses as a runtime-confirmed effective value, not a copy of the request. The server obtains it from the egress runtime after mode initialization and readiness; unsupported or unconfirmed runtime configuration must fail creation rather than echo the requested value.
