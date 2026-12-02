@@ -90,6 +90,8 @@ The retirement deadline for in-flight old-revision work is an operator setting: 
 
 ### Enabling and rolling back credential-bound (operators)
 
+Fast Sandbox credential-bound requires Actions v1. For an experimental Actions v2 Pool, set `OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE=all` on the egress container before upgrading it. If v2 is combined with the default or explicit credential-bound setting, egress exits during configuration validation. Keep the Fastlet and egress Actions versions matched. Keep each version's persisted state in its own storage domain.
+
 The switch is read once at egress startup, before profile dispatch or network setup, and every requirement below fails closed — for the new switch and its deprecated alias alike. Enabling the mode means satisfying all of them:
 
 1. The pool runs the fast-sandbox profile with transparent MITM (`OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true`), `OPENSANDBOX_EGRESS_MODE=dns+nft`, and the default interception ports only — `80,443`. An `OPENSANDBOX_EGRESS_MITMPROXY_EXTRA_PORTS` value that adds a port or fails to parse is rejected; unset, empty, and whitespace-only all pass because they yield the default list. Transparent MITM in this profile requires the pool-pinned CA seed mount (`OPENSANDBOX_EGRESS_MITM_CA_SEED_DIR`); the example pools already mount it.

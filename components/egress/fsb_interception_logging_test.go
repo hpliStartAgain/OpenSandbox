@@ -24,6 +24,7 @@ func TestFSBInterceptionStartupLog(t *testing.T) {
 		for _, version := range []struct{ api, label string }{{constants.ActionsAPIVersion, "v1"}, {constants.ActionsAPIVersionV2, "v2"}} {
 			t.Run(tc.name+"/"+version.label, func(t *testing.T) {
 				clearFSBInterceptionEnv(t)
+				t.Setenv(constants.EnvFastSandboxActionsAPIVersion, version.api)
 				if tc.mode != "" {
 					t.Setenv(constants.EnvFSBInterceptionMode, tc.mode)
 				}
@@ -35,6 +36,13 @@ func TestFSBInterceptionStartupLog(t *testing.T) {
 				fsbMitmproxyHome = func() (string, error) { return t.TempDir(), nil }
 				t.Cleanup(func() { fsbMitmproxyHome = old })
 				mode, err := revisionRuntimeStartup(constants.ProfileFastSandbox)
+				require.NoError(t, err)
+				err = validateActionInterceptionPair(version.api, mode)
+				if version.api == constants.ActionsAPIVersionV2 && tc.wantMode == "credential-bound" {
+					require.ErrorContains(t, err, "credential-bound requires Actions v1")
+					require.ErrorContains(t, err, constants.EnvFSBInterceptionMode+"=all")
+					return
+				}
 				require.NoError(t, err)
 				var lines []string
 				logFastSandboxInterception(constants.ProfileFastSandbox, mode, version.api, func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) })

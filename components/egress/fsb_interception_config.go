@@ -94,6 +94,13 @@ var fsbMitmproxyHome = func() (string, error) {
 	return home, err
 }
 
+func validateActionInterceptionPair(version string, mode fastSandboxInterceptionMode) error {
+	if version == constants.ActionsAPIVersionV2 && mode.credentialBound {
+		return fmt.Errorf("Fast Sandbox credential-bound requires Actions v1; Actions v2 requires %s=all", constants.EnvFSBInterceptionMode)
+	}
+	return nil
+}
+
 func validateFastSandboxInterception(mode fastSandboxInterceptionMode) error {
 	if !mode.credentialBound {
 		return nil
