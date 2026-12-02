@@ -60,8 +60,8 @@ type ApiPatchCredentialVaultRequest =
  * sidecar policy API (PATCH merges with first-wins-per-target; DELETE removes
  * by target idempotently), so no client-side read-modify-write is needed. The
  * server-side vault PATCH is equally atomic (composed server-side over the
- * FastPath relay); a 412 means another writer won the revision — re-read and
- * retry with the fresh `expectedRevision`.
+ * FastPath relay). After a revision conflict, read the Vault and reconcile it
+ * with your intended state before writing again.
  */
 export class NetworkPolicyAdapter implements Egress, CredentialVault {
   constructor(

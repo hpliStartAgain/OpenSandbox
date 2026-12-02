@@ -220,9 +220,8 @@ class SandboxSync:
         Sidecar-backed sandboxes write straight to the egress sidecar.
         Template-backed sandboxes route through the lifecycle server, which
         relays vault revisions to the egress-held vault (OSEP-0022): the ack
-        is synchronous and values never appear on any read. A ``412`` patch
-        failure means another writer won the revision — re-read and retry
-        with the fresh ``expected_revision``.
+        is synchronous and values never appear on any read. After a revision conflict, read the
+        Vault and reconcile it with your intended state before writing again.
         """
         return self._egress_service
 

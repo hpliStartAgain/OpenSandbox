@@ -33,8 +33,8 @@ namespace OpenSandbox.Adapters;
 /// by target idempotently), so no client-side read-modify-write is needed. The
 /// server-routed Credential Vault (OSEP-0022) is equally atomic: the server
 /// composes the PATCH over the FastPath relay and the relay response is the
-/// synchronous ack; a 412 means another writer won the revision — re-read and
-/// retry with the fresh <c>ExpectedRevision</c>.
+/// synchronous ack. After a revision conflict, read the Vault and reconcile it
+/// with your intended state before writing again.
 /// </remarks>
 internal sealed class NetworkPolicyAdapter : IEgress, ICredentialVault
 {

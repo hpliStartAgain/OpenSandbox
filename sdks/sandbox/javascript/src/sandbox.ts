@@ -759,8 +759,8 @@ export class Sandbox {
    * Vault through the lifecycle control plane: the server relays vault
    * revisions to the egress-held vault over the FastPath handler relay, so
    * the ack is synchronous and credential values never appear on any read
-   * (OSEP-0022). A 412 patch failure means another writer won the revision —
-   * re-read and retry with the fresh `expectedRevision`.
+   * (OSEP-0022). After a revision conflict, read the Vault and reconcile it
+   * with your intended state before writing again.
    */
   static async createFromTemplate(opts: SandboxCreateFromTemplateOptions): Promise<Sandbox> {
     if (!opts.templateId?.trim()) {
