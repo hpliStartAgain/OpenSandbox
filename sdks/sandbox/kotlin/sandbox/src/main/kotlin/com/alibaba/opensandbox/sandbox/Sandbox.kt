@@ -131,8 +131,8 @@ class Sandbox internal constructor(
      * Template-backed sandboxes route through the lifecycle control plane
      * (OSEP-0022): the server relays vault revisions to the egress-held vault
      * over the FastPath handler relay, so the ack is synchronous and values
-     * never appear on any read. A 412 patch failure means another writer won
-     * the revision — re-read and retry with the fresh `expectedRevision`.
+     * never appear on any read. After a revision conflict, read the Vault and
+     * reconcile it with your intended state before writing again.
      */
     fun credentialVault(): CredentialVault = credentialVaultService
 

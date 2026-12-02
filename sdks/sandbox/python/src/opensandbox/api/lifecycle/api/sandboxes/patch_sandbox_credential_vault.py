@@ -159,8 +159,11 @@ def sync_detailed(
     merge → relay replace) and validated by the egress vault; a rejected
     mutation never leaves a partially applied revision (last-good kept).
     Other backends proxy the sandbox-side egress service, including its plain-text
-    error responses. After a stale revision
-    or lost response, read the Vault again and recompute the mutation.
+    error responses. After a stale revision or lost response, read the Vault again
+    and compare its metadata with the intended state. A recreated Vault can reuse
+    a revision. A sanitized read reveals neither its lineage nor secret values.
+    Resolve any uncertainty using your lifecycle records and credential source
+    before constructing a new mutation for the intended Vault.
 
     Args:
         sandbox_id (str):
@@ -209,8 +212,11 @@ def sync(
     merge → relay replace) and validated by the egress vault; a rejected
     mutation never leaves a partially applied revision (last-good kept).
     Other backends proxy the sandbox-side egress service, including its plain-text
-    error responses. After a stale revision
-    or lost response, read the Vault again and recompute the mutation.
+    error responses. After a stale revision or lost response, read the Vault again
+    and compare its metadata with the intended state. A recreated Vault can reuse
+    a revision. A sanitized read reveals neither its lineage nor secret values.
+    Resolve any uncertainty using your lifecycle records and credential source
+    before constructing a new mutation for the intended Vault.
 
     Args:
         sandbox_id (str):
@@ -254,8 +260,11 @@ async def asyncio_detailed(
     merge → relay replace) and validated by the egress vault; a rejected
     mutation never leaves a partially applied revision (last-good kept).
     Other backends proxy the sandbox-side egress service, including its plain-text
-    error responses. After a stale revision
-    or lost response, read the Vault again and recompute the mutation.
+    error responses. After a stale revision or lost response, read the Vault again
+    and compare its metadata with the intended state. A recreated Vault can reuse
+    a revision. A sanitized read reveals neither its lineage nor secret values.
+    Resolve any uncertainty using your lifecycle records and credential source
+    before constructing a new mutation for the intended Vault.
 
     Args:
         sandbox_id (str):
@@ -302,8 +311,11 @@ async def asyncio(
     merge → relay replace) and validated by the egress vault; a rejected
     mutation never leaves a partially applied revision (last-good kept).
     Other backends proxy the sandbox-side egress service, including its plain-text
-    error responses. After a stale revision
-    or lost response, read the Vault again and recompute the mutation.
+    error responses. After a stale revision or lost response, read the Vault again
+    and compare its metadata with the intended state. A recreated Vault can reuse
+    a revision. A sanitized read reveals neither its lineage nor secret values.
+    Resolve any uncertainty using your lifecycle records and credential source
+    before constructing a new mutation for the intended Vault.
 
     Args:
         sandbox_id (str):

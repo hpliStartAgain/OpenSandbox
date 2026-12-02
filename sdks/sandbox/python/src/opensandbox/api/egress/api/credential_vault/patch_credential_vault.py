@@ -100,6 +100,10 @@ def sync_detailed(
      In credential-bound mode, send the revision from the last Vault read as
     `expectedRevision`. Omission returns 400 and a stale revision returns 412.
     In all mode the guard is optional and a stale revision returns 409.
+    After a lost response, read the Vault and compare its metadata with the
+    intended state. A recreated Vault can reuse a revision. If its identity
+    or secret value is uncertain, consult your lifecycle records and credential
+    source before constructing a new mutation.
 
     Args:
         body (CredentialVaultMutationRequest):
@@ -133,6 +137,10 @@ def sync(
      In credential-bound mode, send the revision from the last Vault read as
     `expectedRevision`. Omission returns 400 and a stale revision returns 412.
     In all mode the guard is optional and a stale revision returns 409.
+    After a lost response, read the Vault and compare its metadata with the
+    intended state. A recreated Vault can reuse a revision. If its identity
+    or secret value is uncertain, consult your lifecycle records and credential
+    source before constructing a new mutation.
 
     Args:
         body (CredentialVaultMutationRequest):
@@ -161,6 +169,10 @@ async def asyncio_detailed(
      In credential-bound mode, send the revision from the last Vault read as
     `expectedRevision`. Omission returns 400 and a stale revision returns 412.
     In all mode the guard is optional and a stale revision returns 409.
+    After a lost response, read the Vault and compare its metadata with the
+    intended state. A recreated Vault can reuse a revision. If its identity
+    or secret value is uncertain, consult your lifecycle records and credential
+    source before constructing a new mutation.
 
     Args:
         body (CredentialVaultMutationRequest):
@@ -192,6 +204,10 @@ async def asyncio(
      In credential-bound mode, send the revision from the last Vault read as
     `expectedRevision`. Omission returns 400 and a stale revision returns 412.
     In all mode the guard is optional and a stale revision returns 409.
+    After a lost response, read the Vault and compare its metadata with the
+    intended state. A recreated Vault can reuse a revision. If its identity
+    or secret value is uncertain, consult your lifecycle records and credential
+    source before constructing a new mutation.
 
     Args:
         body (CredentialVaultMutationRequest):

@@ -44,8 +44,8 @@ import org.slf4j.LoggerFactory
  * egress policy is managed through the lifecycle control plane, and the
  * credential vault is egress-held behind the server (OSEP-0022): the server
  * relays vault revisions over the FastPath handler relay and the relay
- * response is the synchronous ack. A 412 patch failure means another writer
- * won the revision — re-read and retry with the fresh `expectedRevision`.
+ * response is the synchronous ack. After a revision conflict, read the Vault
+ * and reconcile it with your intended state before writing again.
  */
 internal class NetworkPolicyAdapter(
     private val httpClientProvider: HttpClientProvider,
