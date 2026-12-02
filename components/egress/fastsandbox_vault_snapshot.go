@@ -331,7 +331,7 @@ func (s *fastSandboxPolicyServer) applyVaultImport(ctx context.Context, env *act
 		return http.StatusBadRequest, fmt.Errorf("vault bundle source %q must not live under a per-subject state directory", source)
 	}
 
-	registration, status, err := s.captureVaultImport(subj, fence)
+	registration, status, err := s.captureSubjectImport(subj, fence)
 	if err != nil {
 		return status, err
 	}
@@ -483,7 +483,7 @@ func (s *fastSandboxPolicyServer) applyVaultImport(ctx context.Context, env *act
 
 // Unregistered imports land for later SET_BINDING. A registered import owns
 // its exact proxy incarnation before opening the driver-provided bundle.
-func (s *fastSandboxPolicyServer) captureVaultImport(subj subject.Subject, fence subject.Fencing) (*vaultWriteTicket, int, error) {
+func (s *fastSandboxPolicyServer) captureSubjectImport(subj subject.Subject, fence subject.Fencing) (*vaultWriteTicket, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.subjectDrain
@@ -491,13 +491,13 @@ func (s *fastSandboxPolicyServer) captureVaultImport(subj subject.Subject, fence
 		return nil, 0, nil
 	}
 	if !s.fenceMatchesLocked(subj, fence) {
-		return nil, http.StatusConflict, errors.New("stale Vault import")
+		return nil, http.StatusConflict, errors.New("stale snapshot import")
 	}
 	if err := s.checkSnapshotMutationLocked(subj); err != nil {
 		return nil, http.StatusServiceUnavailable, err
 	}
 	if d.current == nil || d.current.ctx.Err() != nil || s.subjectRebindingLocked(subj) {
-		return nil, http.StatusServiceUnavailable, errors.New("Vault import admission unavailable")
+		return nil, http.StatusServiceUnavailable, errors.New("snapshot import admission unavailable")
 	}
 	return &vaultWriteTicket{
 		subj: subj, epoch: d.current, registration: d.registrations[subj], authority: d.authorityGenerations[subj],

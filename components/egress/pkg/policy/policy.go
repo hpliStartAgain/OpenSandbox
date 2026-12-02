@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -199,6 +200,38 @@ func normalizePolicy(p *NetworkPolicy) error {
 		}
 	}
 	return nil
+}
+
+// SameUserPolicy compares two parsed public policies in first-match rule
+// order. Equivalent host, network and port spellings identify the same rule.
+func (p *NetworkPolicy) SameUserPolicy(other *NetworkPolicy) bool {
+	if p == nil || other == nil {
+		return p == other
+	}
+	if p.DefaultAction != other.DefaultAction {
+		return false
+	}
+	return slices.EqualFunc(p.Egress, other.Egress, func(a, b EgressRule) bool {
+		if a.Action != b.Action || a.targetKind != b.targetKind || !slices.Equal(a.PortRanges, b.PortRanges) {
+			return false
+		}
+		if !slices.Equal(a.Ports, b.Ports) {
+			x, y := slices.Clone(a.Ports), slices.Clone(b.Ports)
+			slices.Sort(x)
+			slices.Sort(y)
+			if !slices.Equal(x, y) {
+				return false
+			}
+		}
+		switch a.targetKind {
+		case targetIP:
+			return a.ip == b.ip
+		case targetCIDR:
+			return a.prefix.Masked() == b.prefix.Masked()
+		default:
+			return normalizeDomainPattern(a.Target) == normalizeDomainPattern(b.Target)
+		}
+	})
 }
 
 // maxPortsPerRule bounds one rule's inline nft dport set size.

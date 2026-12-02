@@ -15,7 +15,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -41,6 +40,7 @@ type registeredPolicyMutation struct {
 	vault           *credentialvault.PolicySnapshot
 	previous        fastSandboxSubjectACK
 	active          bool
+	unseal          bool
 	enforcement     subjectPolicyCutover
 	gate            *fastsandboxnft.PolicyCutover
 	gateAttempted   bool
@@ -52,9 +52,25 @@ func (s *fastSandboxPolicyServer) policyPublicationUnreadableLocked(subj subject
 	return p != nil && p.policy != nil && p.committing || s.subjectDrain != nil && s.subjectDrain.promotionFailures[subj] != ""
 }
 
+type stagedPolicyWrite struct {
+	result <-chan bool
+	raw    json.RawMessage
+}
+
+func (p *stagedPolicyWrite) confirmed(ctx context.Context) bool {
+	wait, cancel := context.WithTimeout(ctx, subjectLifecycleDeadline)
+	defer cancel()
+	select {
+	case installed := <-p.result:
+		return installed
+	case <-wait.Done():
+		return false
+	}
+}
+
 // The caller holds policyCommitMu. Filesystem staging and candidate
 // serialization do not need the server-wide state mutex.
-func (s *fastSandboxPolicyServer) stagePolicyPublication(r *http.Request, t *vaultWriteTicket, fence subject.Fencing, user *policy.NetworkPolicy, newRev int64, created bool) (func(http.ResponseWriter), int, error) {
+func (s *fastSandboxPolicyServer) stagePolicyPublication(t *vaultWriteTicket, fence subject.Fencing, user *policy.NetworkPolicy, newRev int64, unseal bool) (*stagedPolicyWrite, int, error) {
 	if newRev <= 0 {
 		return nil, http.StatusServiceUnavailable, errors.New("policy revision exhausted")
 	}
@@ -66,7 +82,7 @@ func (s *fastSandboxPolicyServer) stagePolicyPublication(r *http.Request, t *vau
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, errors.New("policy registration unavailable")
 	}
-	m := &registeredPolicyMutation{user: user, effective: s.reg.EffectiveOf(user), active: state == subject.StateActive, enforcement: enforcement}
+	m := &registeredPolicyMutation{user: user, effective: s.reg.EffectiveOf(user), active: state == subject.StateActive, enforcement: enforcement, unseal: unseal}
 	s.mu.Lock()
 	d := s.subjectDrain
 	if !d.ownsVaultWrite(t) || !s.subjectSnapshotAcknowledgedLocked(t.subj, fence) {
@@ -75,6 +91,10 @@ func (s *fastSandboxPolicyServer) stagePolicyPublication(r *http.Request, t *vau
 	}
 	m.previous = d.acked[t.subj]
 	oldPolicy := s.pendingPolicies[t.subj]
+	var oldRevision int64
+	if entry := s.policies[t.subj]; entry != nil {
+		oldRevision = entry.revision
+	}
 	store := s.vaultForLocked(t.subj, fence)
 	s.mu.Unlock()
 	if store == nil {
@@ -101,30 +121,14 @@ func (s *fastSandboxPolicyServer) stagePolicyPublication(r *http.Request, t *vau
 	if err != nil {
 		return nil, http.StatusInternalServerError, errors.New("policy encoding failed")
 	}
-	p.file, err = s.policyFiles.storeFor(t.subj)
+	var before *policy.PolicyFileSnapshot
+	p.file, before, err = s.publishedPolicyFile(t.subj, fence, oldRevision, oldPolicy)
 	if err != nil {
-		return nil, http.StatusServiceUnavailable, errors.New("published policy file unavailable")
-	}
-	before, err := p.file.Snapshot()
-	if err != nil {
-		return nil, http.StatusServiceUnavailable, errors.New("published policy file unavailable")
+		return nil, http.StatusServiceUnavailable, err
 	}
 	p.beforeExists = before.Exists()
 	if p.beforeExists {
-		data := before.Data()
-		beforeRecord, body, err := policy.DecodePolicyFile(data)
-		if err != nil || beforeRecord.Revision != newRev-1 || beforeRecord.Incarnation != fence.RuntimeInstanceID || beforeRecord.AttachmentID != fence.AttachmentID {
-			return nil, http.StatusServiceUnavailable, errors.New("published policy file does not match its registration and revision")
-		}
-		previous, err := policy.ParsePolicy(string(body))
-		want, marshalErr := json.Marshal(oldPolicy)
-		got, encodeErr := json.Marshal(previous)
-		if err != nil || marshalErr != nil || encodeErr != nil || !bytes.Equal(got, want) {
-			return nil, http.StatusServiceUnavailable, errors.New("published policy file differs from memory")
-		}
-		p.beforeDigest = sha256.Sum256(data)
-	} else if !created {
-		return nil, http.StatusServiceUnavailable, errors.New("published policy file is missing")
+		p.beforeDigest = sha256.Sum256(before.Data())
 	}
 	stage, ok := p.file.(interface {
 		StageRaw([]byte) (policy.StagedFile, error)
@@ -146,23 +150,32 @@ func (s *fastSandboxPolicyServer) stagePolicyPublication(r *http.Request, t *vau
 	s.mu.Unlock()
 	result := make(chan bool, 1)
 	go s.finishPolicyPublication(t, p, intent, result)
-	return func(w http.ResponseWriter) {
-		ctx, cancel := context.WithTimeout(r.Context(), subjectLifecycleDeadline)
-		defer cancel()
-		select {
-		case success := <-result:
-			if success {
-				if r.Method == http.MethodDelete {
-					w.WriteHeader(http.StatusNoContent)
-				} else {
-					writeJSON(w, putResponseStatus(created), policyRelayDocument{Revision: newRev, Policy: raw})
-				}
-				return
-			}
-		case <-ctx.Done():
+	return &stagedPolicyWrite{result: result, raw: raw}, 0, nil
+}
+
+func (s *fastSandboxPolicyServer) publishedPolicyFile(subj subject.Subject, fence subject.Fencing, revision int64, user *policy.NetworkPolicy) (vaultFileStore, *policy.PolicyFileSnapshot, error) {
+	file, err := s.policyFiles.storeFor(subj)
+	if err != nil {
+		return nil, nil, errors.New("published policy file unavailable")
+	}
+	before, err := file.Snapshot()
+	if err != nil {
+		return nil, nil, errors.New("published policy file unavailable")
+	}
+	if before.Exists() {
+		data := before.Data()
+		beforeRecord, body, err := policy.DecodePolicyFile(data)
+		if err != nil || beforeRecord.Revision != revision || beforeRecord.Incarnation != fence.RuntimeInstanceID || beforeRecord.AttachmentID != fence.AttachmentID {
+			return nil, nil, errors.New("published policy file does not match its registration and revision")
 		}
-		http.Error(w, "Policy publication not confirmed", http.StatusServiceUnavailable)
-	}, 0, nil
+		previous, err := policy.ParsePolicy(string(body))
+		if err != nil || !user.SameUserPolicy(previous) {
+			return nil, nil, errors.New("published policy file differs from memory")
+		}
+	} else if revision != 0 {
+		return nil, nil, errors.New("published policy file is missing")
+	}
+	return file, before, nil
 }
 
 // Called after the exact Prepare response and before the coordinator may send
@@ -320,6 +333,11 @@ func (s *fastSandboxPolicyServer) publishInstalledPolicy(ctx context.Context, t 
 	}
 	if err := p.persist(attempt); err != nil {
 		return err
+	}
+	if m.unseal {
+		if err := s.policyFiles.unsealPublished(t.subj); err != nil {
+			return err
+		}
 	}
 	if m.active {
 		if err := s.reg.ApplyPolicy(t.subj, m.user); err != nil {

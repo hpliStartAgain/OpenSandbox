@@ -168,6 +168,20 @@ func (p *policyPersistence) unseal(subj subject.Subject) error {
 	return nil
 }
 
+// Unseal only after the import owner has proved its authoritative input.
+// Restore also syncs the directory when an earlier unlink was unconfirmed.
+func (p *policyPersistence) unsealPublished(subj subject.Subject) error {
+	path, err := p.markerFor(subj)
+	if err != nil {
+		return err
+	}
+	file, err := p.newFile(path)
+	if err != nil {
+		return err
+	}
+	return restoreVaultFile(file, policy.NewFileSnapshot(path, nil, false))
+}
+
 // isSealed reports whether the durable seal marker exists.
 func (p *policyPersistence) isSealed(subj subject.Subject) bool {
 	path, err := p.markerFor(subj)

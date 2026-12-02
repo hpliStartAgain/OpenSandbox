@@ -459,7 +459,7 @@ func TestFastSandboxCredentialBoundVaultImportPublication(t *testing.T) {
 			require.EqualValues(t, 7, checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA).VaultRevision)
 			require.Equal(t, 200, doVault(t, s, http.MethodGet, testUID, "", "").Code)
 			fence := s.subjFence[subj]
-			old, _, err := s.captureVaultImport(subj, fence)
+			old, _, err := s.captureSubjectImport(subj, fence)
 			require.NoError(t, err)
 			s.mu.Lock()
 			s.recordSubjectIntentLocked(subj, fence, false)

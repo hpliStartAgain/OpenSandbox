@@ -333,3 +333,31 @@ func TestEvaluate_TrailingDotKeepsFirstMatchPriority(t *testing.T) {
 	require.Equal(t, ActionDeny, plainFirst.Evaluate("api.example.com"))
 	require.Equal(t, ActionDeny, plainFirst.Evaluate("api.example.com."))
 }
+
+func TestSameUserPolicyImportIdentity(t *testing.T) {
+	parse := func(raw string) *NetworkPolicy {
+		t.Helper()
+		p, err := ParsePolicy(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	base := parse(`{"egress":[{"action":"allow","target":"EXAMPLE.org."},{"action":"deny","target":"192.0.2.3/24","ports":[8080,80]}]}`)
+	for _, tc := range []struct {
+		name  string
+		equal bool
+		rules string
+	}{
+		{"normalized", true, `{"action":"allow","target":"example.org"},{"action":"deny","target":"192.0.2.0/24","ports":[80,8080]}`},
+		{"different precedence", false, `{"action":"deny","target":"192.0.2.0/24","ports":[80,8080]},{"action":"allow","target":"example.org"}`},
+		{"different ports", false, `{"action":"allow","target":"example.org"},{"action":"deny","target":"192.0.2.0/24","ports":[80]}`},
+		{"different prefix", false, `{"action":"allow","target":"example.org"},{"action":"deny","target":"192.0.2.0/25","ports":[80,8080]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := base.SameUserPolicy(parse(`{"defaultAction":"deny","egress":[` + tc.rules + `]}`)); got != tc.equal {
+				t.Fatalf("SameUserPolicy=%v, want %v", got, tc.equal)
+			}
+		})
+	}
+}
