@@ -387,18 +387,24 @@ type AllocationSummary struct {
 	State   AllocationState `json:"state"`
 }
 
+// CredentialProxyStatus describes the runtime's confirmed interception mode.
+type CredentialProxyStatus struct {
+	InterceptionMode string `json:"interceptionMode"`
+}
+
 type SandboxInfo struct {
-	ID         string             `json:"id"`
-	Image      *ImageSpec         `json:"image,omitempty"`
-	SnapshotID string             `json:"snapshotId,omitempty"`
-	Status     SandboxStatus      `json:"status"`
-	Metadata   map[string]string  `json:"metadata,omitempty"`
-	Extensions map[string]string  `json:"extensions,omitempty"`
-	Entrypoint []string           `json:"entrypoint"`
-	ExpiresAt  *time.Time         `json:"expiresAt,omitempty"`
-	CreatedAt  time.Time          `json:"createdAt"`
-	Platform   *PlatformSpec      `json:"platform,omitempty"`
-	Allocation *AllocationSummary `json:"allocation,omitempty"`
+	CredentialProxy *CredentialProxyStatus `json:"credentialProxy,omitempty"`
+	ID              string                 `json:"id"`
+	Image           *ImageSpec             `json:"image,omitempty"`
+	SnapshotID      string                 `json:"snapshotId,omitempty"`
+	Status          SandboxStatus          `json:"status"`
+	Metadata        map[string]string      `json:"metadata,omitempty"`
+	Extensions      map[string]string      `json:"extensions,omitempty"`
+	Entrypoint      []string               `json:"entrypoint"`
+	ExpiresAt       *time.Time             `json:"expiresAt,omitempty"`
+	CreatedAt       time.Time              `json:"createdAt"`
+	Platform        *PlatformSpec          `json:"platform,omitempty"`
+	Allocation      *AllocationSummary     `json:"allocation,omitempty"`
 }
 
 type SnapshotState string

@@ -7,6 +7,10 @@ description: Secure credential injection for sandbox outbound requests without e
 
 Credential Vault is OpenSandbox's outbound credential broker for sandboxed agents and developer tools. Real credentials are written to the egress sidecar by the host-side SDK, while the sandbox process only receives fake or empty credential values. When tools such as Claude Code, Git, curl, package managers, or model API clients make allowed outbound HTTPS requests, the sidecar matches the request against Credential Vault bindings and injects the required authentication headers on the way out. This lets existing tools keep their normal workflows while keeping real secrets out of the sandbox environment, command line, filesystem, and logs, reducing credential exfiltration risk from prompt injection or untrusted code.
 
+## Reading the effective interception mode
+
+A sandbox detail request (`GET /v1/sandboxes/{sandboxId}`) can return `"credentialProxy": {"interceptionMode":"credential-bound"}` when a running Docker or Kubernetes sidecar confirms its effective mode. The lifecycle server checks a fresh authenticated response from that sandbox's sidecar. Mode selection stays with the operator. An older server, an older sidecar, a sandbox created before readback credentials were provisioned, or an unavailable runtime can omit the whole field. Treat omission as unknown. List and create responses do not perform this check.
+
 ## Requirements
 
 - `opensandbox-server` >= 0.2.0

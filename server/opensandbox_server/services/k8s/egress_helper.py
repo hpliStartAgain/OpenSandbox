@@ -44,6 +44,7 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_RUNTIME_MOUNT_PATH,
     OPENSANDBOX_RUNTIME_VOLUME_NAME,
 )
+from opensandbox_server.services.interception_mode import MODE_KEY_ENV, new_mode_readback_key
 from opensandbox_server.services.helpers import upstream_proxy_egress_env
 from opensandbox_server.services.k8s.workload_provider import EgressWorkloadSettings
 
@@ -215,6 +216,31 @@ def validate_forward_mode_pod_spec(pod_spec: Dict[str, Any]) -> None:
                     f"Container '{name}' cannot mount egress-internal volume "
                     f"'{mount.get('name')}' when egress.mode = \"forward\""
                 )
+
+
+def mode_readback_container(spec: dict) -> Optional[dict]:
+    """Readback requires isolated processes and an unambiguous sidecar."""
+    if (
+        spec.get("shareProcessNamespace")
+        or spec.get("hostPID")
+        or spec.get("automountServiceAccountToken") is not False
+    ):
+        return None
+    sidecars = [
+        container for container in spec.get("containers") or []
+        if isinstance(container, dict) and container.get("name") == "egress"
+    ]
+    return sidecars[0] if len(sidecars) == 1 else None
+
+
+def provision_mode_readback(pod_spec: dict, settings: Optional[EgressWorkloadSettings]) -> None:
+    if settings is None or not settings.credential_proxy_enabled:
+        return
+    sidecar = mode_readback_container(pod_spec)
+    if sidecar is not None:
+        env = sidecar.get("env") or []
+        sidecar["env"] = [item for item in env if item.get("name") != MODE_KEY_ENV]
+        sidecar["env"].append({"name": MODE_KEY_ENV, "value": new_mode_readback_key()})
 
 
 def apply_egress_to_spec(

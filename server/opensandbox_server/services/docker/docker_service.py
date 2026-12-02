@@ -51,6 +51,7 @@ from opensandbox_server.api.schema import (
     PlatformSpec,
 )
 from opensandbox_server.config import AppConfig, get_config
+from opensandbox_server.services.interception_mode import MODE_KEY_ENV, ModeReadbackTarget
 from opensandbox_server.services.docker.docker_diagnostics import (
     DockerDiagnosticsMixin,
     _container_lifecycle_state,
@@ -1118,6 +1119,47 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
     def get_sandbox(self, sandbox_id: str) -> Sandbox:
         container = self._get_container_by_sandbox_id(sandbox_id)
         return self._container_to_sandbox(container, sandbox_id)
+
+    def get_sandbox_detail(self, sandbox_id: str) -> tuple[Sandbox, ModeReadbackTarget | None]:
+        container = self._get_container_by_sandbox_id(sandbox_id)
+        sandbox = self._container_to_sandbox(container, sandbox_id)
+        config = container.attrs.get("HostConfig") or {}
+        network = config.get("NetworkMode") or ""
+        if (
+            sandbox.status.state != "Running"
+            or config.get("PidMode") not in (None, "", "private")
+            or not network.startswith("container:")
+        ):
+            return sandbox, None
+        try:
+            sidecar = self.docker_client.containers.get(network.removeprefix("container:"))
+        except DockerException:
+            return sandbox, None
+        attributes = sidecar.attrs
+        sidecar_config = attributes.get("Config") or {}
+        state = attributes.get("State") or {}
+        if (
+            (sidecar_config.get("Labels") or {}).get(EGRESS_SIDECAR_LABEL) != sandbox_id
+            or not state.get("Running")
+            or state.get("Paused")
+        ):
+            return sandbox, None
+        prefix = MODE_KEY_ENV + "="
+        values = [
+            entry.removeprefix(prefix)
+            for entry in sidecar_config.get("Env") or []
+            if entry.startswith(prefix)
+        ]
+        bindings = ((attributes.get("NetworkSettings") or {}).get("Ports") or {}).get("18080/tcp") or []
+        if len(values) != 1 or not bindings:
+            return sandbox, None
+        port = self._parse_host_port_label(bindings[0].get("HostPort"), "egress management")
+        if port is None:
+            return sandbox, None
+        host = self._resolve_proxy_host()
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return sandbox, ModeReadbackTarget(f"{host}:{port}", values[0])
 
     def _raise_if_lifecycle_race(
         self, sandbox_id: str, exc: DockerException, operation: str,

@@ -38,7 +38,7 @@ test("getSandbox and listSandboxes expose a confirmed Pool allocation", async ()
     async GET(path) {
       if (path === "/sandboxes/{sandboxId}") {
         return {
-          data: sandbox({ allocation }),
+          data: sandbox({ allocation, credentialProxy: { interceptionMode: "credential-bound" } }),
           response: new Response(null, { status: 200 }),
         };
       }
@@ -63,6 +63,8 @@ test("getSandbox and listSandboxes expose a confirmed Pool allocation", async ()
   const result = await adapter.getSandbox("sandbox-1");
   const listed = await adapter.listSandboxes();
 
+  assert.deepEqual(result.credentialProxy, { interceptionMode: "credential-bound" });
+  assert.equal(listed.items[0].credentialProxy, undefined);
   assert.deepEqual(result.allocation, allocation);
   assert.deepEqual(listed.items[0].allocation, allocation);
 });

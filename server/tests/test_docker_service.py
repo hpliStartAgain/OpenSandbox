@@ -1376,6 +1376,9 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
     assert sidecar_kwargs["host_config"]["binds"] == [expected_runtime_bind]
 
     forwarded_env = main_kwargs["environment"]
+    readback_key = "OPENSANDBOX_EGRESS_MODE_READBACK_KEY="
+    assert len([value for value in sidecar_kwargs["environment"] if value.startswith(readback_key)]) == 1
+    assert not any(value.startswith(readback_key) for value in forwarded_env)
     assert "SSL_CERT_FILE=/custom.pem" in forwarded_env
     assert f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true" in forwarded_env
     assert expected_runtime_bind in main_kwargs["host_config"]["binds"]

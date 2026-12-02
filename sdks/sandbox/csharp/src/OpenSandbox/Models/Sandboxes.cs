@@ -871,6 +871,15 @@ public class AllocationSummary
 }
 
 /// <summary>
+/// Effective Credential Proxy mode confirmed by the runtime.
+/// </summary>
+public class CredentialProxyStatus
+{
+    [JsonPropertyName("interceptionMode")]
+    public required string InterceptionMode { get; init; }
+}
+
+/// <summary>
 /// Information about a sandbox.
 /// </summary>
 public class SandboxInfo
@@ -928,6 +937,10 @@ public class SandboxInfo
     /// </summary>
     [JsonPropertyName("allocation")]
     public AllocationSummary? Allocation { get; set; }
+
+    /// <summary>Gets the effective mode confirmed during sandbox detail lookup.</summary>
+    [JsonPropertyName("credentialProxy")]
+    public CredentialProxyStatus? CredentialProxy { get; init; }
 
     /// <summary>
     /// Gets or sets the sandbox creation time.

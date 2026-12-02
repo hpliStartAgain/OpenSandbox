@@ -47,6 +47,7 @@ from .credential_match_schemes_item import CredentialMatchSchemesItem
 from .credential_metadata import CredentialMetadata
 from .credential_mutation_set import CredentialMutationSet
 from .credential_proxy_config import CredentialProxyConfig
+from .credential_proxy_status import CredentialProxyStatus
 from .credential_source import CredentialSource
 from .credential_source_type import CredentialSourceType
 from .credential_substitution import CredentialSubstitution
@@ -138,6 +139,7 @@ __all__ = (
     "CredentialMetadata",
     "CredentialMutationSet",
     "CredentialProxyConfig",
+    "CredentialProxyStatus",
     "CredentialSource",
     "CredentialSourceType",
     "CredentialSubstitution",

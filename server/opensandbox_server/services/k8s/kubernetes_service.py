@@ -15,6 +15,7 @@
 """Kubernetes-based implementation of SandboxService."""
 
 import asyncio
+import ipaddress
 import logging
 import math
 import time
@@ -51,6 +52,8 @@ from opensandbox_server.services.constants import (
     SANDBOX_TENANT_LABEL,
     SandboxErrorCodes,
 )
+from opensandbox_server.services.interception_mode import MODE_KEY_ENV, ModeReadbackTarget
+from opensandbox_server.services.k8s.egress_helper import mode_readback_container
 from opensandbox_server.services.endpoint_auth import generate_egress_token, generate_secure_access_token
 from opensandbox_server.services.execd_auth import ExecdTokenManager
 from opensandbox_server.services.extension_service import ExtensionService
@@ -1356,6 +1359,12 @@ class KubernetesSandboxService(
                     await asyncio.to_thread(self._cleanup_managed_pvcs, sandbox_id)
 
     def get_sandbox(self, sandbox_id: str) -> Sandbox:
+        return self._read_sandbox(sandbox_id, include_mode=False)[0]
+
+    def get_sandbox_detail(self, sandbox_id: str) -> tuple[Sandbox, ModeReadbackTarget | None]:
+        return self._read_sandbox(sandbox_id, include_mode=True)
+
+    def _read_sandbox(self, sandbox_id: str, *, include_mode: bool) -> tuple[Sandbox, ModeReadbackTarget | None]:
         try:
             ns = self._resolve_namespace_for_lookup(sandbox_id)
             workload = _get_owned_workload_or_404(
@@ -1363,7 +1372,37 @@ class KubernetesSandboxService(
                 ns,
                 sandbox_id,
             )
-            return _build_sandbox_from_workload(workload, self.workload_provider)
+            sandbox = _build_sandbox_from_workload(workload, self.workload_provider)
+            if not include_mode or sandbox.status.state != "Running" or not isinstance(workload, dict):
+                return sandbox, None
+            spec = workload.get("spec") or {}
+            if spec.get("poolRef") or spec.get("shardPatches"):
+                return sandbox, None
+            template = spec.get("template") or spec.get("podTemplate") or {}
+            sidecar = mode_readback_container(template.get("spec") or {})
+            if sidecar is None:
+                return sandbox, None
+            keys = [
+                entry.get("value") for entry in sidecar.get("env") or []
+                if isinstance(entry, dict) and entry.get("name") == MODE_KEY_ENV
+            ]
+            if len(keys) != 1 or not isinstance(keys[0], str):
+                return sandbox, None
+            try:
+                endpoint = self.workload_provider.get_internal_endpoint(workload, 18080, sandbox_id)
+            except (ApiException, HTTPException, TypeError, ValueError):
+                return sandbox, None
+            if not endpoint:
+                return sandbox, None
+            host, _, port = endpoint.endpoint.rpartition(":")
+            if port != "18080":
+                return sandbox, None
+            try:
+                ip = ipaddress.ip_address(host.removeprefix("[").removesuffix("]"))
+            except ValueError:
+                return sandbox, None
+            address = f"[{ip}]:18080" if ip.version == 6 else f"{ip}:18080"
+            return sandbox, ModeReadbackTarget(address, keys[0])
 
         except HTTPException:
             raise

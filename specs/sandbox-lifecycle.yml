@@ -1906,6 +1906,9 @@ components:
             type: string
           description: Opaque extension data restored from provider-specific storage
 
+        credentialProxy:
+          $ref: '#/components/schemas/CredentialProxyStatus'
+
         allocation:
           $ref: '#/components/schemas/AllocationSummary'
           description: |
@@ -2706,6 +2709,18 @@ components:
           items:
             $ref: '#/components/schemas/NetworkRule'
       additionalProperties: false
+
+    CredentialProxyStatus:
+      type: object
+      readOnly: true
+      description: Confirmed effective state returned by getSandbox when the runtime supplies current evidence. Absence means unknown.
+      required:
+        - interceptionMode
+      properties:
+        interceptionMode:
+          type: string
+          readOnly: true
+          description: Effective interception mode reported by the live sidecar. Currently only credential-bound is confirmed.
 
     CredentialProxyConfig:
       type: object
