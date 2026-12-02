@@ -506,7 +506,7 @@ The `opensandbox/egress` meter exports the following instruments. Names and sema
 | Metric | Instrument / unit | Attributes beyond shared attributes | Actual observation |
 |---|---|---|---|
 | `egress.mitm.tls.connections_total` | Counter | `mode=credential-bound`, `decision`, `reason` | Final ClientHello admission decisions: `decrypt`, `passthrough`, or `deny`; not successful handshakes, HTTP requests, or unique transport lifetimes |
-| `egress.mitm.tls.active_connections` | Gauge / `{connection}` | `profile=fast-sandbox`, `state=active\|draining` | Sampled decrypted connections, including draining transports retained after subject teardown. |
+| `egress.mitm.tls.active_connections` | Gauge / `{connection}` | `profile=fast-sandbox`, `state=active\|draining` | Occupied TLS admission slots sampled about every five seconds. The states sum to shared process occupancy. Their split is approximate during churn. Child exit resets both states to zero. |
 | `egress.mitm.tls.registry.occupancy` | Histogram / `{slot}` | `profile=fast-sandbox`, `scope=process\|subject` | Occupied decrypted-connection slots at admission/release observations; subject observations are pooled samples, not an aggregate gauge |
 | `egress.mitm.tls.registry.configured_budget` | Histogram / `{slot}` | `profile=fast-sandbox`, `scope=process\|subject` | Configured limit at each corresponding observation; per-subject capacity is not reserved |
 | `egress.credential_vault.transitions_total` | Counter | `transition`, `result` | Completed Fast Sandbox credential-bound worker calls: lifecycle command, snapshot Apply, or Reconcile; retries and reconciles count separately |
