@@ -52,6 +52,7 @@ from opensandbox_server.services.constants import (
     SANDBOX_TENANT_LABEL,
     SandboxErrorCodes,
 )
+from opensandbox_server.services.k8s.workload_provider import GuardedCreateError
 from opensandbox_server.services.interception_mode import MODE_KEY_ENV, ModeReadbackTarget
 from opensandbox_server.services.k8s.egress_helper import mode_readback_container
 from opensandbox_server.services.endpoint_auth import generate_egress_token, generate_secure_access_token
@@ -1151,6 +1152,19 @@ class KubernetesSandboxService(
                 sandbox_namespace=self._resolve_namespace(),
                 tenant_name=tenant.name if tenant is not None else None,
             )
+            guarded = context.egress_settings is not None and context.egress_settings.require_credential_bound
+            if guarded and not self.workload_provider.supports_credential_bound_pod:
+                raise ValueError("credential-bound startup requires the dedicated BatchSandbox provider")
+
+            def rollback_created_workload(uid: Optional[str]) -> None:
+                namespace = self._resolve_namespace()
+                if guarded:
+                    if not uid:
+                        raise RuntimeError("Cannot roll back credential-bound creation without the backend UID")
+                    self.workload_provider.rollback_credential_bound_create(sandbox_id, namespace, uid)
+                else:
+                    self.workload_provider.delete_workload(sandbox_id, namespace)
+
             if tenant is not None:
                 context.labels[SANDBOX_TENANT_LABEL] = tenant.name
             apply_access_renew_extend_seconds_to_mapping(
@@ -1195,11 +1209,8 @@ class KubernetesSandboxService(
                 quota_error_message = _quota_rejection_message(create_ex)
                 # A rollback 404 is equivalent to successful deletion for PVC cleanup.
                 try:
-                    await asyncio.to_thread(
-                        self.workload_provider.delete_workload,
-                        sandbox_id,
-                        self._resolve_namespace(),
-                    )
+                    uid = create_ex.uid if isinstance(create_ex, GuardedCreateError) else None
+                    await asyncio.to_thread(rollback_created_workload, uid)
                     logger.info(
                         f"Rolled back partial workload for sandbox {sandbox_id} "
                         f"after create_workload failure: {create_ex}"
@@ -1248,6 +1259,12 @@ class KubernetesSandboxService(
                     workload_created=True,
                 )
                 
+                if guarded and workload.get("metadata", {}).get("uid") != workload_info["uid"]:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={"code": SandboxErrorCodes.INVALID_STATE,
+                                "message": "The credential-bound backend was replaced during creation"},
+                    )
                 status_info = _normalize_create_status(
                     self.workload_provider.get_status(workload)
                 )
@@ -1284,11 +1301,7 @@ class KubernetesSandboxService(
             except HTTPException as e:
                 try:
                     logger.error(f"Creation failed, cleaning up sandbox {sandbox_id}: {e}")
-                    await asyncio.to_thread(
-                        self.workload_provider.delete_workload,
-                        sandbox_id,
-                        self._resolve_namespace(),
-                    )
+                    await asyncio.to_thread(rollback_created_workload, workload_info.get("uid"))
                     workload_left_alive = False
                 except Exception as cleanup_ex:
                     # 404 means the CR is already gone (e.g. controller deleted

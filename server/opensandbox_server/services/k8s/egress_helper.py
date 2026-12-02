@@ -50,6 +50,12 @@ from opensandbox_server.services.interception_mode import (
 from opensandbox_server.services.helpers import upstream_proxy_egress_env
 from opensandbox_server.services.k8s.workload_provider import EgressWorkloadSettings
 
+# Shared with the BatchSandbox controller. The template itself must stay locked
+# so replay by another controller or restore cannot authorize a new Pod.
+CREDENTIAL_BOUND_OWNER = "sandbox.opensandbox.io/credential-bound-owner"
+CREDENTIAL_BOUND_POD = "sandbox.opensandbox.io/credential-bound-pod"
+CREDENTIAL_BOUND_GATE = "sandbox.opensandbox.io/credential-bound-startup"
+
 _IPV6_DISABLE_PATH = "/proc/sys/net/ipv6/conf/all/disable_ipv6"
 
 # Installed by the egress-init initContainer before any container in
@@ -263,7 +269,26 @@ def provision_mode_readback(pod_spec: dict, settings: Optional[EgressWorkloadSet
         raise ValueError("credential-bound startup volume name is reserved")
     volumes.append({"name": state_volume, "emptyDir": {}})
     sidecar.setdefault("volumeMounts", []).append({"name": state_volume, "mountPath": MODE_STATE_PATH})
-    sidecar["command"] = [MODE_ENTRYPOINT]
+    gates = pod_spec.setdefault("schedulingGates", [])
+    if any(gate.get("name") == CREDENTIAL_BOUND_GATE for gate in gates):
+        raise ValueError("credential-bound scheduling gate is reserved")
+    gates.append({"name": CREDENTIAL_BOUND_GATE})
+    # The UID check also covers a saved Pod manifest with its gate already removed.
+    uid_env = {
+        "OPENSANDBOX_POD_UID": "metadata.uid",
+        "OPENSANDBOX_AUTHORIZED_POD_UID": f"metadata.annotations['{CREDENTIAL_BOUND_POD}']",
+    }
+    sidecar["env"] = [item for item in sidecar["env"] if item["name"] not in uid_env]
+    sidecar["env"].extend(
+        {"name": name, "valueFrom": {"fieldRef": {"fieldPath": path}}}
+        for name, path in uid_env.items()
+    )
+    sidecar["command"] = [
+        "/bin/sh", "-ec",
+        'test -n "$OPENSANDBOX_POD_UID" && '
+        'test "$OPENSANDBOX_POD_UID" = "$OPENSANDBOX_AUTHORIZED_POD_UID" && '
+        f'exec {MODE_ENTRYPOINT}',
+    ]
     sidecar.pop("args", None)
     sidecar["restartPolicy"] = "Always"
     sidecar["startupProbe"] = {

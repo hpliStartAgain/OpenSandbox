@@ -360,6 +360,7 @@ class K8sClient:
         name: str,
         grace_period_seconds: int = 0,
         propagation_policy: Optional[str] = None,
+        expected_uid: Optional[str] = None,
     ) -> None:
         """Delete a namespaced custom resource."""
         if self._write_limiter:
@@ -372,6 +373,7 @@ class K8sClient:
             name=name,
             grace_period_seconds=grace_period_seconds,
             propagation_policy=propagation_policy,
+            **({"body": {"preconditions": {"uid": expected_uid}}} if expected_uid else {}),
         )
         informer = self._lookup_informer(group, version, plural, namespace)
         if informer:

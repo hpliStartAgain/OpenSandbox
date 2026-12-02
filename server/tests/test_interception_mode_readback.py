@@ -215,7 +215,10 @@ def test_credential_bound_native_sidecar_starts_before_workload_and_keeps_privat
     assert spec["containers"] == [main]
     assert spec["initContainers"] == [egress, init]
     assert egress["restartPolicy"] == "Always"
-    assert egress["command"] == ["/opt/opensandbox-egress/start-credential-bound.sh"]
+    assert spec["schedulingGates"] == [{"name": "sandbox.opensandbox.io/credential-bound-startup"}]
+    assert egress["command"][:2] == ["/bin/sh", "-ec"]
+    assert 'test "$OPENSANDBOX_POD_UID" = "$OPENSANDBOX_AUTHORIZED_POD_UID"' in egress["command"][2]
+    assert egress["command"][2].endswith("exec /opt/opensandbox-egress/start-credential-bound.sh")
     assert egress["startupProbe"]["exec"]["command"] == [
         "python3",
         "/opt/opensandbox-egress/confirm-credential-bound.py",
@@ -230,3 +233,48 @@ def test_credential_bound_native_sidecar_starts_before_workload_and_keeps_privat
     spec["shareProcessNamespace"] = True
     with pytest.raises(ValueError, match="private PID"):
         provision_mode_readback(spec, settings)
+
+
+@pytest.mark.parametrize("mode", [None, "all", "credential-bound"])
+@pytest.mark.parametrize("provider_class", [BatchSandboxProvider, AgentSandboxProvider])
+def test_pod_owner_grant_is_opt_in_and_backend_specific(mode, provider_class):
+    from opensandbox_server.api.schema import ImageSpec, NetworkPolicy
+    from opensandbox_server.services.k8s.egress_helper import CREDENTIAL_BOUND_GATE, CREDENTIAL_BOUND_OWNER
+    from opensandbox_server.services.k8s.workload_provider import EgressWorkloadSettings
+
+    client = MagicMock()
+    client.create_custom_object.return_value = {"metadata": {"name": "sandbox", "uid": "original", "resourceVersion": "7"}}
+    provider = provider_class(client)
+    settings = EgressWorkloadSettings(
+        network_policy=NetworkPolicy(default_action="deny"), image="egress:test", mode="dns+nft",
+        auth_token=None, credential_proxy_enabled=True, require_credential_bound=mode == "credential-bound",
+        env={}, disable_ipv6=False, resource_requests=None, resource_limits=None,
+    )
+    args = dict(sandbox_id="sandbox", namespace="default", image_spec=ImageSpec(uri="alpine"),
+                entrypoint=["sleep", "60"], env={}, resource_limits={}, labels={}, expires_at=None,
+                execd_image="execd:test", egress_settings=settings)
+    if mode == "credential-bound" and provider_class is AgentSandboxProvider:
+        with pytest.raises(ValueError, match="dedicated BatchSandbox"):
+            provider.create_workload(**args)
+        client.create_custom_object.assert_not_called()
+        return
+    provider.create_workload(**args)
+    body = client.create_custom_object.call_args.kwargs["body"]
+    pod = body["spec"]["template" if provider_class is BatchSandboxProvider else "podTemplate"]
+    if mode == "credential-bound":
+        assert body["metadata"]["annotations"][CREDENTIAL_BOUND_OWNER] == "pending"
+        assert CREDENTIAL_BOUND_OWNER not in pod["metadata"].get("annotations", {})
+        assert pod["spec"]["schedulingGates"] == [{"name": CREDENTIAL_BOUND_GATE}]
+        assert client.patch_custom_object.call_args.kwargs["body"] == {"metadata": {
+            "uid": "original", "resourceVersion": "7", "annotations": {CREDENTIAL_BOUND_OWNER: "original"},
+        }}
+        provider.get_workload = MagicMock(return_value=body)
+        client.reset_mock()
+        for action in (provider.pause_sandbox, provider.resume_sandbox):
+            with pytest.raises(ValueError, match="unsupported"):
+                action("sandbox", "default")
+        assert not client.mock_calls
+    else:
+        assert "schedulingGates" not in pod["spec"]
+        assert CREDENTIAL_BOUND_OWNER not in body["metadata"].get("annotations", {})
+        client.patch_custom_object.assert_not_called()

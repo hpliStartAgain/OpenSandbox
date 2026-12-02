@@ -154,6 +154,15 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
+	if credentialBoundSandbox(batchSbx) {
+		wait, err := r.reconcileCredentialBoundSandbox(ctx, batchSbx)
+		expiry := durationStore.Pop(req.String())
+		if expiry > 0 && (wait == 0 || expiry < wait) {
+			wait = expiry
+		}
+		return ctrl.Result{RequeueAfter: wait}, err
+	}
+
 	taskStrategy := strategy.NewTaskSchedulingStrategy(batchSbx)
 
 	poolStrategy := strategy.NewPoolStrategy(batchSbx)

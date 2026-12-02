@@ -9,7 +9,7 @@ Credential Vault is OpenSandbox's outbound credential broker for sandboxed agent
 
 ## Selecting a sidecar interception mode
 
-Operators can opt newly created Docker and dedicated Kubernetes sandboxes into credential-bound interception. Install compatible lifecycle servers on every replica, then configure the matching egress image. Use a server release that recognizes these settings; an older server can ignore unknown TOML keys. Requests still select the Credential Proxy with `credentialProxy.enabled` and a network policy.
+Operators can opt newly created Docker and dedicated BatchSandbox sandboxes into credential-bound interception. Install compatible lifecycle servers on every replica, then configure the matching egress image. Use a server release that recognizes these settings; an older server can ignore unknown TOML keys. Requests still select the Credential Proxy with `credentialProxy.enabled` and a network policy.
 
 ```toml
 [egress]
@@ -22,9 +22,13 @@ credential_proxy_passthrough_hosts = ["status.example.com", "*.logs.example.com"
 
 The server supplies these settings to the egress container only. The sidecar validates the host list before confirming admission. A malformed selector, legacy regex filters, insecure upstream certificate verification or additional interception ports prevent startup. Pass-through selectors also conflict with an upstream proxy. Use the standard HTTPS and HTTP ports. Upgrade to an egress image supporting verified plaintext admission before migrating sandboxes with explicit HTTP/80 credential bindings.
 
-Docker verifies the sidecar's signed mode before starting the sandbox container. Kubernetes uses a native sidecar in a dedicated Pod and runs its authenticated startup probe before starting the workload. This requires Kubernetes native sidecar support, a dedicated Pod network, isolated PID namespaces and disabled automatic service account token mounting. Both paths require the matching egress image; an older image cannot satisfy the startup gate.
+Docker verifies the sidecar's signed mode before starting the sandbox container. Kubernetes uses a native sidecar in a dedicated Pod and runs its authenticated startup probe before starting the workload. This requires Kubernetes native sidecar support, a dedicated Pod network, isolated PID namespaces and disabled automatic service account token mounting. Install the matching BatchSandbox controller and egress image before enabling this setting. AgentSandbox, pooled Pods and shard patches do not support this mode.
 
-The sidecar starts once per sandbox. If its process exits, create a new sandbox and reapply its Vault from the application's credential source. Pausing and resuming a running Docker sandbox preserves the same process. To roll back new sandbox creation, set `credential_proxy_interception_mode = "all"`, remove `credential_proxy_passthrough_hosts`, and restart the lifecycle servers. Existing sandboxes retain their mode. With the setting absent, the server preserves the image's existing behavior, normally `all`.
+The sidecar starts once per sandbox. If its process exits, create a new sandbox and reapply its Vault from the application's credential source. On Kubernetes, loss of the authorized Pod requires a new sandbox ID. If the controller stops between reserving creation and recording the UID returned by Pod creation, create a new sandbox as well. Pause and resume return HTTP 409 before changing the BatchSandbox or creating a snapshot. Pausing and resuming a running Docker sandbox preserves the same process. To roll back new sandbox creation, set `credential_proxy_interception_mode = "all"`, remove `credential_proxy_passthrough_hosts`, and restart the lifecycle servers. Existing sandboxes retain their mode. With the setting absent, the server preserves the image's existing behavior, normally `all`.
+
+Upgrade all BatchSandbox controllers and lifecycle servers before enabling the setting. If an older controller takes over a sandbox created with the UID guard, the original Pod can keep running. A replacement created by the older controller stays scheduling-gated. After a current controller returns, the sandbox reports `Failed` and requires a new sandbox ID. If an older controller creates the very first Pod from a new template, it stays gated. A current controller cannot adopt it by name. Recreate that sandbox after completing the controller upgrade.
+
+Drain credential-bound Kubernetes sandboxes created by the earlier experimental server before mixing controller versions. Those templates have only the Pod-local process fence. A current controller reports such a BatchSandbox as `Failed` and declines to create a Pod. An existing Pod can continue running until it is removed. Older controllers can still recreate a Pod from those older templates.
 
 ## Reading the effective interception mode
 
