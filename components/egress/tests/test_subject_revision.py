@@ -286,6 +286,7 @@ class SubjectOwnerTest(unittest.TestCase):
                                                    "_idle", "_pending", "_teardown", "_deferred"})
         self.assertEqual((self.owner._pending, self.owner._teardown, self.owner._deferred), (None, None, []))
         self.assertIsNone(self.owner._tls_capacity)
+        self.assertIsNone(self.owner._stream_budget)
         self.assertIsNone(self.owner._accounting)
         self.assertEqual(self.owner._static_passthrough, ())
 
