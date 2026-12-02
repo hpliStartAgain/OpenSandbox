@@ -23,6 +23,7 @@ Nothing here proves the KVM behavior; that evidence comes only from the
 integration workflow.
 """
 
+import hashlib
 import json
 import os
 import shlex
@@ -203,19 +204,48 @@ class PrivateH2FixtureTest(ShellCase):
                 self.assertEqual(proc.returncode == 0, good, proc.stderr)
 
     def test_confirmed_receiver_projection_rejects_unknown_or_ambiguous_receipts(self):
+        parent = "/run/opensandbox/egress-revisions"
+        subject = parent + "/subject-one"
+        listener = subject + "/receiver.sock"
+        os.makedirs(self.tmp + parent)
+        os.makedirs(self.tmp + "/proc/net")
         receipt = {"capability": "bound-h2-v1", "subjectStreams": 2, "processStreams": 3,
                    "imageSourceRevision": "a" * 40, "imageDockerfileSHA256": "b" * 64,
-                   "controlGenerationSHA256": "c" * 64}
-        script = 'kubectl() { printf "%s" "$ROWS"; }\ncb_h2_confirmed_receipt pod'
-        for records, good in [([dict(receipt, extra="omit")], True), ([], False), ([receipt, receipt], False),
-                              ([dict(receipt, processStreams=2)], False),
-                              ([dict(receipt, imageSourceRevision="unknown")], False)]:
-            with self.subTest(records=records):
-                rows = "\n".join(json.dumps(r) for r in records)
-                proc = self.sourced(script, check=False, ROWS=rows)
+                   "controlGenerationSHA256": "c" * 64,
+                   "socketPathSHA256": hashlib.sha256(listener.encode()).hexdigest()}
+        # Run the collector's shell program and redirect its two filesystem
+        # reads into a local fixture. Only the sibling receipt is present.
+        script = r'''
+kubectl() {
+    shift 7
+    [[ "$1 $2" == "sh -ec" ]] || return 1
+    sh -ec 'awk() { command awk "$1" "$FIXTURE$2"; }
+        cat() { command cat "$FIXTURE$1"; }
+        '"$3" "$4" "$5"
+}
+cb_h2_confirmed_receipt pod
+'''
+        for sockets, records, good in [
+            ([listener], [dict(receipt, extra="omit")], True), ([], [receipt], False),
+            ([listener, parent + "/subject-two/receiver.sock"], [receipt], False),
+            ([listener], [], False), ([listener], [receipt, receipt], False),
+            ([listener], [dict(receipt, socketPathSHA256="d" * 64)], False),
+            ([listener], [dict(receipt, processStreams=2)], False),
+            ([listener], [dict(receipt, imageSourceRevision="unknown")], False),
+        ]:
+            with self.subTest(sockets=sockets, records=records):
+                with open(self.tmp + "/proc/net/unix", "w") as f:
+                    for path in sockets:
+                        f.write("0000: 00000002 00000000 00010000 0001 01 123 %s\n" % path)
+                with open(self.tmp + subject + ".h2-acceptance.json", "w") as f:
+                    f.write("\n".join(json.dumps(r) for r in records))
+                proc = self.sourced(script, check=False, FIXTURE=self.tmp)
                 self.assertEqual(proc.returncode == 0, good, proc.stderr)
+                self.assertNotIn(listener, proc.stdout + proc.stderr)
                 if good:
                     self.assertEqual(json.loads(proc.stdout), receipt)
+                else:
+                    self.assertEqual(proc.stdout, "")
 
     def test_missing_wire_or_reuse_evidence_fails_the_lane(self):
         for lane, records, expected in [

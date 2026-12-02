@@ -47,6 +47,7 @@ type fastSandboxSubjectSessionConfig struct {
 // This is a shared-subject process session, not a sidecar ProcessSession. Its
 // caller stops/reaps the exact child before closing the private directory.
 type fastSandboxSubjectSession struct {
+	h2AcceptanceFile
 	root                      *os.Root
 	parent, directory         string
 	parentInfo, directoryInfo os.FileInfo
@@ -199,9 +200,10 @@ func (s *fastSandboxSubjectSession) waitReady(ctx context.Context) error {
 // A replaced directory is never removed, even if its name is reused.
 func (s *fastSandboxSubjectSession) close() error {
 	defer s.root.Close()
+	receiptErr := s.removeH2AcceptanceReceipt()
 	info, err := s.root.Lstat(s.directory)
 	if os.IsNotExist(err) {
-		return nil
+		return receiptErr
 	}
 	if err != nil || !os.SameFile(info, s.directoryInfo) {
 		return revision.ErrTransportUnavailable
@@ -209,7 +211,7 @@ func (s *fastSandboxSubjectSession) close() error {
 	if err := s.root.RemoveAll(s.directory); err != nil {
 		return revision.ErrTransportUnavailable
 	}
-	return nil
+	return receiptErr
 }
 
 type fastSandboxSubjectLaunchOwner struct {

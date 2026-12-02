@@ -7,4 +7,8 @@ package main
 
 const fastSandboxPrivateH2Fixture = false
 
+type h2AcceptanceFile struct{}
+
 func (*fastSandboxSubjectSession) recordH2AcceptanceReceipt() error { return nil }
+
+func (*fastSandboxSubjectSession) removeH2AcceptanceReceipt() error { return nil }
