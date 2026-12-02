@@ -232,6 +232,7 @@ class SubjectAdmissionRuntime(H2TransportOwner):
         self.owner = owner
         self._lock = threading.Lock()
         self._init_h2_transports()
+        self.h2_enabled = False
         self._connections = {}
         self._tokens = {}
         self._clients = {}
@@ -488,6 +489,9 @@ class SubjectAdmissionRuntime(H2TransportOwner):
                 handler.close_connection(client)
 
     # -- Handshake deny ------------------------------------------------------
+
+    def _close_established(self, client):
+        return self.terminate_handshake(client)
 
     def terminate_handshake(self, client):
         """Close exactly this denied handshake's transport (Fast Sandbox).

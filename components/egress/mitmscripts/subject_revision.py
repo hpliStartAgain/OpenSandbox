@@ -266,6 +266,14 @@ class SubjectRevisionOwner:
     def control_generation(self) -> str:
         return self._control
 
+    def confirm_h2_capability(self, capability, value):
+        if capability is None:
+            raise SubjectError(404, "not_found")
+        with self._operation_lock:
+            if self._closed or self._terminal or self._last is not None or self._pending is not None or self._entries:
+                raise SubjectError(409, "session_not_fresh")
+            return capability.confirm(value)
+
     def attach_teardown(self, runtime: Any) -> None:
         """Admission-only: wire the transport runtime before IPC is served."""
         with self._operation_lock:

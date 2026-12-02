@@ -38,6 +38,8 @@ type fastSandboxSubjectSessionConfig struct {
 	parent       string
 	uid, gid     int
 	tlsAdmission bool
+	// Private accept-test capability. Production leaves the two limits zero.
+	subjectH2Streams, processH2Streams int
 }
 
 // This is a shared-subject process session, not a sidecar ProcessSession. Its
@@ -112,6 +114,7 @@ func newFastSandboxSubjectSession(cfg fastSandboxSubjectSessionConfig) (*fastSan
 		SessionToken: token, ControlGeneration: control,
 		MaxSubjects: fastSandboxRevisionMaxSubjects, MaxSnapshotBytes: defaultRevisionMaxSnapshotSize,
 		RetainedPayloadBudget: fastSandboxRevisionRetainedBudget,
+		SubjectH2Streams:      cfg.subjectH2Streams, ProcessH2Streams: cfg.processH2Streams,
 	}
 	if cfg.tlsAdmission {
 		s.handoff.TLSAdmission = true
@@ -166,6 +169,10 @@ func (s *fastSandboxSubjectSession) waitReady(ctx context.Context) error {
 			return revision.ErrTransportUnavailable
 		}
 		err := revision.CheckFreshSubjectSession(ctx, s.handoff.SocketPath, s.handoff.SessionToken, s.handoff.ControlGeneration)
+		if err == nil && s.handoff.SubjectH2Streams > 0 {
+			err = revision.ConfirmSubjectH2(ctx, s.handoff.SocketPath, s.handoff.SessionToken, s.handoff.ControlGeneration,
+				s.handoff.SubjectH2Streams, s.handoff.ProcessH2Streams)
+		}
 		if !errors.Is(err, revision.ErrTransportUnavailable) {
 			return err
 		}
