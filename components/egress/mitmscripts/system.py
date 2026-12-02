@@ -2234,7 +2234,7 @@ async def requestheaders(flow: http.HTTPFlow) -> None:
             )
             return
         if (flow.request.scheme or "").lower() == "http":
-            await _subject_http_request(subject, flow)
+            await _plain_http_request(subject, flow)
             deferred = None
         else:
             deferred = _requestheaders_live(subject, flow)
@@ -2259,7 +2259,7 @@ async def requestheaders(flow: http.HTTPFlow) -> None:
         await deferred
 
 
-def _subject_http_authority(flow: http.HTTPFlow, destination: tuple[str, int]) -> str | None:
+def _plain_http_authority(flow: http.HTTPFlow, destination: tuple[str, int]) -> str | None:
     request, client, server = flow.request, flow.client_conn, flow.server_conn
     wire = getattr(request, "_opensandbox_http_wire", None)
     if (wire is None or client.tls or server.tls or getattr(server, "via", None) is not None
@@ -2276,13 +2276,16 @@ def _subject_http_authority(flow: http.HTTPFlow, destination: tuple[str, int]) -
     return _live_h1_authority(flow, 80)
 
 
-async def _subject_http_request(subject: Any, flow: http.HTTPFlow) -> None:
+async def _plain_http_request(runtime: Any, flow: http.HTTPFlow, *, sidecar=False) -> None:
     # Only the socket's original registration supplies a snapshot. Unknown
     # connections and ordinary HTTP without an explicit match carry no secret.
-    current = subject.http_request(flow.client_conn)
-    if current is None:
+    current = runtime.http_request(flow.client_conn)
+    if current is None and not sidecar:
         return
-    member, snapshot = current
+    # An unverified Host may deny an explicitly bound request, never authorize it.
+    snapshot = current[1] if current is not None else runtime.current_http_snapshot()
+    if snapshot is None:
+        return
     try:
         vault = _live_snapshot_vault(snapshot)
     except ActiveVaultLookupError:
@@ -2290,9 +2293,12 @@ async def _subject_http_request(subject: Any, flow: http.HTTPFlow) -> None:
         return
     if vault is None or not any("http" in (b.get("match") or {}).get("schemes", ()) for b in vault.bindings):
         return
-    host = _subject_http_authority(flow, member.http_origin[0])
+    host = None if current is None else _plain_http_authority(flow, current[0].http_origin[0])
     if host is None:
+        if sidecar and _select_bindings(flow, vault):
+            _reject_request(flow, b"credential origin unavailable\n")
         return
+    member = current[0]
     flow.metadata[FLOW_HTTP_AUTHORITY_KEY] = host
     bindings = _select_bindings(flow, vault)
     if not bindings:
@@ -2303,11 +2309,11 @@ async def _subject_http_request(subject: Any, flow: http.HTTPFlow) -> None:
     if any("exchange" in binding for binding in bindings):
         _reject_request(flow, b"credential resolution unavailable\n", status_code=407)
         return
-    if not await subject.origin_client.allows(member, snapshot.revision, host):
+    if not await runtime.origin_client.allows(member, snapshot.revision, host):
         _reject_request(flow, b"credential origin unavailable\n")
         return
-    if (subject.http_request(flow.client_conn) != current
-            or _subject_http_authority(flow, member.http_origin[0]) != host
+    if (runtime.http_request(flow.client_conn) != current
+            or _plain_http_authority(flow, member.http_origin[0]) != host
             or _select_bindings(flow, vault) != bindings):
         _reject_request(flow, b"credential origin unavailable\n")
         return
@@ -2339,6 +2345,8 @@ def _requestheaders_live(live: Any, flow: http.HTTPFlow) -> Awaitable[None] | No
             return
         return _requestheaders_live_h2(live, flow)
     if (flow.request.scheme or "").lower() != "https":
+        if (flow.request.scheme or "").lower() == "http" and live.origin_client is not None:
+            return _plain_http_request(live, flow, sidecar=True)
         return
     # Per-request defense: insecure upstream verification must never be
     # effective in live mode. Deny instead of injecting into or tunneling a
@@ -2963,6 +2971,8 @@ def client_connected(client_conn: Any) -> None:
             subject.client_connected(client_conn)
         except Exception:  # noqa: BLE001 - an unindexed client must not proceed
             client_conn.error = "connection fenced"
+    elif _live_runtime is not None:
+        _live_runtime.client_connected(client_conn)
 
 
 def client_disconnected(client_conn: Any) -> None:

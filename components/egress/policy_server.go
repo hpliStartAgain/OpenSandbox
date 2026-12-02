@@ -162,10 +162,14 @@ func startPolicyServer(
 		if err != nil {
 			return nil, nil, fmt.Errorf("lookup credential proxy user %q: %w", mitmproxy.RunAsUser, err)
 		}
-		activeSrv, cleanupActiveSocket, err = credentialvault.StartActiveSocketServerRequestAware(
-			handler.handleCredentialVaultActive,
-			credentialvault.NewResolveHandler(handler.resolveVaultAccess),
-			socketPath, int(mitmGID))
+		resolve := credentialvault.NewResolveHandler(handler.resolveVaultAccess)
+		if liveRevision {
+			activeSrv, cleanupActiveSocket, err = credentialvault.StartActiveSocketServerWithOrigins(
+				handler.handleCredentialVaultActive, resolve, privateHTTPOriginHandler(handler.permitsHTTPOrigin), socketPath, int(mitmGID))
+		} else {
+			activeSrv, cleanupActiveSocket, err = credentialvault.StartActiveSocketServerRequestAware(
+				handler.handleCredentialVaultActive, resolve, socketPath, int(mitmGID))
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("credential vault active socket: %w", err)
 		}
@@ -220,6 +224,7 @@ func startPolicyServer(
 type policyServer struct {
 	staticPassthrough mitmpassthrough.Config
 	liveRevision      bool
+	httpOrigins       *sidecarHTTPOrigins
 	proxy             policyUpdater
 	nft               nftApplier
 	server            *http.Server

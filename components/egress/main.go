@@ -235,6 +235,9 @@ func main() {
 	}
 	log.Infof("policy server listening on %s (POST /policy)", httpAddr)
 
+	if policyHandler.liveRevision {
+		proxy.SetSidecarOrigins(policyHandler.originsForDNS)
+	}
 	mitm, err := startMitmproxyTransparentIfEnabled(ctx, policyHandler)
 	if err != nil {
 		log.Fatalf("mitmproxy transparent: %v", err)

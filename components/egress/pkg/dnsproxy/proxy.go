@@ -81,6 +81,7 @@ type Proxy struct {
 	// the selector's actual reason for the denial log.
 	queryPolicySelector func(remoteAddr netip.Addr) (*QueryPolicy, string)
 	replyPermit         func(netip.Addr) ReplyPermit
+	sidecarOrigins      atomic.Pointer[func() *HTTPOrigins]
 
 	// Hosts whose successful outbound DNS log line should be suppressed (audit
 	// errors are still logged). Loaded once at startup; nil means "log all".
@@ -272,9 +273,12 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
+	var origins *HTTPOrigins
+	if pick := p.sidecarOrigins.Load(); pick != nil {
+		origins = (*pick)()
+	}
 	policyToEval := p.currentPolicy()
 	notifyResolved := p.onResolved
-	var origins *HTTPOrigins
 	if sel := p.queryPolicySelector; sel != nil {
 		qp, denyReason := sel(requestRemoteAddr(w))
 		if qp == nil {
@@ -514,6 +518,12 @@ func (p *Proxy) SetReplyPermit(pin func(netip.Addr) ReplyPermit) {
 // in the denial log (empty falls back to "unknown source").
 func (p *Proxy) SetQueryPolicySelector(sel func(remoteAddr netip.Addr) (*QueryPolicy, string)) {
 	p.queryPolicySelector = sel
+}
+
+// SetSidecarOrigins selects the committed sidecar revision before evaluating each
+// DNS query. A reply finishing after a revision change only reaches its old scope.
+func (p *Proxy) SetSidecarOrigins(pick func() *HTTPOrigins) {
+	p.sidecarOrigins.Store(&pick)
 }
 
 // SetLogSkip replaces the set of hosts whose successful DNS outbound log line

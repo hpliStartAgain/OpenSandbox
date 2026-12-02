@@ -175,6 +175,10 @@ func (s *fastSandboxPolicyServer) permitsHTTPOrigin(pid int, authorization strin
 }
 
 func (s *fastSandboxPolicyServer) httpOriginHandler() http.Handler {
+	return privateHTTPOriginHandler(s.permitsHTTPOrigin)
+}
+
+func privateHTTPOriginHandler(permits func(int, string, httpOriginCheck) bool) http.Handler {
 	slots := make(chan struct{}, 64)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -192,7 +196,7 @@ func (s *fastSandboxPolicyServer) httpOriginHandler() http.Handler {
 		body.DisallowUnknownFields()
 		var check httpOriginCheck
 		if body.Decode(&check) != nil || body.Decode(&struct{}{}) != io.EOF ||
-			!s.permitsHTTPOrigin(credentialvault.ActiveSocketPeerPID(r.Context()), r.Header.Get("Authorization"), check) {
+			!permits(credentialvault.ActiveSocketPeerPID(r.Context()), r.Header.Get("Authorization"), check) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}

@@ -40,6 +40,7 @@ from __future__ import annotations
 import os
 import threading
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import Any
 
 from mitmproxy import ctx
@@ -104,6 +105,13 @@ def live_admission_requested() -> bool:
     return any(name in os.environ for name in _LIVE_ENV.values())
 
 
+@dataclass(frozen=True, slots=True)
+class _PlainConnection:
+    http_origin: tuple
+    revision: Any
+    target = None  # A dedicated sidecar has exactly one sandbox.
+
+
 class LiveRuntime(H2TransportOwner):
     """Transport bookkeeping for one live credential-bound mitmdump process.
 
@@ -111,8 +119,9 @@ class LiveRuntime(H2TransportOwner):
     builds a fresh receiver, registry and runtime.
     """
 
-    def __init__(self, receiver: LiveReceiver, identity: tuple[str, str]) -> None:
+    def __init__(self, receiver: LiveReceiver, identity: tuple[str, str], origin_client=None) -> None:
         self._receiver = receiver
+        self.origin_client = origin_client
         self.registry = receiver.registry
         self.identity = identity
         self._static_passthrough = receiver.static_passthrough
@@ -137,6 +146,8 @@ class LiveRuntime(H2TransportOwner):
         return self._static_passthrough
 
     def start(self) -> None:
+        if self.origin_client is not None:
+            self.origin_client.capture.start()
         self._drain_thread.start()
 
     def _capture_loop(self) -> None:
@@ -153,6 +164,28 @@ class LiveRuntime(H2TransportOwner):
             self._proxyserver = ctx.master.addons.get("proxyserver")
         except Exception:  # noqa: BLE001 - fake or non-loop contexts
             self._proxyserver = None
+
+    def client_connected(self, client):
+        if self.origin_client is None:
+            return
+        self._capture_loop()
+        origin = self.origin_client.capture.take(client, self._proxyserver)
+        if origin is not None:
+            snapshot = self._receiver.acquire()
+            if snapshot is not None:
+                client._opensandbox_plain_connection = _PlainConnection(origin, snapshot.revision)
+
+    def current_http_snapshot(self):
+        return self._receiver.acquire()
+
+    def http_request(self, client):
+        member = getattr(client, "_opensandbox_plain_connection", None)
+        if member is None:
+            return None
+        snapshot = self._receiver.acquire()
+        if snapshot is None or snapshot.revision != member.revision:
+            return None
+        return member, snapshot
 
     # -- TLS decision path -------------------------------------------------
 
@@ -321,6 +354,8 @@ class LiveRuntime(H2TransportOwner):
         """
         for client, _ in tuple(self._h2.values()):
             self._restore_h2_wakeups(client)
+        if self.origin_client is not None:
+            self.origin_client.capture.close()
         self._drain_stop.set()
         if self._drain_thread.is_alive() and threading.current_thread() is not self._drain_thread:
             self._drain_thread.join(timeout=2)
@@ -440,7 +475,10 @@ def configure(
         max_snapshot_bytes=limit,
         request_timeout=1,
     )
-    runtime = LiveRuntime(receiver, identity=(control, subject))
+    from subject_http_origin import OriginClient
+    path = (os.environ.get("OPENSANDBOX_CREDENTIAL_PROXY_SOCKET", "").strip()
+            or "/run/opensandbox/credential-proxy/active.sock")
+    runtime = LiveRuntime(receiver, identity=(control, subject), origin_client=OriginClient(path, token))
     server.start()
     runtime.start()
     _runtime = runtime
