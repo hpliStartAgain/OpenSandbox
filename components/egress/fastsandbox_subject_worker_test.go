@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1058,7 +1059,7 @@ func TestFastSandboxSubjectSnapshotReconcileCoalesceAndSlowIPC(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { return len(s.subjectLifecycleDegraded()) > 0 }, time.Second, 10*time.Millisecond)
 	first := latestSubjectSnapshot(t, s, testUID)
-	// All public work must finish while the unresolved revision owns the FIFO,
+	// All public work must finish while the unresolved revision occupies its subject's install slot,
 	// including same-subject hooks/relays and a second subject's actions.
 	done := make(chan struct{})
 	go func() {
@@ -1132,7 +1133,7 @@ func TestFastSandboxSubjectSnapshotReconcileCoalesceAndSlowIPC(t *testing.T) {
 	require.Positive(t, readbacks)
 }
 
-func TestFastSandboxSubjectSnapshotConfirmedRejectionsContinueFIFO(t *testing.T) {
+func TestFastSandboxSubjectSnapshotConfirmedRejectionsAllowIndependentWork(t *testing.T) {
 	for _, operation := range []string{"prepare", "commit", "active"} {
 		for _, outcome := range []string{"subject_unknown", "subject_generation_mismatch", "subject_failed", "control_generation_mismatch", "revision_rejected"} {
 			t.Run(operation+"/"+outcome, func(t *testing.T) {
@@ -1678,6 +1679,117 @@ func TestFastSandboxSubjectSnapshotConfirmedRejectionRetiresInstaller(t *testing
 		}
 	}
 	require.Equal(t, []string{"/v2/subjects/register", "/v2/revisions/prepare"}, paths, "no retry, Abort, Readback or later install without a new Register")
+}
+
+func TestFastSandboxSubjectRunnableOrder(t *testing.T) {
+	install := func(uid string) fastSandboxSubjectIntent {
+		return fastSandboxSubjectIntent{subj: subject.FromSandboxUID(uid), snapshot: &fastSandboxSubjectSnapshot{}}
+	}
+	for _, op := range []string{"register", "suspend", "unload"} {
+		lifecycle := func(uid string) fastSandboxSubjectIntent {
+			return fastSandboxSubjectIntent{subj: subject.FromSandboxUID(uid), suspend: op == "suspend", unload: op == "unload"}
+		}
+		for _, tc := range []struct {
+			name  string
+			busy  []string
+			queue []fastSandboxSubjectIntent
+			want  int
+		}{
+			{"preserve-lifecycle-sequence", []string{"a"}, []fastSandboxSubjectIntent{lifecycle("a"), lifecycle("b")}, -1},
+			{"install-behind-lifecycle", []string{"a"}, []fastSandboxSubjectIntent{lifecycle("a"), lifecycle("b"), install("b"), install("c")}, 3},
+			{"lifecycle-behind-install", []string{"a"}, []fastSandboxSubjectIntent{install("a"), lifecycle("a"), install("b")}, 2},
+			{"last-slot", []string{"a", "b"}, []fastSandboxSubjectIntent{install("c")}, 0},
+			{"full-slots", []string{"a", "b", "c"}, []fastSandboxSubjectIntent{install("d"), lifecycle("e")}, -1},
+			{"reserved-ipc-permit", []string{"a", "b", "c"}, []fastSandboxSubjectIntent{lifecycle("d"), install("d")}, 0},
+		} {
+			t.Run(op+"/"+tc.name, func(t *testing.T) {
+				var q subjectIntentQueue
+				busy := make(map[subject.Subject]bool)
+				for _, uid := range tc.busy {
+					busy[subject.FromSandboxUID(uid)] = true
+				}
+				for _, intent := range tc.queue {
+					q.push(intent)
+				}
+				entry := q.runnable(busy)
+				if tc.want < 0 {
+					require.Nil(t, entry)
+					return
+				}
+				require.NotNil(t, entry)
+				require.Equal(t, tc.queue[tc.want], *entry.Value.(*fastSandboxSubjectIntent))
+			})
+		}
+	}
+}
+
+func TestFastSandboxSubjectInstallSlotsOutagesAndReplacement(t *testing.T) {
+	s, _, _ := fastSandboxTestServer(t)
+	o := subjectTestOwner(t)
+	launch, configs := subjectAddonLauncher(t, o)
+	_, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+	require.NoError(t, err)
+	original := (*configs)[0].SubjectRevisionIPC
+	proxy := *original
+	var faults []*snapshotFault
+	uids := []string{"first", "second", "third", "fourth"}
+	for _, uid := range uids[:3] {
+		var fault *snapshotFault
+		upstream := proxy
+		fault, proxy = startSnapshotFaultForUID(t, &upstream, uid, "internal_error", "commit-after")
+		faults = append(faults, fault)
+	}
+	client, err := revision.NewSubjectLifecycleClient(proxy.SocketPath, proxy.SessionToken, proxy.ControlGeneration)
+	require.NoError(t, err)
+	s.startSubjectDrain()
+	t.Cleanup(func() { s.subjectDrain.cancel(); <-s.subjectDrain.done })
+	s.publishSubjectClient(client, proxy)
+	for n, uid := range uids {
+		require.Equal(t, 200, doAction(t, s, bindBody(t, uid, fmt.Sprintf("10.0.0.%d", n+2), "runtime", "attachment", 1, vaultAllowPolicy())).Code)
+	}
+	outages := func() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.subjectDrain.installOutages) }
+	require.Eventually(t, func() bool { return outages() == 3 }, 5*time.Second, time.Millisecond)
+	fourth := subject.FromSandboxUID(uids[3])
+	// Fourth is registered and remains enqueued while the first three readbacks are held.
+	waitSubjectKnown(t, original, lifecycleTarget(t, uids[3], "runtime", "attachment"), true)
+	s.mu.Lock()
+	queued := s.subjectDrain.queue.installs[fourth] != nil
+	s.mu.Unlock()
+	require.True(t, queued)
+	faults[2].mu.Lock()
+	sawFourthPrepare := false
+	for _, event := range faults[2].events {
+		if event.Path == "/v2/revisions/prepare" && event.Target.SubjectKey == string(fourth) {
+			sawFourthPrepare = true
+		}
+	}
+	faults[2].mu.Unlock()
+	require.False(t, sawFourthPrepare)
+	close(faults[0].release)
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return len(s.subjectDrain.installOutages) == 2 && s.subjectDrain.acked[fourth].controlEpoch == original.ControlGeneration
+	}, 5*time.Second, time.Millisecond)
+	require.Equal(t, []string{"subject_ipc_unavailable"}, s.subjectLifecycleDegraded())
+	replacement := readinessReceiver(t, s)
+	require.NotEqual(t, original.ControlGeneration, replacement.ControlGeneration)
+	// Both old readbacks are still held. Replay needs no answer from the replaced child.
+	for _, uid := range uids {
+		waitSubjectInstalled(t, replacement, lifecycleTarget(t, uid, "runtime", "attachment"), latestSubjectSnapshot(t, s, uid))
+	}
+	close(faults[1].release)
+	close(faults[2].release)
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, uid := range uids {
+			if s.subjectDrain.acked[subject.FromSandboxUID(uid)].controlEpoch != replacement.ControlGeneration {
+				return false
+			}
+		}
+		return len(s.subjectDrain.installOutages) == 0
+	}, 5*time.Second, time.Millisecond)
 }
 
 func (q *subjectIntentQueue) contents() []fastSandboxSubjectIntent {
