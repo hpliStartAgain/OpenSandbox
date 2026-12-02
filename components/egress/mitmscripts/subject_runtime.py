@@ -36,6 +36,7 @@ _ERROR = "credential proxy: invalid revision runtime configuration"
 _owner: SubjectRevisionOwner | None = None
 _server: Server | None = None
 _admission_enabled = False
+_transport_capture = None
 
 
 def _fatal() -> NoReturn:
@@ -80,10 +81,10 @@ def _configuration(environ: Mapping[str, str]) -> dict[str, Any]:
 
 
 def load(_loader: Any) -> None:
-    global _owner, _server, _admission_enabled
+    global _owner, _server, _admission_enabled, _transport_capture
     if _owner is not None or _server is not None:
         _fatal()
-    owner = server = runtime = None
+    owner = server = runtime = capture = None
     try:
         values = _configuration(os.environ)
         admission = {}
@@ -106,7 +107,12 @@ def load(_loader: Any) -> None:
         )
         if admission:
             import subject_admission
-            runtime = subject_admission.SubjectAdmissionRuntime(owner)
+            from subject_http_origin import OriginClient
+            path = (os.environ.get("OPENSANDBOX_CREDENTIAL_PROXY_SOCKET", "").strip()
+                    or "/run/opensandbox/credential-proxy/active.sock")
+            runtime = subject_admission.SubjectAdmissionRuntime(owner, OriginClient(path, values["TOKEN"]))
+            capture = runtime.origin_client.capture
+            capture.start()
             # Teardown is wired before the IPC socket can accept a command.
             owner.attach_teardown(runtime)
         server = Server(owner, values["SOCKET"], values["TOKEN"],
@@ -116,6 +122,8 @@ def load(_loader: Any) -> None:
             # One process-level drain loop, only when admission is enabled.
             runtime.start()
     except Exception:  # noqa: BLE001 - never expose a token or handoff in errors
+        if capture is not None:
+            capture.close()
         if runtime is not None:
             with suppress(Exception):
                 runtime.close()
@@ -126,7 +134,7 @@ def load(_loader: Any) -> None:
             with suppress(Exception):
                 owner.close()
         _fatal()
-    _owner, _server = owner, server
+    _owner, _server, _transport_capture = owner, server, capture
     _admission_enabled = bool(admission)
     if _admission_enabled:
         import subject_admission
@@ -134,7 +142,7 @@ def load(_loader: Any) -> None:
 
 
 def done() -> None:
-    global _owner, _server, _admission_enabled
+    global _owner, _server, _admission_enabled, _transport_capture
     if _server is not None:
         if _admission_enabled:
             import subject_admission
@@ -147,6 +155,9 @@ def done() -> None:
             _server.close()
         except Exception:  # noqa: BLE001 - cleanup failure remains fatal and retryable
             _fatal()
+        if _transport_capture is not None:
+            _transport_capture.close()
+            _transport_capture = None
         _owner = _server = None
         if _admission_enabled:
             import subject_admission

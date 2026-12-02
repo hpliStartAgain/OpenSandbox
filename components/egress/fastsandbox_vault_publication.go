@@ -90,7 +90,7 @@ func (s *fastSandboxPolicyServer) stageVaultPublicationLocked(ctx context.Contex
 	// A complete v1 mutation can replace a quarantined or rejected v1
 	// file. The admitted candidate still needs its own exact receiver ACK.
 	repair := entry.degraded != "" && entry.fence.Matches(fence) && !entry.vaultStateUnknown &&
-		!entry.vaultStateProtected && !d.promotionFailures[t.subj] && s.vaultFiles != nil
+		!entry.vaultStateProtected && d.promotionFailures[t.subj] == "" && s.vaultFiles != nil
 	published := d.snapshots[t.subj]
 	if d.snapshotFailures[t.subj] || (!repair && (published == nil || !s.subjectVaultAuthoritativeLocked(t.subj))) ||
 		(published == nil && len(d.snapshots) >= fastSandboxRevisionMaxSubjects) {
@@ -108,7 +108,7 @@ func (s *fastSandboxPolicyServer) stageVaultPublicationLocked(ctx context.Contex
 	if err != nil || len(raw) > defaultRevisionMaxSnapshotSize {
 		return nil, http.StatusBadRequest, errors.New("invalid Vault decision snapshot")
 	}
-	p := &vaultPublication{store: store, candidate: candidate, snapshot: &fastSandboxSubjectSnapshot{payload: raw, digest: sha256.Sum256(raw), vaultRevision: active.Revision, policyEpoch: policyEpoch}}
+	p := &vaultPublication{store: store, candidate: candidate, snapshot: freezeSubjectDecision(raw, active, policyEpoch)}
 	if s.vaultFiles != nil {
 		p.file, err = s.vaultFiles.storeFor(t.subj)
 		if err != nil {
@@ -248,6 +248,7 @@ func (s *fastSandboxPolicyServer) finishVaultPublication(t *vaultWriteTicket, p 
 				outcome.state, err = p.store.CommitCandidate(p.candidate)
 				if err == nil {
 					d.snapshots[t.subj] = p.snapshot
+					d.refreshHTTPOriginsLocked(t.subj, p.snapshot)
 					delete(d.promotionFailures, t.subj)
 					delete(d.unknownVaults, t.subj)
 					s.clearVaultDegradedLocked(t.subj)

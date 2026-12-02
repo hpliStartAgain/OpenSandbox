@@ -57,6 +57,8 @@ class _Member:
     target: object
     registry: object = field(repr=False)
     doomed: bool = False
+    http_origin: tuple | None = None
+    http_revision: object = None
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -174,8 +176,9 @@ class SubjectAdmissionRuntime:
     exact members and never lets a client inherit a later Register.
     """
 
-    def __init__(self, owner):
+    def __init__(self, owner, origin_client=None):
         self.owner = owner
+        self.origin_client = origin_client
         self._lock = threading.Lock()
         self._connections = {}
         self._tokens = {}
@@ -195,6 +198,7 @@ class SubjectAdmissionRuntime:
         """Fix the connecting source identity; reject it while that source is fenced."""
         self._capture_transport()
         address = _source(client)
+        origin = None if self.origin_client is None else self.origin_client.capture.take(client, self._transport[1])
         with self._lock:
             if id(client) in self._clients:
                 return
@@ -207,12 +211,29 @@ class SubjectAdmissionRuntime:
                 dispatch = None if address is None else self.owner.lookup_source(address)
                 member = _Member(client, address, None if dispatch is None else dispatch.target,
                                  None if dispatch is None else dispatch.registry)
+                if self.origin_client is not None and dispatch is not None and dispatch.snapshot is not None:
+                    member.http_origin = origin
+                    if member.http_origin is not None:
+                        member.http_revision = dispatch.snapshot.revision
                 self._clients[id(client)] = member
                 self._by_source.setdefault(address, {})[id(client)] = member
                 self._by_target.setdefault(member.target, {})[id(client)] = member
         if rejected:
             # mitmproxy closes a client whose connect hook sets an error.
             client.error = "connection fenced"
+
+    def http_request(self, client):
+        """A plaintext socket may only use its originally installed decision."""
+        with self._lock:
+            member = self._clients.get(id(client))
+            if (member is None or member.client is not client or member.doomed
+                    or member.http_origin is None or member.registry is None):
+                return None
+            dispatch = self.owner.lookup_source(member.address)
+            if (dispatch is None or dispatch.target != member.target or dispatch.registry is not member.registry
+                    or dispatch.snapshot is None or dispatch.snapshot.revision != member.http_revision):
+                return None
+            return member, dispatch.snapshot
 
     def admit_tls(self, client, sni, *, ech_hidden=False, destination_port=None):
         with self._lock:

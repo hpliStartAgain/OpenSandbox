@@ -125,7 +125,7 @@ type fastSandboxPolicyServer struct {
 	// policyCommitMu serializes policy file-commit operations process-wide
 	// (relay writers from different server replicas do not serialize with
 	// each other or with a concurrent SET_BINDING commit).
-	policyCommitMu sync.Mutex
+	policyCommitMu sync.RWMutex
 	// A receiver epoch change may cancel waits immediately. It serializes
 	// with the short local enforcement/publication interval after receipt.
 	policyPublishEpoch sync.RWMutex
@@ -607,6 +607,7 @@ func (s *fastSandboxPolicyServer) applyPolicy(subj subject.Subject, pol *policy.
 func (s *fastSandboxPolicyServer) applyPolicyForState(subj subject.Subject, pol *policy.NetworkPolicy, ready bool) error {
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
+	s.replaceHTTPOrigins(subj)
 	eff := s.reg.EffectiveOf(pol)
 	// Bounded (policyApplyTimeout): every applyPolicy caller runs under
 	// policyCommitMu, so one slow nft transaction would head-of-line-block
@@ -704,6 +705,7 @@ func (s *fastSandboxPolicyServer) applyAlwaysOverlay(deny, allow []policy.Egress
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
 
+	s.replaceOverlayHTTPOrigins()
 	pols := make(map[subject.Subject]*policy.NetworkPolicy)
 	for _, subj := range s.reg.List() {
 		if state, ok := s.reg.Get(subj); !ok || state != subject.StateActive {
@@ -1136,6 +1138,7 @@ func (s *fastSandboxPolicyServer) pendingPolicy(subj subject.Subject) *policy.Ne
 // sandbox must be fully blocked again). nft commits before the registry
 // state, so the transition stays fail-closed.
 func (s *fastSandboxPolicyServer) revertToDenyFirst(subj subject.Subject, att actionhandler.NetworkAttachment) error {
+	s.replaceHTTPOrigins(subj)
 	nftCtx, cancel := context.WithTimeout(s.ctx, policyApplyTimeout)
 	defer cancel()
 	if err := s.nft.ApplyDenyFirst(nftCtx, subj, att); err != nil {

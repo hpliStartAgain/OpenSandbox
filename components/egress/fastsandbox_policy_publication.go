@@ -113,7 +113,7 @@ func (s *fastSandboxPolicyServer) stagePolicyPublication(t *vaultWriteTicket, fe
 	if err != nil || len(payload) > defaultRevisionMaxSnapshotSize {
 		return nil, http.StatusBadRequest, errors.New("invalid policy decision snapshot")
 	}
-	p := &vaultPublication{policy: m, store: store, snapshot: &fastSandboxSubjectSnapshot{payload: payload, digest: sha256.Sum256(payload), vaultRevision: active.Revision, policyEpoch: newRev}}
+	p := &vaultPublication{policy: m, store: store, snapshot: freezeSubjectDecision(payload, active, newRev)}
 	raw, err := json.Marshal(user)
 	if err != nil {
 		return nil, http.StatusInternalServerError, errors.New("policy serialization failed")
@@ -301,6 +301,7 @@ func (s *fastSandboxPolicyServer) settlePolicyPublication(t *vaultWriteTicket, p
 	}
 	if exact {
 		d.snapshots[t.subj] = p.snapshot
+		d.refreshHTTPOriginsLocked(t.subj, p.snapshot)
 		s.pendingPolicies[t.subj] = m.user
 		s.policies[t.subj] = &policyEntry{fence: intent.fence, revision: p.snapshot.policyEpoch}
 	}
