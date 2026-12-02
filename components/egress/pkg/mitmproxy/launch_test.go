@@ -496,3 +496,8 @@ func TestStaticPassthroughNonemptyHandoffAndChainedProxy(t *testing.T) {
 	cfg.StaticPassthrough = mitmpassthrough.Config{}
 	require.NoError(t, validateRevisionIPCConfig(&cfg))
 }
+
+func TestModeReadbackKeyStaysInEgressParent(t *testing.T) {
+	key := constants.EnvModeReadbackKey + "=test-value"
+	require.NotContains(t, buildMitmdumpChildEnv([]string{key}, "/tmp", Config{}), key)
+}

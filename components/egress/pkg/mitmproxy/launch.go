@@ -400,6 +400,7 @@ func buildMitmdumpArgs(cfg Config) []string {
 
 func buildMitmdumpEnv(base []string, home string, revisionIPC *RevisionIPCConfig) []string {
 	blocked := make(map[string]struct{}, len(revisionIPCEnvNames))
+	blocked[constants.EnvModeReadbackKey] = struct{}{}
 	for _, name := range revisionIPCEnvNames {
 		blocked[name] = struct{}{}
 	}
