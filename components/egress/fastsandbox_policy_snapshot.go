@@ -35,6 +35,7 @@ import (
 	"strings"
 
 	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
@@ -304,7 +305,8 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(ctx context.Context, env *ac
 		s.mu.Unlock()
 		return http.StatusServiceUnavailable, err
 	}
-	if d := s.subjectDrain; d != nil && d.tlsAdmission && d.registrations[subj] != 0 {
+	d := s.subjectDrain
+	if d != nil && d.tlsAdmission && d.registrations[subj] != 0 {
 		s.mu.Unlock()
 		return http.StatusServiceUnavailable, errors.New("subject registered during Policy import")
 	}
@@ -319,7 +321,12 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(ctx context.Context, env *ac
 		s.mu.Unlock()
 		return http.StatusConflict, fmt.Errorf("stale policy import (fence mismatch) for subject %s", subj)
 	}
-	if status, err := s.reconcilePolicyImportLocked(subj, fence, pf.Revision, pol, registered); status != 0 {
+	preRegistration := d != nil && d.tlsAdmission && env.APIVersion == constants.ActionsAPIVersion
+	if preRegistration && registered {
+		s.mu.Unlock()
+		return http.StatusServiceUnavailable, errors.New("Policy import registration unavailable")
+	}
+	if status, err := s.reconcilePolicyImportLocked(subj, fence, pf.Revision, pol, preRegistration); status != 0 {
 		s.mu.Unlock()
 		return status, err
 	}
@@ -335,6 +342,11 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(ctx context.Context, env *ac
 			return fs.SaveRaw(payload)
 		},
 		func() error {
+			if preRegistration {
+				// Keep the confirmed file if the subsequent durable unseal
+				// fails. An identical redelivery can finish that exact revision.
+				return nil
+			}
 			if !registered {
 				// Before SET_BINDING: registration reloads and validates.
 				s.mu.Lock()
@@ -363,6 +375,14 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(ctx context.Context, env *ac
 		}
 		return status, errors.New("policy import persistence failure")
 	}
+	if preRegistration {
+		s.mu.Lock()
+		status, err := s.finishLandedPolicyImportLocked(subj)
+		s.mu.Unlock()
+		if err != nil {
+			return status, err
+		}
+	}
 	if registered {
 		s.recordBindingSnapshot(subj, fence)
 		log.Infof("subject %s: policy imported from snapshot bundle (revision %d, re-stamped to %s/%s)",
@@ -376,7 +396,7 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(ctx context.Context, env *ac
 
 // Before registration the landed file is the only record of an accepted import.
 // Imports from a different fence may legitimately transfer an incarnation.
-func (s *fastSandboxPolicyServer) reconcilePolicyImportLocked(subj subject.Subject, fence subject.Fencing, revision int64, pol *policy.NetworkPolicy, registered bool) (int, error) {
+func (s *fastSandboxPolicyServer) reconcilePolicyImportLocked(subj subject.Subject, fence subject.Fencing, revision int64, pol *policy.NetworkPolicy, preRegistration bool) (int, error) {
 	file, err := s.policyFiles.storeFor(subj)
 	if err != nil {
 		return http.StatusInternalServerError, errors.New("policy import destination unavailable")
@@ -388,9 +408,8 @@ func (s *fastSandboxPolicyServer) reconcilePolicyImportLocked(subj subject.Subje
 	if !image.Exists() {
 		return 0, nil
 	}
-	strict := !registered && s.subjectDrain != nil && s.subjectDrain.tlsAdmission
 	stored, body, err := policy.DecodePolicyFile(image.Data())
-	if strict && err != nil {
+	if preRegistration && err != nil {
 		return http.StatusServiceUnavailable, errors.New("landed Policy identity unavailable")
 	}
 	if err != nil || stored.Incarnation != fence.RuntimeInstanceID || stored.AttachmentID != fence.AttachmentID || stored.Revision < revision {
@@ -399,7 +418,7 @@ func (s *fastSandboxPolicyServer) reconcilePolicyImportLocked(subj subject.Subje
 	if stored.Revision > revision {
 		return http.StatusOK, nil
 	}
-	if !strict {
+	if !preRegistration {
 		return 0, nil
 	}
 	previous, err := policy.ParsePolicy(string(body))
@@ -409,6 +428,10 @@ func (s *fastSandboxPolicyServer) reconcilePolicyImportLocked(subj subject.Subje
 	if !previous.SameUserPolicy(pol) {
 		return http.StatusConflict, errors.New("Policy import differs from the landed policy at this revision")
 	}
+	return s.finishLandedPolicyImportLocked(subj)
+}
+
+func (s *fastSandboxPolicyServer) finishLandedPolicyImportLocked(subj subject.Subject) (int, error) {
 	if err := s.policyFiles.unsealPublished(subj); err != nil {
 		return http.StatusServiceUnavailable, errors.New("landed Policy unseal not confirmed")
 	}
