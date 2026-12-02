@@ -66,7 +66,8 @@ func TestFSBStaticPassthroughStartup(t *testing.T) {
 		{"invalid", "credential-bound", "", `["https://private.example"]`, mitmpassthrough.ErrInvalid.Error()},
 		{"empty-text", "", "", "", mitmpassthrough.ErrInvalid.Error()},
 		{"legacy-all", "all", "", `[]`, "requires Fast Sandbox credential-bound with Actions v1"},
-		{"v2", "credential-bound", constants.ActionsAPIVersionV2, `[]`, "requires Fast Sandbox credential-bound with Actions v1"},
+		{"v2-bound", "credential-bound", constants.ActionsAPIVersionV2, `[]`, "Actions v2 requires OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE=all"},
+		{"v2-all", "all", constants.ActionsAPIVersionV2, `[]`, "requires Fast Sandbox credential-bound with Actions v1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearFSBInterceptionEnv(t)
