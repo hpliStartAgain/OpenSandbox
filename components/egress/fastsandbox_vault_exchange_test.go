@@ -618,7 +618,16 @@ func TestFastSandboxSubjectExchangeRebindWireAdmission(t *testing.T) {
 	require.Greater(t, wire.DecisionEpoch, first.DecisionEpoch, "rebind must advance the receiver's epoch in the same child")
 	waitReadiness(t, s, testUID, newRuntime, newAttachment)
 
+	// The readiness hook enqueues one more install with the same payload.
+	// Wait for that cutover before admitting the request against its wire identity.
 	subj := subject.FromSandboxUID(testUID)
+	beforeReady := wire
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.subjectDrain.acked[subj].identity.DecisionEpoch > beforeReady.DecisionEpoch
+	}, 5*time.Second, time.Millisecond)
+	wire = waitSubjectInstalled(t, receiver, lifecycleTarget(t, testUID, newRuntime, newAttachment), latestSubjectSnapshot(t, s, testUID))
 	s.mu.Lock()
 	ack := s.subjectDrain.acked[subj].identity
 	s.mu.Unlock()

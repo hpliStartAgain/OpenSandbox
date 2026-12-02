@@ -434,7 +434,7 @@ func (s *fastSandboxPolicyServer) handleVaultState(w http.ResponseWriter, r *htt
 		} else if r.Method == http.MethodPut {
 			status = http.StatusOK
 		}
-		return s.vaultWriteResponseLocked(w, r, subj, entry.fence, func() {
+		return s.vaultWriteResponseLocked(w, r, subj, entry.fence, nil, func() {
 			if status == http.StatusNoContent {
 				w.WriteHeader(status)
 			} else {

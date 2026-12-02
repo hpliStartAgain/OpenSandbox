@@ -53,6 +53,7 @@ type fastSandboxSubjectDrain struct {
 	// Unbounded: action intents are recorded only inside the serial actionGate,
 	// so growth is limited by action rate; stale intents are dropped before send.
 	// Child publication replaces the queue with the current replay set.
+	vaultWriters         map[subject.Subject]*vaultWriteTicket
 	queue                []fastSandboxSubjectIntent
 	degraded             map[string]bool
 	unknownVaults        map[subject.Subject]bool // live Vaults invalidated under the current registered fence
@@ -134,7 +135,8 @@ func (s *fastSandboxPolicyServer) setSubjectVaultEntryLocked(subj subject.Subjec
 		return
 	}
 	target := mustSubjectTarget(subj, fence)
-	d.dropInstallsLocked(target)   // never coalesce a recovery install ahead of suspend
+	d.dropInstallsLocked(target) // never coalesce a recovery install ahead of suspend
+	d.revokeVaultWrites(subj)
 	d.authorityGenerations[subj]++ // also invalidate an install already outside s.mu
 	delete(d.acked, subj)
 	d.queue = append(d.queue, fastSandboxSubjectIntent{subj: subj, fence: fence, target: target, suspend: true, epoch: d.current, registration: d.registrations[subj]})
@@ -237,6 +239,9 @@ func (s *fastSandboxPolicyServer) publishSubjectClient(client *revision.SubjectL
 	if d == nil {
 		return
 	}
+	for subj := range d.vaultWriters {
+		d.revokeVaultWrites(subj)
+	}
 	if d.current != nil {
 		d.current.cancel()
 	}
@@ -271,6 +276,9 @@ func (s *fastSandboxPolicyServer) detachSubjectClient(client *revision.SubjectLi
 	defer s.mu.Unlock()
 	d := s.subjectDrain
 	if d != nil && d.current != nil && d.current.client == client {
+		for subj := range d.vaultWriters {
+			d.revokeVaultWrites(subj)
+		}
 		d.current.cancel()
 		d.current = nil
 		d.acked = nil
@@ -298,6 +306,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 	if unload {
 		d.dropInstallsLocked(target)
 		if current, ok := d.fences[subj]; ok && current.Matches(fence) {
+			d.revokeVaultWrites(subj)
 			delete(d.fences, subj)
 			delete(d.registrations, subj)
 			delete(d.authorityGenerations, subj)
@@ -309,6 +318,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			d.wakeACKWaitersLocked(subj)
 		}
 	} else {
+		d.revokeVaultWrites(subj) // Register issues a new instance even for the same fence.
 		if old, exists := d.fences[subj]; exists && !old.Matches(fence) {
 			d.dropInstallsLocked(mustSubjectTarget(subj, old))
 			delete(d.authorityGenerations, subj)
