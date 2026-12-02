@@ -146,7 +146,8 @@ func TestFastSandboxAbsentVaultDeleteRequiresCurrentEmptyACK(t *testing.T) {
 			ack := fastSandboxSubjectACK{fence: fence, controlEpoch: epoch, registration: 1, emptySnapshot: prior}
 			drain := &fastSandboxSubjectDrain{
 				tlsAdmission:  true,
-				current:       &fastSandboxSubjectEpoch{handoff: mitmproxy.SubjectRevisionIPCConfig{ControlGeneration: epoch}},
+				fences:        map[subject.Subject]subject.Fencing{subj: fence},
+				current:       &fastSandboxSubjectEpoch{ctx: context.Background(), handoff: mitmproxy.SubjectRevisionIPCConfig{ControlGeneration: epoch}},
 				snapshots:     map[subject.Subject]*fastSandboxSubjectSnapshot{subj: current},
 				registrations: map[subject.Subject]uint64{subj: 1},
 				acked:         make(map[subject.Subject]fastSandboxSubjectACK),
@@ -306,6 +307,101 @@ func TestFastSandboxCredentialBoundVaultCallerRevision(t *testing.T) {
 			require.Equal(t, 412, put(attested(vaultPut("1"))))
 		})
 	}
+}
+
+func TestFastSandboxCredentialBoundVaultWriteQueue(t *testing.T) {
+	s, _, _ := fastSandboxTestServer(t)
+	o := subjectTestOwner(t)
+	launch, configs := subjectAddonLauncher(t, o)
+	_, err := o.launch(context.Background(), mitmproxy.Config{}, launch)
+	require.NoError(t, err)
+	h := (*configs)[0].SubjectRevisionIPC
+	fault, proxy := startSnapshotFaultForUID(t, h, testUID, "", "vault-write")
+	proxy.TLSAdmission = true
+	client, err := revision.NewSubjectLifecycleClient(proxy.SocketPath, proxy.SessionToken, proxy.ControlGeneration)
+	require.NoError(t, err)
+	readinessDrain(t, s)
+	s.publishSubjectClient(client, proxy)
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA)
+
+	firstCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	request := httptest.NewRequest(http.MethodPost, constants.VaultRelayPathPrefix+testUID, strings.NewReader(vaultCredential())).WithContext(firstCtx)
+	first := make(chan int, 1)
+	go func() { w := httptest.NewRecorder(); s.handleVaultRelay(w, request); first <- w.Code }()
+	select {
+	case <-fault.retryReached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("create did not reach receiver")
+	}
+	subj := subject.FromSandboxUID(testUID)
+	second := make(chan int, 1)
+	go func() {
+		body := strings.TrimSuffix(vaultPut("1"), "}") + `,"callerSuppliedExpectedRevision":true}`
+		second <- doVault(t, s, http.MethodPut, testUID, body, "").Code
+	}()
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		active := s.subjectDrain.vaultWriters[subj]
+		return active != nil && active.next != nil
+	}, time.Second, time.Millisecond)
+	require.Equal(t, 503, doVault(t, s, http.MethodDelete, testUID, "", "").Code)
+	cancel()
+	select {
+	case code := <-first:
+		require.Equal(t, 503, code)
+	case <-time.After(time.Second):
+		t.Fatal("cancelled caller remained blocked")
+	}
+	// The receiver still owns the first write; cancellation must not release its slot.
+	require.Equal(t, 503, doVault(t, s, http.MethodDelete, testUID, "", "").Code)
+	close(fault.retryRelease)
+	select {
+	case code := <-second:
+		require.Equal(t, 200, code)
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued writer did not finish")
+	}
+	require.EqualValues(t, 2, checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA).VaultRevision)
+	s.mu.Lock()
+	remaining := len(s.subjectDrain.vaultWriters)
+	s.mu.Unlock()
+	require.Zero(t, remaining)
+}
+
+func TestFastSandboxCredentialBoundVaultQueueSameFenceReregistration(t *testing.T) {
+	s, _, _ := fastSandboxTestServer(t)
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	subj := subject.FromSandboxUID(testUID)
+	fence := s.subjFence[subj]
+	s.startSubjectDrainWithTLSAdmission(true)
+	t.Cleanup(func() { s.subjectDrain.cancel(); <-s.subjectDrain.done })
+	readinessReceiver(t, s)
+	first, status := s.admitVaultWrite(context.Background(), subj, fence)
+	require.Zero(t, status)
+	waiting := make(chan int, 1)
+	go func() { _, code := s.admitVaultWrite(context.Background(), subj, fence); waiting <- code }()
+	require.Eventually(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return first.next != nil }, time.Second, time.Millisecond)
+	s.mu.Lock()
+	s.recordSubjectIntentLocked(subj, fence, false)
+	s.mu.Unlock()
+	select {
+	case code := <-waiting:
+		require.Equal(t, 503, code)
+	case <-time.After(time.Second):
+		t.Fatal("registration did not revoke queued writer")
+	}
+	next, status := s.admitVaultWrite(context.Background(), subj, fence)
+	require.Zero(t, status)
+	s.mu.Lock()
+	s.subjectDrain.releaseVaultWrite(first)
+	current := s.subjectDrain.ownsVaultWrite(next)
+	s.subjectDrain.releaseVaultWrite(next)
+	s.mu.Unlock()
+	require.True(t, current)
+	require.NotEqual(t, first.registration, next.registration)
 }
 
 func TestFastSandboxSubjectSnapshotMutationActivation(t *testing.T) {

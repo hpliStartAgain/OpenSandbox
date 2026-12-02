@@ -181,6 +181,21 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 	// Capture the request identity before either serialization lock. A queued
 	// headerless write must not adopt a successor published while it waits.
 	fence, registered := s.reg.Fence(subj)
+	if !registered {
+		return func() { http.Error(w, "unknown subject", http.StatusNotFound) }
+	}
+	ticket, status := s.admitVaultWrite(r.Context(), subj, fence)
+	if status != 0 {
+		return func() { http.Error(w, "Vault write admission unavailable", status) }
+	}
+	transferred := false
+	defer func() {
+		if ticket != nil && !transferred {
+			s.mu.Lock()
+			s.subjectDrain.releaseVaultWrite(ticket)
+			s.mu.Unlock()
+		}
+	}()
 	// Capture a response while committing; no network output holds s.mu.
 	return func() func() {
 		if s.subjectRebinding(subj) {
@@ -191,6 +206,9 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		effective := s.vaultValidationPolicy(subj)
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if ticket != nil && (!s.subjectDrain.ownsVaultWrite(ticket) || r.Context().Err() != nil) {
+			return func() { http.Error(w, "Vault write admission changed", http.StatusServiceUnavailable) }
+		}
 		if s.subjectRebindingLocked(subj) {
 			return func() { http.Error(w, "subject rebind in progress", http.StatusServiceUnavailable) }
 		}
@@ -273,7 +291,8 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				return func() { writeVaultRelayError(w, commitErr) }
 			}
 			logVaultCommitted(subj, vaultMutationAction(r.Method, created), state, 0)
-			return s.vaultWriteResponseLocked(w, r, subj, fence, func() { writeVaultRelayWriteResponse(w, r, state, created) })
+			transferred = true
+			return s.vaultWriteResponseLocked(w, r, subj, fence, ticket, func() { writeVaultRelayWriteResponse(w, r, state, created) })
 		}
 
 		// Persistence enabled: encode the candidate — stamped with the owning
@@ -321,16 +340,18 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		}
 		if r.Method == http.MethodDelete {
 			logVaultCommitted(subj, "delete", credentialvault.State{}, 0)
-			return s.vaultWriteResponseLocked(w, r, subj, fence, func() { w.WriteHeader(http.StatusNoContent) })
+			transferred = true
+			return s.vaultWriteResponseLocked(w, r, subj, fence, ticket, func() { w.WriteHeader(http.StatusNoContent) })
 		}
 		logVaultCommitted(subj, vaultMutationAction(r.Method, created), state, 0)
-		return s.vaultWriteResponseLocked(w, r, subj, fence, func() { writeVaultRelayWriteResponse(w, r, state, created) })
+		transferred = true
+		return s.vaultWriteResponseLocked(w, r, subj, fence, ticket, func() { writeVaultRelayWriteResponse(w, r, state, created) })
 	}()
 }
 
 // Capture the exact install while publishing the local mutation. Only the
 // response callback waits, after releasing the commit locks.
-func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter, r *http.Request, subj subject.Subject, fence subject.Fencing, success func()) func() {
+func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter, r *http.Request, subj subject.Subject, fence subject.Fencing, ticket *vaultWriteTicket, success func()) func() {
 	d := s.subjectDrain
 	if d == nil || !d.tlsAdmission {
 		s.recordSubjectSnapshotLocked(subj, fence)
@@ -338,7 +359,13 @@ func (s *fastSandboxPolicyServer) vaultWriteResponseLocked(w http.ResponseWriter
 	}
 	intent := s.enqueueSubjectSnapshotLocked(subj, fence, make(chan bool, 1))
 	return func() {
-		if s.awaitVaultWriteACK(r.Context(), intent) {
+		var confirmed bool
+		if ticket != nil {
+			confirmed = s.waitVaultTicket(r.Context(), ticket, intent)
+		} else {
+			confirmed = s.awaitVaultWriteACK(r.Context(), intent)
+		}
+		if confirmed {
 			success()
 			return
 		}
