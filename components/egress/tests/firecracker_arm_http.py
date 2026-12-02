@@ -142,7 +142,13 @@ def vault(value, revision=None):
         ],
     }
     if revision is not None:
+        with LOCAL_HTTP.open(API + "/vault/arm-http", timeout=3) as response:
+            current = json.load(response)
+        if current.get("revision") != revision:
+            raise RuntimeError("unexpected Vault revision before rotation")
         body["expectedRevision"] = revision
+        if current.get("patchRequiresExpectedRevision") is True:
+            body["callerSuppliedExpectedRevision"] = True
     status = request("PUT" if revision is not None else "POST", "/vault/arm-http", body)
     if status != (200 if revision is not None else 201):
         raise RuntimeError(f"unexpected vault status {status}")
