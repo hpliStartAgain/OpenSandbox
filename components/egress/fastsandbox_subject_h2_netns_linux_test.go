@@ -87,7 +87,7 @@ func (p *testSubjectH2Peer) Read(buf []byte) (int, error) {
 	return n, err
 }
 
-func requireSubjectH2TestNamespace(t *testing.T) {
+func requireLoopbackTestNamespace(t *testing.T) {
 	t.Helper()
 	// On a Linux host enter a new namespace with unshare --net. In a
 	// Docker --network none fixture PID 1 is already in the test namespace.
@@ -123,7 +123,7 @@ func TestFastSandboxPrivateSubjectH2Namespace(t *testing.T) {
 	if os.Getenv("OPENSANDBOX_TEST_SUBJECT_H2_NETNS") != "1" {
 		t.Skip("requires a disposable NET_ADMIN network namespace and pinned mitmdump")
 	}
-	requireSubjectH2TestNamespace(t)
+	requireLoopbackTestNamespace(t)
 	command := func(name string, args ...string) {
 		t.Helper()
 		out, err := exec.Command(name, args...).CombinedOutput()

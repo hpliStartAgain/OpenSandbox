@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/alibaba/opensandbox/egress/pkg/actionhandler"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
 	"github.com/stretchr/testify/require"
 )
@@ -49,6 +50,28 @@ func TestFastSandboxVaultAuthorityAcrossHandlerLoss(t *testing.T) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	digest := sha256.Sum256(data)
+
+	t.Run("recover-active checks the destination Pool's TLS selectors", func(t *testing.T) {
+		receiver, _ := newRealVaultTestServer(t, dir)
+		receiver.requireVaultAuthority = true
+		selectors, err := mitmpassthrough.Parse(`["*.example.com"]`, true)
+		require.NoError(t, err)
+		receiver.staticPassthrough = selectors
+		attachMutationReceiver(t, receiver)
+		receiver.mu.Lock()
+		receiver.subjectDrain.tlsAdmission = true
+		receiver.mu.Unlock()
+		active := actionhandler.SubjectAuthority{
+			Version: actionhandler.SubjectAuthorityVersion, HandlerInstanceID: receiver.instanceID,
+			Sequence: 1, Kind: "recover-active", FileSHA256: hex.EncodeToString(digest[:]),
+		}
+		require.Equal(t, http.StatusServiceUnavailable, send(receiver, binding, active))
+		_, registered := receiver.reg.Fence(subject.FromSandboxUID(vaultTestUID))
+		require.False(t, registered)
+		retained, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, data, retained)
+	})
 	restarted, _ := newRealVaultTestServer(t, dir)
 	restarted.requireVaultAuthority = true
 	second := attachMutationReceiver(t, restarted)

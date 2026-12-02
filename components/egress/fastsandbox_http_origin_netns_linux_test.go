@@ -45,6 +45,7 @@ func TestFastSandboxExplicitHTTPTransparentNamespace(t *testing.T) {
 	if os.Getenv("OPENSANDBOX_TEST_HTTP_ORIGIN_NETNS") != "1" {
 		t.Skip("requires an isolated NET_ADMIN network namespace")
 	}
+	requireLoopbackTestNamespace(t)
 	command := func(name string, args ...string) {
 		t.Helper()
 		out, err := exec.Command(name, args...).CombinedOutput()
