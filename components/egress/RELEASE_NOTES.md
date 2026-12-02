@@ -11,6 +11,8 @@
 - the runtime user's effective mitmproxy configuration has nonempty `ignore_hosts` / `allow_hosts` or `ssl_insecure: true` (unreadable, malformed or invalid configuration also fails startup);
 - either legacy experimental gate is explicitly disabled.
 
+Experimental Actions v2 Pools must set `OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE=all` before upgrading. The default and explicit credential-bound modes require Actions v1.
+
 Before upgrading those Pools, satisfy the credential-bound startup requirements, including the Pool CA seed, or explicitly select `all` and remove both legacy gates. Apply this migration to external and custom Pool manifests too.
 
 - Fast Sandbox credential-bound (experimental): lower the default `OPENSANDBOX_EGRESS_FSB_PROCESS_TLS_CAPACITY` from 131072 to 32768. Measurements in two KVM environments found 158–166 KB of egress memory per held decrypted connection, so the old default allowed about 21 GB. Set the variable explicitly to keep a different budget.

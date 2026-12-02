@@ -4,10 +4,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"os/exec"
 	"testing"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
 	"github.com/stretchr/testify/require"
 )
 
@@ -66,6 +70,47 @@ func TestFSBInterceptionInvalidModeBeforeLog(t *testing.T) {
 			_, err := revisionRuntimeStartup(constants.ProfileFastSandbox)
 			require.Error(t, err)
 			require.NotContains(t, err.Error(), "private-selector")
+		})
+	}
+}
+
+func TestFastSandboxActionInterceptionStartup(t *testing.T) {
+	const child = "OSEP_TEST_ACTION_INTERCEPTION_STARTUP"
+	if os.Getenv(child) == "1" {
+		mode, err := resolveFastSandboxInterceptionMode(constants.ProfileFastSandbox)
+		require.NoError(t, err)
+		runFastSandboxProfile(context.Background(), nil, mode)
+		t.Fatal("profile returned without validating the fixture")
+	}
+	for _, tc := range []struct {
+		version, mode string
+		reject        bool
+	}{
+		{constants.ActionsAPIVersionV2, "", true},
+		{constants.ActionsAPIVersionV2, "credential-bound", true},
+		{constants.ActionsAPIVersionV2, "all", false},
+		{constants.ActionsAPIVersion, "", false},
+	} {
+		t.Run(tc.version+"/"+tc.mode, func(t *testing.T) {
+			clearFSBInterceptionEnv(t)
+			t.Setenv(child, "1")
+			t.Setenv(constants.EnvFastSandboxActionsAPIVersion, tc.version)
+			t.Setenv(constants.EnvEgressPolicyDir, t.TempDir())
+			if tc.mode != "" {
+				t.Setenv(constants.EnvFSBInterceptionMode, tc.mode)
+			}
+			// This later configuration check terminates allowed cases before nft or DNS setup.
+			t.Setenv(droptelemetry.EnvMode, "invalid-fixture")
+			out, err := exec.Command(os.Args[0], "-test.run=^TestFastSandboxActionInterceptionStartup$").CombinedOutput()
+			require.Error(t, err)
+			if tc.reject {
+				require.Contains(t, string(out), "credential-bound requires Actions v1")
+				require.NotContains(t, string(out), "fast-sandbox interception resolved")
+				require.NotContains(t, string(out), "drop telemetry configuration")
+			} else {
+				require.Contains(t, string(out), "fast-sandbox interception resolved")
+				require.Contains(t, string(out), "drop telemetry configuration")
+			}
 		})
 	}
 }

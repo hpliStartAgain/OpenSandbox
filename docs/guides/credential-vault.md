@@ -90,7 +90,7 @@ The retirement deadline for in-flight old-revision work is an operator setting: 
 
 ### Enabling and rolling back credential-bound (operators)
 
-Fast Sandbox credential-bound requires Actions v1. For an experimental Actions v2 Pool, set `OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE=all` on the egress container before upgrading it. If v2 is combined with the default or explicit credential-bound setting, egress exits during configuration validation. Keep the Fastlet and egress Actions versions matched. Keep each version's persisted state in its own storage domain.
+Fast Sandbox credential-bound requires Actions v1. For an experimental Actions v2 Pool, set `OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE=all` on the egress container before upgrading it. If v2 is combined with the default or explicit credential-bound setting, egress exits during configuration validation. Keep the Fastlet and egress Actions versions matched. Use separate volumes or directories for both `OPENSANDBOX_EGRESS_POLICY_DIR` and `OPENSANDBOX_EGRESS_VAULT_DIR` when changing Actions versions. Drain the old Pool, create a Pool with matching Fastlet and egress versions, and verify a new sandbox before routing workloads to it. For rollback, return traffic to the matching Pool with its original volumes. Preserve the v2 owner records and Vault tombstones on their v2 volumes.
 
 The switch is read once at egress startup, before profile dispatch or network setup, and every requirement below fails closed — for the new switch and its deprecated alias alike. Enabling the mode means satisfying all of them:
 
