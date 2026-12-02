@@ -341,6 +341,44 @@ func TestFastSandboxCredentialBoundVaultStagedPublication(t *testing.T) {
 	require.Equal(t, 404, doVault(t, s, http.MethodDelete, testUID, "", "").Code)
 }
 
+func TestFastSandboxCredentialBoundVaultRepairsQuarantinedV1File(t *testing.T) {
+	s, _, _ := fastSandboxTestServer(t)
+	mutationPersistence(t, s)
+	path := filepath.Join(s.vaultFiles.dir, testUID+".json")
+	require.NoError(t, os.WriteFile(path, []byte("{corrupt"), 0600))
+	h := attachMutationReceiver(t, s)
+	s.mu.Lock()
+	s.subjectDrain.tlsAdmission = true
+	s.mu.Unlock()
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	require.Contains(t, mustStatus(t, s).DegradedVaults, testUID)
+	require.NoFileExists(t, path)
+	response := doVault(t, s, http.MethodPost, testUID, vaultCredential(), testFenceR)
+	require.Equal(t, http.StatusCreated, response.Code, response.Body.String())
+	require.EqualValues(t, 1, checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA).VaultRevision)
+	require.NotContains(t, mustStatus(t, s).DegradedVaults, testUID)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	vault, _, err := credentialvault.DecodeVaultFile(data)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, vault.Revision)
+	require.Equal(t, testFenceR, vault.Incarnation)
+	// A conditional replacement retains the public revision precondition.
+	s.mu.Lock()
+	subj := subject.FromSandboxUID(testUID)
+	entry := s.vaults[subj]
+	entry.degraded = "v1 revalidation required"
+	entry.fileMeta.version = credentialvault.VaultFileVersion
+	entry.fileMeta.revision = vault.Revision
+	s.setSubjectVaultEntryLocked(subj, entry)
+	s.mu.Unlock()
+	put := strings.TrimSuffix(vaultPut("1"), "}") + `,"callerSuppliedExpectedRevision":true}`
+	response = doVault(t, s, http.MethodPut, testUID, put, testFenceR)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.EqualValues(t, 2, checkMutationInstalled(t, s, h, testUID, testFenceR, testFenceA).VaultRevision)
+	require.NotContains(t, mustStatus(t, s).DegradedVaults, testUID)
+}
+
 type uncertainVaultDelete struct {
 	*policy.AtomicPolicyFile
 	allowSync bool
