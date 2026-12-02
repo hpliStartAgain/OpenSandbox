@@ -83,7 +83,7 @@ func (s *fastSandboxPolicyServer) admitVaultWrite(ctx context.Context, subj subj
 		s.mu.Unlock()
 		return nil, 0
 	}
-	if current, ok := d.fences[subj]; d.promotionFailures[subj] != "" || !ok || !current.Matches(fence) || d.registrations[subj] == 0 || d.current == nil || d.current.ctx.Err() != nil {
+	if current, ok := d.fences[subj]; s.overlayTx != nil || d.promotionFailures[subj] != "" || !ok || !current.Matches(fence) || d.registrations[subj] == 0 || d.current == nil || d.current.ctx.Err() != nil {
 		s.mu.Unlock()
 		return nil, http.StatusServiceUnavailable
 	}

@@ -129,6 +129,9 @@ type fastSandboxPolicyServer struct {
 	// A receiver epoch change may cancel waits immediately. It serializes
 	// with the short local enforcement/publication interval after receipt.
 	policyPublishEpoch sync.RWMutex
+	overlayMu          sync.Mutex // serializes operator reload attempts, never acquired on the request path
+	publishedOverlay   credentialvault.OverlayIdentity
+	overlayTx          *subjectOverlayReload // membership and visibility guarded by mu
 
 	// Under gwMu, publish gateway ownership only after nft replacement succeeds so failed cleanup stays retryable.
 	// appliedGateways caches the last gateway set committed to the kernel; nil means unknown/ambiguous
@@ -680,7 +683,30 @@ func (s *fastSandboxPolicyServer) reloadAlwaysRules() (bool, error) {
 	if s.alwaysLoader == nil {
 		return false, nil
 	}
-	_, _, changed, err := s.alwaysLoader.RefreshIfDueWithApply(time.Now(), s.applyAlwaysOverlay)
+	// Finish any already admitted cut even when a subsequent edit made
+	// the operator files unreadable or restored their old metadata.
+	s.overlayMu.Lock()
+	s.mu.Lock()
+	pending := s.overlayTx
+	s.mu.Unlock()
+	if pending != nil {
+		driver := s.nft.(overlayCutoverDriver) // required to create pending
+		if err := s.advanceOverlay(pending, driver); err != nil {
+			s.overlayMu.Unlock()
+			return false, err
+		}
+	}
+	s.overlayMu.Unlock()
+	deny, allow, changed, err := s.alwaysLoader.RefreshIfDueWithApply(time.Now(), s.applyAlwaysOverlay)
+	if !changed && err == nil {
+		s.mu.Lock()
+		published := s.publishedOverlay
+		s.mu.Unlock()
+		if published.Generation != 0 && published.Digest != policy.AlwaysRulesDigest(deny, allow) {
+			err = s.applyRegisteredOverlay(deny, allow)
+			changed = err == nil
+		}
+	}
 	return changed, err
 }
 
@@ -693,6 +719,12 @@ func (s *fastSandboxPolicyServer) reloadAlwaysRules() (bool, error) {
 // subject the applier holds deny-first stays deny-first via the reload's
 // inst.pol guard even if it raced the snapshot.
 func (s *fastSandboxPolicyServer) applyAlwaysOverlay(deny, allow []policy.EgressRule) error {
+	s.mu.Lock()
+	transactional := s.publishedOverlay.Generation != 0
+	s.mu.Unlock()
+	if transactional {
+		return s.applyRegisteredOverlay(deny, allow)
+	}
 	s.policyCommitMu.Lock()
 	defer s.policyCommitMu.Unlock()
 	s.mu.Lock()

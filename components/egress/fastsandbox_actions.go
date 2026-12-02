@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -471,6 +472,13 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 	if err := s.actionCanceled(ctx); err != nil {
 		s.mu.Unlock()
 		return http.StatusServiceUnavailable, fmt.Errorf("action canceled: %w", err)
+	}
+	// A new or replayed membership waits for the overlay cut. A genuine
+	// rebind may retire its predecessor; its new registration remains
+	// deny-first until the overlay owner has included it.
+	if s.overlayTx != nil && !env.Binding.IsRemoval() && (!registered || old.Matches(fence)) {
+		s.mu.Unlock()
+		return http.StatusServiceUnavailable, errors.New("operator policy publication pending")
 	}
 	oldAtt, knownNetwork := s.subjAtt[subj]
 	knownNetwork = knownNetwork && oldAtt.IP.IsValid()
