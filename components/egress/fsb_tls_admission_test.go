@@ -58,6 +58,10 @@ func TestFSBInterceptionSessionUsesResolvedMode(t *testing.T) {
 			mode, err := resolveFastSandboxInterceptionMode(constants.ProfileFastSandbox)
 			require.NoError(t, err)
 			require.True(t, mode.installReceiver)
+			t.Setenv(constants.EnvMitmproxyPassthroughHosts, `["A.Example.com."]`)
+			mode.staticPassthrough, err = fastSandboxStaticPassthrough(mode.credentialBound, constants.ActionsAPIVersion)
+			require.NoError(t, err)
+			t.Setenv(constants.EnvMitmproxyPassthroughHosts, `["other.example.com"]`)
 			// Mutating the raw gate after resolution must not alter this session or a
 			// replacement child: only the owner's captured launch config is consulted.
 			t.Setenv(constants.EnvExperimentalFSBTLSAdmission, "false")
@@ -67,12 +71,14 @@ func TestFSBInterceptionSessionUsesResolvedMode(t *testing.T) {
 			parent, err := os.MkdirTemp("", "r4-")
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, os.RemoveAll(parent)) })
-			cfg := fastSandboxSubjectSessionConfig{parent: parent, uid: os.Getuid(), gid: os.Getgid(), tlsAdmission: mode.credentialBound}
+			owner, err := newFastSandboxSubjectLaunchOwner(mode, parent, os.Getuid(), os.Getgid())
+			require.NoError(t, err)
 			for i := 0; i < 2; i++ {
-				session, err := newFastSandboxSubjectSession(cfg)
+				session, err := newFastSandboxSubjectSession(owner.cfg)
 				require.NoError(t, err)
 				require.Equal(t, tc.want, session.handoff.TLSAdmission)
 				if tc.want {
+					require.Equal(t, `["a.example.com"]`, session.handoff.StaticPassthrough.JSON())
 					require.Equal(t, 17, session.handoff.TLSCapacity)
 					require.Equal(t, 100, session.handoff.ProcessTLSCapacity)
 				}

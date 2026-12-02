@@ -37,6 +37,7 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
 )
 
@@ -1017,7 +1018,13 @@ func ResolverConfigFromEnv() (ResolverConfig, error) {
 // NewSubjectStore creates a per-subject store (fast-sandbox) with the D13
 // gate derived from env, so reloaded exchange vaults face the same gate.
 func NewSubjectStore() *Store {
+	return NewSubjectStoreWithStaticPassthrough(mitmpassthrough.Config{})
+}
+
+// NewSubjectStoreWithStaticPassthrough pins the operator policy used for this subject.
+func NewSubjectStoreWithStaticPassthrough(static mitmpassthrough.Config) *Store {
 	store := NewStore(nil, func() bool { return true })
+	store.staticPassthrough = static
 	config, err := ResolverConfigFromEnv()
 	if err != nil {
 		log.Warnf("credential resolver operator configuration not ready: %v", err)

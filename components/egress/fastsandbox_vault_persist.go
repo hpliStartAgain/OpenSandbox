@@ -577,7 +577,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 			s.mu.Lock()
 			entry, live := s.vaults[subj]
 			if !live || entry.fence != fence {
-				s.setSubjectVaultEntryLocked(subj, vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence, vaultStateUnknown: true, degraded: "strict owner authority unavailable"})
+				s.setSubjectVaultEntryLocked(subj, vaultEntry{store: s.newSubjectStore(), fence: fence, vaultStateUnknown: true, degraded: "strict owner authority unavailable"})
 			}
 			s.mu.Unlock()
 			return
@@ -586,7 +586,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 			s.mu.Lock()
 			entry, live := s.vaults[subj]
 			if !live || entry.fence != fence || !entry.v2Verified {
-				s.setSubjectVaultEntryLocked(subj, vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence, vaultStateUnknown: true, vaultStateProtected: true, degraded: "Vault initialization verification required"})
+				s.setSubjectVaultEntryLocked(subj, vaultEntry{store: s.newSubjectStore(), fence: fence, vaultStateUnknown: true, vaultStateProtected: true, degraded: "Vault initialization verification required"})
 			}
 			s.mu.Unlock()
 			return
@@ -607,7 +607,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 		}
 	}
 	entry := vaultEntry{
-		store: credentialvault.NewSubjectStore(), fence: fence,
+		store: s.newSubjectStore(), fence: fence,
 		fileMeta: previousMeta, vaultStateProtected: protectedBefore,
 	}
 	fs, err := s.vaultFiles.storeFor(subj)

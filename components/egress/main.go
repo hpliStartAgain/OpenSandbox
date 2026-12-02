@@ -80,12 +80,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("invalid live revision runtime configuration: %v", err)
 	}
-	startupFSBInterceptionMode = &fsbMode
 	if fsbMode.deprecatedAlias {
 		log.Warnf("%s and %s are deprecated for Fast Sandbox TLS admission; use %s=credential-bound", constants.EnvExperimentalRevisionRuntime, constants.EnvExperimentalFSBTLSAdmission, constants.EnvFSBInterceptionMode)
 	}
 	if _, present := os.LookupEnv(constants.EnvMitmproxyPassthroughHosts); present &&
-		(profile == constants.ProfileFastSandbox || !constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime))) {
+		profile != constants.ProfileFastSandbox && !constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime)) {
 		log.Fatalf("invalid %s configuration: requires sidecar live revision runtime", constants.EnvMitmproxyPassthroughHosts)
 	}
 

@@ -26,7 +26,7 @@ func (s *fastSandboxPolicyServer) verifyVaultAuthority(subj subject.Subject, fen
 		return http.StatusServiceUnavailable, errors.New("Vault publication unavailable")
 	}
 	prior, known := s.vaults[subj]
-	entry := vaultEntry{store: credentialvault.NewSubjectStore(), fence: fence}
+	entry := vaultEntry{store: s.newSubjectStore(), fence: fence}
 	unavailable := func() (int, error) {
 		const reason = "Vault recovery evidence could not be verified"
 		if known {

@@ -34,6 +34,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/fastsandboxnft"
 	"github.com/alibaba/opensandbox/egress/pkg/iptables"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
@@ -89,8 +90,9 @@ type fastSandboxPolicyServer struct {
 	mu      sync.Mutex
 	rebinds map[subject.Subject]*subjectRebind
 	// Keep pending policy outside the registry so DNS denies until data-plane-ready activates it.
-	pendingPolicies map[subject.Subject]*policy.NetworkPolicy
-	vaults          map[subject.Subject]vaultEntry
+	pendingPolicies   map[subject.Subject]*policy.NetworkPolicy
+	vaults            map[subject.Subject]vaultEntry
+	staticPassthrough mitmpassthrough.Config
 	// subjAtt records the latest validated registration attempt, including
 	// failed enforcement, for same-fence comparison and old-IP cleanup.
 	subjAtt map[subject.Subject]actionhandler.NetworkAttachment
@@ -811,6 +813,10 @@ type vaultFileMetadata struct {
 	initializationID string
 }
 
+func (s *fastSandboxPolicyServer) newSubjectStore() *credentialvault.Store {
+	return credentialvault.NewSubjectStoreWithStaticPassthrough(s.staticPassthrough)
+}
+
 // vaultFor returns nil for absent or rebinding subjects. Otherwise the vault
 // is created on first use (rehydrated
 // from its persisted file at registration, OSEP-0022 stage 2).
@@ -850,7 +856,7 @@ func (s *fastSandboxPolicyServer) vaultForLocked(subj subject.Subject, fence sub
 		}
 		delete(s.vaults, subj)
 	}
-	v := credentialvault.NewSubjectStore()
+	v := s.newSubjectStore()
 	e := vaultEntry{store: v, fence: fence, lazyVaultProbe: true}
 	s.inspectLazyVaultStateLocked(subj, &e)
 	if s.vaultFiles != nil && s.vaultFiles.isSealed(subj) {
