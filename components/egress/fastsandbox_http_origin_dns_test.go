@@ -82,6 +82,109 @@ func TestFastSandboxHTTPOriginsPolicyMutationRevokesPin(t *testing.T) {
 	}
 }
 
+func TestFastSandboxHTTPOriginsAcrossRegisteredOverlay(t *testing.T) {
+	s, nft, wire := policyPublicationServer(t, "internal_error")
+	initialOverlay(s)
+	const host = "api.example.com"
+	source := netip.MustParseAddr("127.0.0.1")
+	dest := netip.MustParseAddrPort("192.0.2.19:80")
+	subj := subject.FromSandboxUID(testUID)
+	bindPublicationSubject(t, s, testUID, source.String(), true)
+	current := func() *dnsproxy.HTTPOrigins {
+		return s.httpOriginsForDNS(subj, source, s.reg.EffectivePolicy(subj))
+	}
+	explicit := func(body string) string {
+		return strings.Replace(body, `"hosts":`, `"schemes":["http"],"hosts":`, 1)
+	}
+	proxy := startOriginTestDNS(t, s, subj)
+	lookup := func(scope *dnsproxy.HTTPOrigins) dnsproxy.HTTPDestination {
+		t.Helper()
+		require.NotNil(t, scope)
+		reply, _, err := new(dns.Client).Exchange(new(dns.Msg).SetQuestion(host+".", dns.TypeA), proxy)
+		require.NoError(t, err)
+		require.Equal(t, dns.RcodeSuccess, reply.Rcode)
+		require.Len(t, reply.Answer, 1)
+		var pin dnsproxy.HTTPDestination
+		require.Eventually(t, func() bool {
+			pin = scope.Pin(dest)
+			return scope.Allows(pin, host)
+		}, time.Second, time.Millisecond)
+		return pin
+	}
+
+	require.Nil(t, current())
+	require.Equal(t, 201, doVault(t, s, http.MethodPost, testUID, explicit(vaultCredential()), "").Code)
+	first := current()
+	pin := lookup(first)
+	// A semantically identical empty configuration keeps the installed scope.
+	require.NoError(t, s.applyAlwaysOverlay(nil, nil))
+	require.Same(t, first, current())
+	require.True(t, first.Allows(pin, host))
+	rule, err := policy.ParseValidatedEgressRule("allow", "operator.example")
+	require.NoError(t, err)
+	applied := make(chan error, 1)
+	go func() { applied <- s.applyAlwaysOverlay(nil, []policy.EgressRule{rule}) }()
+	select {
+	case <-wire.retryReached:
+	case err := <-applied:
+		t.Fatalf("overlay stopped before Prepare: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("overlay did not reach Prepare")
+	}
+	require.Nil(t, current())
+	require.Nil(t, nft.DNSReplyPermit(subj, source))
+	require.False(t, first.Allows(pin, host))
+	close(wire.retryRelease)
+	close(wire.release)
+	require.NoError(t, <-applied)
+	id := s.publishedOverlay
+	checkOverlaySnapshot(t, s, testUID, id, 1, 1, 2)
+	fresh := current()
+	require.NotNil(t, fresh)
+	require.NotSame(t, first, fresh)
+	require.False(t, fresh.Allows(fresh.Pin(dest), host))
+	pin = lookup(fresh)
+
+	// An independent policy publication keeps the operator identity, while
+	// requiring new evidence in its own effective-policy epoch.
+	write := doPolicy(t, s, http.MethodPut, testUID, policyPutDoc(*vaultAllowPolicy(), 1, false, true), "")
+	require.Equal(t, 200, write.Code, write.Body.String())
+	checkOverlaySnapshot(t, s, testUID, id, 2, 1, 3)
+	require.False(t, fresh.Allows(pin, host))
+	afterPolicy := current()
+	require.NotNil(t, afterPolicy)
+	require.False(t, afterPolicy.Allows(afterPolicy.Pin(dest), host))
+	pin = lookup(afterPolicy)
+
+	// Removing the last explicit HTTP scheme and later restoring it must
+	// never transfer a DNS observation between the retained Vault revisions.
+	replace := strings.TrimSuffix(vaultPut("1"), "}") + `,"callerSuppliedExpectedRevision":true}`
+	write = doVault(t, s, http.MethodPut, testUID, replace, "")
+	require.Equal(t, 200, write.Code, write.Body.String())
+	checkOverlaySnapshot(t, s, testUID, id, 2, 2, 3)
+	require.Nil(t, current())
+	require.False(t, afterPolicy.Allows(pin, host))
+	replace = explicit(strings.TrimSuffix(vaultPut("2"), "}") + `,"callerSuppliedExpectedRevision":true}`)
+	write = doVault(t, s, http.MethodPut, testUID, replace, "")
+	require.Equal(t, 200, write.Code, write.Body.String())
+	checkOverlaySnapshot(t, s, testUID, id, 2, 3, 3)
+	afterVault := current()
+	require.NotNil(t, afterVault)
+	require.False(t, afterVault.Allows(afterVault.Pin(dest), host))
+	pin = lookup(afterVault)
+
+	// Returning from a populated operator configuration to the empty one
+	// creates a distinct generation, despite restoring the startup digest.
+	require.NoError(t, s.applyAlwaysOverlay(nil, nil))
+	checkOverlaySnapshot(t, s, testUID, s.publishedOverlay, 2, 3, 4)
+	require.EqualValues(t, 3, s.publishedOverlay.Generation)
+	require.False(t, afterVault.Allows(pin, host))
+	restored := current()
+	require.NotNil(t, restored)
+	require.False(t, restored.Allows(restored.Pin(dest), host))
+	lookup(restored)
+}
+
 func startOriginTestDNS(t *testing.T, s *fastSandboxPolicyServer, subj subject.Subject) string {
 	t.Helper()
 	up, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -104,6 +207,11 @@ func startOriginTestDNS(t *testing.T, s *fastSandboxPolicyServer, subj subject.S
 	eff := s.reg.EffectivePolicy(subj)
 	proxy, err := dnsproxy.New(eff, addr, nil, nil)
 	require.NoError(t, err)
+	if nft, ok := s.nft.(*fastsandboxnft.Applier); ok {
+		proxy.SetReplyPermit(func(remote netip.Addr) dnsproxy.ReplyPermit {
+			return nft.DNSReplyPermit(subj, remote)
+		})
+	}
 	proxy.SetQueryPolicySelector(func(remote netip.Addr) (*dnsproxy.QueryPolicy, string) {
 		eff := s.reg.EffectivePolicy(subj)
 		return &dnsproxy.QueryPolicy{Policy: eff, HTTPOrigins: s.httpOriginsForDNS(subj, remote, eff)}, ""

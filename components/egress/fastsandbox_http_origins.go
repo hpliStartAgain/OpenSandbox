@@ -56,7 +56,7 @@ func (s *fastSandboxPolicyServer) httpOriginsForDNS(subj subject.Subject, source
 
 func (s *fastSandboxPolicyServer) currentHTTPOriginsLocked(subj subject.Subject, source netip.Addr, fence subject.Fencing) *dnsproxy.HTTPOrigins {
 	d := s.subjectDrain
-	if d == nil || !d.tlsAdmission || d.httpOrigins[subj] == nil {
+	if d == nil || !d.tlsAdmission || s.overlayTx != nil || d.httpOrigins[subj] == nil {
 		return nil
 	}
 	if s.subjectRebindingLocked(subj) || s.vaultRecoveryActive() || s.policyRecovery.Load() != nil {

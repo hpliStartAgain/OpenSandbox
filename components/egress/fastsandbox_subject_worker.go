@@ -106,10 +106,11 @@ type fastSandboxSubjectIntent struct {
 }
 
 type fastSandboxSubjectSnapshot struct {
-	hasHTTPBinding             bool
-	payload                    []byte
-	digest                     [sha256.Size]byte
-	vaultRevision, policyEpoch int64
+	hasHTTPBinding                                 bool
+	payload                                        []byte
+	digest                                         [sha256.Size]byte
+	vaultRevision, policyEpoch, userPolicyRevision int64
+	overlay                                        credentialvault.OverlayIdentity
 }
 
 type fastSandboxSubjectACK struct {
@@ -454,16 +455,15 @@ func (s *fastSandboxPolicyServer) enqueueSubjectSnapshotLocked(subj subject.Subj
 	if entry := s.policies[subj]; entry != nil {
 		policyEpoch = entry.revision
 	}
-	payload, err := credentialvault.MarshalDecisionSnapshot(snapshot, policyEpoch)
+	frozen, err := buildSubjectDecision(snapshot, policyEpoch, s.publishedOverlay, d.snapshots[subj], false)
 	if err != nil {
 		d.markSnapshotFailureLocked(subj, "subject_snapshot_invalid")
 		return fastSandboxSubjectIntent{}
 	}
-	if len(payload) > defaultRevisionMaxSnapshotSize {
+	if len(frozen.payload) > defaultRevisionMaxSnapshotSize {
 		d.markSnapshotFailureLocked(subj, "subject_snapshot_too_large")
 		return fastSandboxSubjectIntent{}
 	}
-	frozen := freezeSubjectDecision(payload, snapshot, policyEpoch)
 	d.snapshots[subj] = frozen
 	delete(d.snapshotFailures, subj)
 	delete(d.unknownVaults, subj)
@@ -568,6 +568,9 @@ func (s *fastSandboxPolicyServer) subjectLifecycleDegraded() []string {
 		return nil
 	}
 	var reasons []string
+	if s.overlayTx != nil && s.overlayTx.unconfirmed {
+		reasons = append(reasons, "operator_policy_publication_unconfirmed")
+	}
 	publicationReasons := make(map[string]bool)
 	for _, reason := range s.subjectDrain.promotionFailures {
 		if !publicationReasons[reason] {
