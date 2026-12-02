@@ -52,9 +52,16 @@ func StartActiveSocketServerRequestAware(
 	return startActiveSocketServer(activeHandler, resolveHandler, nil, socketPath, socketGID)
 }
 
-// StartFastSandboxActiveSocketServer also serves the subject receiver's private
-// per-request HTTP origin checks. No public TCP or sidecar listener mounts it.
-func StartFastSandboxActiveSocketServer(
+// StartFastSandboxActiveSocketServer serves the Fast Sandbox subject receiver.
+func StartFastSandboxActiveSocketServer(active func(http.ResponseWriter, *http.Request),
+	resolve, origin http.Handler, path string, gid int,
+) (*http.Server, func(context.Context) error, error) {
+	return StartActiveSocketServerWithOrigins(active, resolve, origin, path, gid)
+}
+
+// StartActiveSocketServerWithOrigins also serves the credential receiver's
+// per-request HTTP origin checks. No public TCP listener mounts it.
+func StartActiveSocketServerWithOrigins(
 	activeHandler func(http.ResponseWriter, *http.Request),
 	resolveHandler, originHandler http.Handler, socketPath string, socketGID int,
 ) (*http.Server, func(context.Context) error, error) {

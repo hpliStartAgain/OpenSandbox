@@ -277,6 +277,41 @@ func assertRevisionChildSnapshotAdmission(
 	return report
 }
 
+func TestSidecarHTTPOriginScopeFollowsAcknowledgedChild(t *testing.T) {
+	s := revisionIntegrationServer(t)
+	m, child, config := revisionIntegrationLaunchConfig(t, s, func(cfg *revisionruntime.ProcessSessionConfig) {
+		cfg.LiveAdmission = true
+		cfg.TLSCapacity = 8
+		cfg.RequestCapacity = 8
+		cfg.DrainTimeoutSeconds = 1
+	})
+	// Exercise the production session's Coordinator accessor.
+	m.revisionSession = m.revisionSession.(*revisionObservedSession).revisionProcessSession
+	s.setRevisionMitm(m)
+	before := s.originsForDNS()
+	require.NotNil(t, before)
+	pid := child.running.Cmd.Process.Pid
+	auth := "Bearer " + config.SessionToken
+	s.mu.Lock()
+	owner := s.currentHTTPOriginsLocked(pid, auth)
+	wrongChild := s.currentHTTPOriginsLocked(pid+1, auth)
+	wrongSession := s.currentHTTPOriginsLocked(pid, "Bearer other")
+	s.mu.Unlock()
+	require.NotNil(t, owner)
+	require.Same(t, before, owner.leases)
+	require.Nil(t, wrongChild)
+	require.Nil(t, wrongSession)
+
+	_, err := s.mutateRevisionVault(mutationContext(t), m, prepareEmptyVault)
+	require.NoError(t, err)
+	after := s.originsForDNS()
+	require.NotNil(t, after)
+	require.NotSame(t, before, after)
+
+	s.revisionRecoveryRequired.Store(true)
+	require.Nil(t, s.originsForDNS())
+}
+
 func TestRevisionVaultMutationIPCChildLifecycle(t *testing.T) {
 	s := revisionIntegrationServer(t)
 	m, child, config := revisionIntegrationLaunch(t, s)
