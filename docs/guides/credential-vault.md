@@ -26,6 +26,10 @@ Docker verifies the sidecar's signed mode before starting the sandbox container.
 
 The sidecar starts once per sandbox. If its process exits, create a new sandbox and reapply its Vault from the application's credential source. Pausing and resuming a running Docker sandbox preserves the same process. To roll back new sandbox creation, set `credential_proxy_interception_mode = "all"`, remove `credential_proxy_passthrough_hosts`, and restart the lifecycle servers. Existing sandboxes retain their mode. With the setting absent, the server preserves the image's existing behavior, normally `all`.
 
+### Previewing TLS interception before migration
+
+On an egress instance running explicit `all` mode, set `OPENSANDBOX_EGRESS_MITMPROXY_SHADOW=true` before startup and enable the existing egress metrics exporter. The counter `egress.mitm.shadow.requests_total` groups observed HTTPS/443 requests by `decision` and `reason`. A matching TLS binding host contributes to `decrypt`, and an unbound host contributes to `passthrough`. Inspect `unavailable` separately when the Vault lookup or SNI was inconclusive. This is a request-weighted estimate from traffic that reached the HTTP hook. Connections with no parsed request do not contribute, and several requests on one connection produce several observations.
+
 ## Reading the effective interception mode
 
 A sandbox detail request (`GET /v1/sandboxes/{sandboxId}`) can return `"credentialProxy": {"interceptionMode":"credential-bound"}` when a running Docker or Kubernetes sidecar confirms its effective mode. The lifecycle server checks a fresh authenticated response from that sandbox's sidecar. Mode selection stays with the operator. An older server, an older sidecar, a sandbox created before readback credentials were provisioned, or an unavailable runtime can omit the whole field. Treat omission as unknown. List and create responses do not perform this check.
