@@ -310,7 +310,7 @@ func TestTransitionHeaderlessRelayCannotAdoptSuccessor(t *testing.T) {
 			result := transitionRequest(h.srv, context.Background(), method, constants.VaultRelayPathPrefix+snapshotTestUID, body)
 			handler := "readRelayVault"
 			if method != http.MethodGet {
-				handler = "handleVaultRelayWrite.func1"
+				handler = "handleVaultRelayWrite"
 			}
 			transitionWaitForMutex(t, handler)
 			// Model the completed publication while the request is queued: registry,
