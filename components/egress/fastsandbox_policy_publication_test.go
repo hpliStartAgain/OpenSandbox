@@ -514,3 +514,94 @@ func TestFastSandboxCredentialBoundPolicyImportBeforeRegistration(t *testing.T) 
 	_, registered := s.reg.Fence(subj)
 	require.False(t, registered)
 }
+
+type unconfirmedPolicyUnseal struct{ vaultFileStore }
+
+func (f unconfirmedPolicyUnseal) Restore(image *policy.PolicyFileSnapshot) (policy.FileMutationState, error) {
+	state, err := f.vaultFileStore.Restore(image)
+	if err != nil {
+		return state, err
+	}
+	return policy.FileUnknown, errors.New("injected unconfirmed marker unlink")
+}
+
+func TestFastSandboxCredentialBoundPreRegistrationPolicyUnseal(t *testing.T) {
+	s, _, _ := policyPublicationServer(t, "")
+	subj := subject.FromSandboxUID(testUID)
+	source := filepath.Join(t.TempDir(), "bundle.json")
+	importBody := snapshotBody(t, testUID, testFenceR, testFenceA, "POLICY_IMPORT", source)
+	writeBundle := func(revision int64, body string) {
+		t.Helper()
+		data, err := policy.EncodePolicyFile("source", "attachment", revision, []byte(body))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(source, data, 0600))
+	}
+
+	writeBundle(5, policyAllowAlt())
+	require.Equal(t, http.StatusOK, doAction(t, s, importBody).Code)
+	require.NoError(t, s.policyFiles.seal(subj))
+	marker, err := s.policyFiles.markerFor(subj)
+	require.NoError(t, err)
+	newFile := s.policyFiles.newFile
+	s.policyFiles.newFile = func(path string) (vaultFileStore, error) {
+		f, err := newFile(path)
+		if err == nil && path == marker {
+			return unconfirmedPolicyUnseal{f}, nil
+		}
+		return f, err
+	}
+
+	writeBundle(6, policyAllow())
+	require.Equal(t, http.StatusServiceUnavailable, doAction(t, s, importBody).Code)
+	require.NoFileExists(t, marker)
+	file, err := s.policyFiles.storeFor(subj)
+	require.NoError(t, err)
+	landed, err := file.Snapshot()
+	require.NoError(t, err)
+	doc, body, err := policy.DecodePolicyFile(landed.Data())
+	require.NoError(t, err)
+	require.Equal(t, int64(6), doc.Revision)
+	require.Equal(t, testFenceR, doc.Incarnation)
+	require.Equal(t, testFenceA, doc.AttachmentID)
+	require.JSONEq(t, policyAllow(), string(body))
+	require.Equal(t, http.StatusServiceUnavailable, doAction(t, s, importBody).Code)
+	writeBundle(6, policyAllowAlt())
+	require.Equal(t, http.StatusConflict, doAction(t, s, importBody).Code)
+
+	s.policyFiles.newFile = newFile
+	writeBundle(6, `{"egress":[{"target":"API.EXAMPLE.COM.","action":"allow"}]}`)
+	require.Equal(t, http.StatusOK, doAction(t, s, importBody).Code)
+	after, err := file.Snapshot()
+	require.NoError(t, err)
+	require.Equal(t, landed.Data(), after.Data())
+	require.NoFileExists(t, marker)
+}
+
+func TestFastSandboxCredentialBoundPolicyImportRegistrationGap(t *testing.T) {
+	s, _, _ := policyPublicationServer(t, "internal_error")
+	bindPublicationSubject(t, s, testUID, testIP, true)
+	subj := subject.FromSandboxUID(testUID)
+	source := filepath.Join(t.TempDir(), "bundle.json")
+	require.Equal(t, http.StatusOK, doAction(t, s, snapshotBody(t, testUID, testFenceR, testFenceA, "POLICY_EXPORT", source)).Code)
+	file, err := s.policyFiles.storeFor(subj)
+	require.NoError(t, err)
+	prior, err := file.Snapshot()
+	require.NoError(t, err)
+	s.mu.Lock()
+	registration := s.subjectDrain.registrations[subj]
+	delete(s.subjectDrain.registrations, subj)
+	s.mu.Unlock()
+
+	importBody := snapshotBody(t, testUID, testFenceR, testFenceA, "POLICY_IMPORT", source)
+	require.Equal(t, http.StatusServiceUnavailable, doAction(t, s, importBody).Code)
+	require.Equal(t, http.StatusConflict, doAction(t, s, snapshotBody(t, testUID, snapshotResumeR, snapshotResumeA, "POLICY_IMPORT", source)).Code)
+	require.True(t, s.policyFiles.isSealed(subj))
+	after, err := file.Snapshot()
+	require.NoError(t, err)
+	require.Equal(t, prior.Data(), after.Data())
+	s.mu.Lock()
+	s.subjectDrain.registrations[subj] = registration
+	s.mu.Unlock()
+	require.Equal(t, http.StatusOK, doAction(t, s, importBody).Code)
+	require.False(t, s.policyFiles.isSealed(subj))
+}

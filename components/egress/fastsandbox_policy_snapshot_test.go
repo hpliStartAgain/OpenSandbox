@@ -337,6 +337,19 @@ func TestPolicySnapshotImportLandsFileBeforeRegistration(t *testing.T) {
 	assert.Equal(t, "deny", reg_UserEvaluate(h.srv, s, "api.example.com"), "the bundle policy, not the bootstrap input, is enforced")
 }
 
+func TestPolicySnapshotLegacyImportBeforeRegistrationCanReplaceSameRevision(t *testing.T) {
+	h := newPolicyPersistHarness(t)
+	source := filepath.Join(t.TempDir(), "bundle.json")
+	importBody := policySnapshotBody(t, policyTestUID, snapshotResumeR, snapshotResumeA, "POLICY_IMPORT", source, nil)
+	h.seedPolicyBundle(t, source, 5, policyAllow())
+	require.Equal(t, http.StatusOK, doAction(t, h.srv, importBody).Code)
+	h.seedPolicyBundle(t, source, 5, policyAllowAlt())
+	require.Equal(t, http.StatusOK, doAction(t, h.srv, importBody).Code)
+	doc, body := decodePolicyFile(t, h.fileFor(policyTestUID))
+	require.Equal(t, int64(5), doc.Revision)
+	require.JSONEq(t, policyAllowAlt(), string(body))
+}
+
 func TestPolicySnapshotImportAfterSetBindingInstallsAndUnseals(t *testing.T) {
 	h := newPolicyPersistHarness(t)
 	h.readySubject(t, policyTestUID, vaultTestIP)
