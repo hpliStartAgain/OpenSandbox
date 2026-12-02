@@ -61,6 +61,7 @@ _SYSTEM_MODULES = (
     "mitmproxy",
     "mitmproxy.tls",
     "credential_bound",
+    "h2_transport_owner",
     "revision_ipc",
     "revision_publication",
     "revision_receiver",
@@ -350,6 +351,21 @@ class CredentialBoundTLSTest(unittest.TestCase):
         self.assertFalse(data.ignore_connection)
         self.assertFalse(data.client_conn.closed)
         self.assertIsNotNone(self.runtime.token_for(data.client_conn))
+
+    def test_repeated_handshake_replaces_exact_connection_token(self) -> None:
+        self._install([_binding("api", "api.example.com", "token-v1")], ["token-v1"], 1)
+        data = _ClientHelloData("api.example.com")
+        self.system.tls_clienthello(data)
+        first = self.runtime.token_for(data.client_conn)
+        self.assertIs(self.runtime._connection_for_token(first), data.client_conn)
+        self.assertIsNone(self.runtime._connection_for_token(replace(first)))
+        self.system.tls_clienthello(data)
+        second = self.runtime.token_for(data.client_conn)
+        self.assertIsNot(first, second)
+        self.assertIsNone(self.runtime._connection_for_token(first))
+        self.assertIs(self.runtime._connection_for_token(second), data.client_conn)
+        self.runtime.client_disconnected(data.client_conn)
+        self.assertIsNone(self.runtime._connection_for_token(second))
 
     def test_unbound_host_passes_through(self) -> None:
         self._install([_binding("api", "api.example.com", "token-v1")], ["token-v1"], 1)
