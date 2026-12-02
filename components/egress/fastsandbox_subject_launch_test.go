@@ -176,7 +176,7 @@ func TestFastSandboxSubjectAddonRestartIntegration(t *testing.T) {
 
 func TestFastSandboxSubjectLaunchFailures(t *testing.T) {
 	t.Run("disabled", func(t *testing.T) {
-		o, err := newFastSandboxSubjectLaunchOwner(false, -1, -1)
+		o, err := newFastSandboxSubjectLaunchOwner(fastSandboxInterceptionMode{}, "", -1, -1)
 		require.NoError(t, err)
 		require.Nil(t, o)
 	})

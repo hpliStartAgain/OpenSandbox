@@ -132,6 +132,22 @@ class SubjectRuntimeTest(unittest.TestCase):
         environment["OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"] = "[]"
         return environment
 
+    def test_invalid_static_handoff_fails_before_serving(self):
+        key = "OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"
+        for raw in (None, '["Private.example"]', '["b.example","a.example"]'):
+            with self.subTest(raw=raw):
+                env = self.admission_environment()
+                if raw is None:
+                    del env[key]
+                else:
+                    env[key] = raw
+                with patch.dict(os.environ, env, clear=True), patch("credential_bound.validate_live_options"):
+                    with self.assertRaises(SystemExit) as failure:
+                        addon.load(None)
+                self.assertEqual(str(failure.exception), addon._ERROR)
+                self.assertFalse(os.path.exists(self.bundle["SOCKET"]))
+                self.assertIsNone(addon._owner)
+
     def test_admission_loop_starts_once_reaches_registry_and_stops(self):
         import subject_admission
         self.assertEqual(self.drain_threads(), [])

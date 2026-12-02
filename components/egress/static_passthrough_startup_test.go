@@ -15,6 +15,9 @@
 package main
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
@@ -46,6 +49,42 @@ func TestStaticPassthroughStartupRejectsBeforeRecovery(t *testing.T) {
 			require.Nil(t, handler)
 			require.Contains(t, err.Error(), constants.EnvMitmproxyPassthroughHosts)
 			require.NotContains(t, err.Error(), "private.example.com")
+		})
+	}
+}
+
+func TestFSBStaticPassthroughStartup(t *testing.T) {
+	const child = "OPENSANDBOX_TEST_FSB_STATIC_STARTUP"
+	if os.Getenv(child) == "1" {
+		fsbMitmproxyHome = func() (string, error) { return os.Getenv(constants.EnvEgressPolicyDir), nil }
+		main()
+		return
+	}
+	for _, tc := range []struct{ name, mode, version, raw, diagnostic string }{
+		{"default", "", "", `["*.Private.example.","PRIVATE.example"]`, "strict owner records exist"},
+		{"explicit", "credential-bound", constants.ActionsAPIVersion, `[]`, "strict owner records exist"},
+		{"invalid", "credential-bound", "", `["https://private.example"]`, mitmpassthrough.ErrInvalid.Error()},
+		{"empty-text", "", "", "", mitmpassthrough.ErrInvalid.Error()},
+		{"legacy-all", "all", "", `[]`, "requires Fast Sandbox credential-bound with Actions v1"},
+		{"v2", "credential-bound", constants.ActionsAPIVersionV2, `[]`, "requires Fast Sandbox credential-bound with Actions v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearFSBInterceptionEnv(t)
+			t.Setenv(child, "1")
+			t.Setenv(constants.EnvEgressProfile, constants.ProfileFastSandbox)
+			if tc.mode != "" {
+				t.Setenv(constants.EnvFSBInterceptionMode, tc.mode)
+			}
+			t.Setenv(constants.EnvFastSandboxActionsAPIVersion, tc.version)
+			t.Setenv(constants.EnvMitmproxyPassthroughHosts, tc.raw)
+			dir := t.TempDir()
+			t.Setenv(constants.EnvEgressPolicyDir, dir)
+			// Stop admitted configurations at the next startup check, before networking.
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "fixture.json.owner"), nil, 0600))
+			out, err := exec.Command(os.Args[0], "-test.run=^TestFSBStaticPassthroughStartup$").CombinedOutput()
+			require.Error(t, err)
+			require.Contains(t, string(out), tc.diagnostic)
+			require.NotContains(t, string(out), "private.example")
 		})
 	}
 }

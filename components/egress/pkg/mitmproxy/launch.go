@@ -147,6 +147,7 @@ type SubjectRevisionIPCConfig struct {
 	MaxSubjects           int
 	MaxSnapshotBytes      int
 	RetainedPayloadBudget int64
+	StaticPassthrough     mitmpassthrough.Config
 	TLSAdmission          bool
 	TLSCapacity           int
 	ProcessTLSCapacity    int
@@ -166,6 +167,9 @@ func validateSubjectRevisionIPCConfig(cfg Config) error {
 		subject.MaxSubjects <= 0 || subject.MaxSnapshotBytes <= 0 ||
 		int64(subject.MaxSubjects) > math.MaxInt64/2/int64(subject.MaxSnapshotBytes) ||
 		subject.RetainedPayloadBudget < 2*int64(subject.MaxSubjects)*int64(subject.MaxSnapshotBytes) {
+		return errInvalidRevisionIPCConfig
+	}
+	if !subject.TLSAdmission && !subject.StaticPassthrough.Empty() {
 		return errInvalidRevisionIPCConfig
 	}
 	if subject.TLSAdmission && (subject.TLSCapacity < 1 || subject.TLSCapacity > 1<<20 ||
@@ -229,12 +233,7 @@ func buildMitmdumpChildEnv(base []string, home string, cfg Config) []string {
 			subjectRevisionEnvPrefix+"TLS_CAPACITY="+strconv.Itoa(s.TLSCapacity),
 			subjectRevisionEnvPrefix+"PROCESS_TLS_CAPACITY="+strconv.Itoa(s.ProcessTLSCapacity),
 			subjectRevisionEnvPrefix+"DRAIN_TIMEOUT_SECONDS="+strconv.Itoa(s.DrainTimeoutSeconds),
-			// The child reads its static passthrough policy only from this
-			// handoff: inheritance is stripped above and main.go rejects an
-			// operator-set value for fast-sandbox, so the policy is empty.
-			// parse_handoff treats a missing value as an error, including for
-			// an empty policy, so admission must ship it explicitly.
-			constants.EnvMitmproxyPassthroughHosts+"=[]")
+			constants.EnvMitmproxyPassthroughHosts+"="+s.StaticPassthrough.JSON())
 	}
 	return clean
 }

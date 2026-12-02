@@ -42,7 +42,7 @@ import (
 // unset. A missing or unloadable pinned CA fails the MITM addon closed — the
 // error is returned (the caller keeps egress serving) and the gate carries the
 // explicit addon-down reason; mitmdump is never allowed to generate a CA.
-func startFastSandboxMitmproxyIfEnabled(gate *mitmproxy.HealthGate) (*mitmTransparent, error) {
+func startFastSandboxMitmproxyIfEnabled(gate *mitmproxy.HealthGate, mode fastSandboxInterceptionMode) (*mitmTransparent, error) {
 	if !constants.IsTruthy(os.Getenv(constants.EnvMitmproxyTransparent)) {
 		return nil, nil
 	}
@@ -71,8 +71,7 @@ func startFastSandboxMitmproxyIfEnabled(gate *mitmproxy.HealthGate) (*mitmTransp
 		ScriptPaths: parseScriptPaths(os.Getenv(constants.EnvMitmproxyScript)),
 	}
 	// Keep the legacy launch path byte-for-byte when the experiment is off.
-	subjectOwner, err := newFastSandboxSubjectLaunchOwner(
-		constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime)), int(mpUID), int(mpGID))
+	subjectOwner, err := newFastSandboxSubjectLaunchOwner(mode, defaultRevisionSessionParent, int(mpUID), int(mpGID))
 	if err != nil {
 		return nil, fmt.Errorf("configure subject receiver: %w", err)
 	}
