@@ -163,6 +163,54 @@ func (a *Applier) EndPolicyCutover(ctx context.Context, gate *PolicyCutover) err
 	return nil
 }
 
+// ReleaseOverlayCutovers opens the agreed active membership in one kernel
+// transaction. Deny-first registrations receive a fresh lifecycle token.
+func (a *Applier) ReleaseOverlayCutovers(ctx context.Context, gates map[subject.Subject]*PolicyCutover) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var batch strings.Builder
+	for subj, gate := range gates {
+		inst, ok := a.subjects[subj]
+		if !ok || gate == nil || inst.gate != gate || !gate.confirmed || gate.implicit {
+			return errors.New("overlay policy cutover changed")
+		}
+		if inst.pol != nil {
+			writeOpenCutover(&batch, inst.att.IP)
+		}
+	}
+	if batch.Len() > 0 {
+		if _, err := a.run(ctx, batch.String()); err != nil {
+			// The release may have reached the kernel. Reassert every
+			// affected gate now and require independent confirmation on
+			// the next Begin if even the repair outcome is uncertain.
+			var restore strings.Builder
+			for subj, gate := range gates {
+				inst := a.subjects[subj]
+				if inst.pol != nil {
+					gate.confirmed = false
+					fmt.Fprintf(&restore, "add element inet %s cutover_%s { %s }\n", TableName, cutoverFamily(inst.att.IP), inst.att.IP)
+				}
+			}
+			if _, repairErr := a.run(ctx, restore.String()); repairErr == nil {
+				for _, gate := range gates {
+					gate.confirmed = true
+				}
+			}
+			return err
+		}
+	}
+	for subj := range gates {
+		inst := a.subjects[subj]
+		inst.gate = nil
+		if inst.pol == nil {
+			inst.gate = &PolicyCutover{subject: subj, implicit: true, confirmed: true}
+		}
+		inst.dns = &dnsEpoch{}
+		a.subjects[subj] = inst
+	}
+	return nil
+}
+
 func cutoverFamily(ip netip.Addr) string {
 	if ip.Is4() {
 		return "v4"
@@ -170,11 +218,20 @@ func cutoverFamily(ip netip.Addr) string {
 	return "v6"
 }
 
-func writeCutoverHeader(b *strings.Builder) {
+func writeCutoverHeader(b *strings.Builder, floor []policy.PortRange) {
+	// The platform cap is shared by all reviewed registrations. Check the
+	// original TCP port on both the request and reply leg after a reload.
+	fmt.Fprintf(b, "add chain inet %s reviewed_port_floor\n", TableName)
+	if len(floor) != 0 {
+		ports := make([]string, 0, len(floor))
+		for _, r := range floor {
+			ports = append(ports, fmt.Sprintf("%d-%d", r.Lo, r.Hi))
+		}
+		fmt.Fprintf(b, "add rule inet %s reviewed_port_floor meta l4proto tcp ct original proto-dst { %s } drop\n", TableName, strings.Join(ports, ", "))
+	}
 	for _, f := range []string{"v4", "v6"} {
 		fmt.Fprintf(b, "add set inet %s cutover_%s { type ip%s_addr; }\n", TableName, f, f)
 		fmt.Fprintf(b, "add map inet %s reviewed_%s { type ip%s_addr : verdict; }\n", TableName, f, f)
-		fmt.Fprintf(b, "add map inet %s forward_review_%s { type ip%s_addr : verdict; }\n", TableName, f, f)
 	}
 	// Before DNAT and after conntrack lookup. Local DNS/MITM replies do
 	// not traverse PREROUTING and need the same checks on OUTPUT.
@@ -193,30 +250,26 @@ func writeCutoverHeader(b *strings.Builder) {
 // reply leg. Restrict local delivery to intercepted TCP. The gateway DNS
 // service has its own policy dispatcher.
 func writeReviewedEstablished(b *strings.Builder, chain, condition string) {
-	table := "reviewed"
-	if chain == dispatchChain {
-		table = "forward_review"
-	}
 	for _, f := range []struct{ expr, family string }{{"ip", "v4"}, {"ip6", "v6"}} {
-		fmt.Fprintf(b, "add rule inet %s %s %sct state established,related ct original %s saddr vmap @%s_%s\n",
-			TableName, chain, condition, f.expr, table, f.family)
+		fmt.Fprintf(b, "add rule inet %s %s %sct state established,related ct original %s saddr vmap @reviewed_%s\n",
+			TableName, chain, condition, f.expr, f.family)
 	}
 }
 
-// FORWARD can drop or return to its bridge hook. An explicit accept from
-// a jumped INPUT verdict chain is only appropriate for local delivery.
-func writeForwardReview(b *strings.Builder, s subject.Subject, pol *policy.NetworkPolicy) {
+// A permitted connection returns to its hook's established rule, including
+// bridged FORWARD traffic where an explicit accept would change traversal.
+func writeEstablishedReview(b *strings.Builder, s subject.Subject, pol *policy.NetworkPolicy) {
 	chain := subjectChain(s) + "_review"
 	fmt.Fprintf(b, "add chain inet %s %s\nflush chain inet %s %s\n", TableName, chain, TableName, chain)
+	fmt.Fprintf(b, "add rule inet %s %s jump reviewed_port_floor\n", TableName, chain)
 	writeOriginalDestinationRules(b, s, pol, chain, "return")
 }
 
 func writeCutoverMember(b *strings.Builder, s subject.Subject, inst installedSubject) {
 	f := cutoverFamily(inst.att.IP)
 	if inst.reviewEstablished {
-		writeForwardReview(b, s, inst.pol)
-		fmt.Fprintf(b, "add element inet %s forward_review_%s { %s : jump %s_review }\n", TableName, f, inst.att.IP, subjectChain(s))
-		fmt.Fprintf(b, "add element inet %s reviewed_%s { %s : jump %s }\n", TableName, f, inst.att.IP, subjectChainIn(s))
+		writeEstablishedReview(b, s, inst.pol)
+		fmt.Fprintf(b, "add element inet %s reviewed_%s { %s : jump %s_review }\n", TableName, f, inst.att.IP, subjectChain(s))
 	}
 	if inst.gate != nil {
 		fmt.Fprintf(b, "add element inet %s cutover_%s { %s }\n", TableName, f, inst.att.IP)
@@ -234,9 +287,8 @@ func writeRemoveCutover(b *strings.Builder, s subject.Subject, inst installedSub
 	if inst.reviewEstablished {
 		// The first gate installation itself may have returned an uncertain error.
 		writeCutoverMember(b, s, inst)
-		fmt.Fprintf(b, "delete element inet %s forward_review_%s { %s }\n", TableName, cutoverFamily(inst.att.IP), inst.att.IP)
-		fmt.Fprintf(b, "delete chain inet %s %s_review\n", TableName, subjectChain(s))
 		fmt.Fprintf(b, "delete element inet %s reviewed_%s { %s }\n", TableName, cutoverFamily(inst.att.IP), inst.att.IP)
+		fmt.Fprintf(b, "delete chain inet %s %s_review\n", TableName, subjectChain(s))
 		if inst.gate != nil {
 			writeOpenCutover(b, inst.att.IP)
 		}

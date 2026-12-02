@@ -51,7 +51,7 @@ func TestSubjectCutoverKernelFlows(t *testing.T) {
 	default:
 		t.Skip("requires nft, iproute2 and private network/mount namespaces")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 55*time.Second)
 	defer cancel()
 	setup := `
 mount -t tmpfs none /run
@@ -191,8 +191,34 @@ EOF
 	// A successor policy permits fresh direct and redirected connections.
 	require.NoError(t, a.ApplyPolicy(ctx, s, pol))
 	require.NoError(t, a.AddResolvedIPs(ctx, s, "example.com", lease))
-	connect("10.88.0.2", "18080", "ready")("echo")
-	connect("10.88.0.2", "80", "ready")("echo")
+	direct = connect("10.88.0.2", "18080", "ready")
+	redirect = connect("10.88.0.2", "80", "ready")
+	direct("echo")
+	redirect("echo")
+
+	// The operator cut closes both subjects before replacing their shared
+	// table. The port cap reviews both directions of pre-existing TCP
+	// connections, including packets redirected to the local proxy.
+	gates := make(map[subject.Subject]*PolicyCutover)
+	for _, member := range []subject.Subject{s, other} {
+		gates[member], err = a.BeginPolicyCutover(ctx, member)
+		require.NoError(t, err)
+	}
+	direct("blocked")
+	otherDirect("blocked")
+	floor := []policy.PortRange{{Lo: 80, Hi: 80}, {Lo: 18080, Hi: 18080}}
+	limited := policy.MergeAlwaysOverlay(allow, []policy.EgressRule{policy.NewPortFloorDenyRule(floor)}, nil)
+	require.NoError(t, a.ApplyAlwaysRulesReload(ctx, floor, map[subject.Subject]*policy.NetworkPolicy{s: limited, other: limited}))
+	redirect("blocked")
+	require.NoError(t, a.ReleaseOverlayCutovers(ctx, gates))
+	direct("blocked")
+	redirect("blocked")
+	otherDirect("blocked")
+	connect("10.88.0.3", "80", "blocked")
+	_, allowedListener := start("peer", "listen", "10.89.0.2:18082", "")
+	require.Equal(t, "ready", read(allowedListener))
+	connect("10.88.0.2", "18082", "ready")("echo")
+	connect("10.88.0.3", "18082", "ready")("echo")
 }
 
 func TestSubjectCutoverSocket(t *testing.T) {

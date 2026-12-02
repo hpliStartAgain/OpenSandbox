@@ -114,3 +114,28 @@ func TestSubjectCutoverAmbiguityAndRebuild(t *testing.T) {
 	r.fail = nil
 	require.NoError(t, a.EndPolicyCutover(ctx, g))
 }
+
+func TestOverlayReleaseUnknownRequiresReconfirmation(t *testing.T) {
+	r := &fakeRunner{}
+	a := NewApplier(r.Run, Options{SubjectCutover: true, MitmRedirectPort: 18081})
+	ctx := context.Background()
+	s := subject.FromSandboxUID("subject")
+	att := testSlot("slot", "10.0.0.5")
+	require.NoError(t, a.ApplyDenyFirst(ctx, s, att))
+	require.NoError(t, a.ApplyPolicy(ctx, s, policy.DefaultDenyPolicy()))
+	gate, err := a.BeginPolicyCutover(ctx, s)
+	require.NoError(t, err)
+	gates := map[subject.Subject]*PolicyCutover{s: gate}
+	r.fail = func(string) error { return errors.New("unconfirmed kernel result") }
+	require.Error(t, a.ReleaseOverlayCutovers(ctx, gates))
+	require.Contains(t, r.last(), "add element inet opensandbox-fast-sandbox cutover_v4 { 10.0.0.5 }")
+	require.NotContains(t, r.last(), "delete element")
+	require.Nil(t, a.DNSReplyPermit(s, att.IP))
+	r.fail = nil
+	require.Error(t, a.ReleaseOverlayCutovers(ctx, gates))
+	again, err := a.BeginPolicyCutover(ctx, s)
+	require.NoError(t, err)
+	require.Same(t, gate, again)
+	require.NoError(t, a.ReleaseOverlayCutovers(ctx, gates))
+	require.NotNil(t, a.DNSReplyPermit(s, att.IP))
+}

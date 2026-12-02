@@ -397,7 +397,7 @@ func (a *Applier) ApplyPolicyAtCutover(ctx context.Context, s subject.Subject, p
 		return err
 	}
 	if inst.reviewEstablished {
-		writeForwardReview(&b, s, pol)
+		writeEstablishedReview(&b, s, pol)
 	}
 	if inst.gate != nil && inst.gate.implicit {
 		writeOpenCutover(&b, inst.att.IP)
@@ -636,7 +636,7 @@ func (a *Applier) writeTableHeader(b *strings.Builder) error {
 		if a.opts.MitmRedirectPort <= 0 {
 			return fmt.Errorf("subject policy cutover requires the interception input chain")
 		}
-		writeCutoverHeader(b)
+		writeCutoverHeader(b, a.opts.PortFloorDenyRanges)
 		writeReviewedEstablished(b, "cutover_output", fmt.Sprintf("ct status dnat tcp sport %d ", a.opts.MitmRedirectPort))
 	}
 	fmt.Fprintf(b, "add map inet %s %s { type ipv4_addr : verdict; }\n", TableName, dispatchV4Map)
