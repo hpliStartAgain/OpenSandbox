@@ -515,7 +515,7 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
     def assert_released(self, f):
         self.assertIsNone(f.process.token_for(f.ctx.client))
         self.assertIsNone(f.process.h2_for(f.ctx.client))
-        self.assertIsNone(f.process._connection_for_serial(f.item.token.serial))
+        self.assertIsNone(f.process._connection_for_token(f.item.token))
         self.assertEqual(f.process.registry.count, 0)
         self.assertEqual(f.process.registry.request_count, 0)
         self.assertNotIn(f.item.task, f.process._h2_transports)
