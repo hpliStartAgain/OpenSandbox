@@ -176,6 +176,54 @@ def pool_mode_for(profile):
     return "legacy" if profile == "firecracker-egress-pool" else "resource-aware"
 
 
+@unittest.skipUnless(HAVE_JQ, "jq required")
+class PrivateH2FixtureTest(ShellCase):
+    IMAGE = "localhost/opensandbox/egress:t17-h2-acceptance"
+
+    def test_only_the_fixture_image_selects_h2(self):
+        self.assertEqual(self.sourced("cb_h2_fixture", check=False).returncode, 1)
+        self.sourced("cb_h2_fixture", EGRESS_IMAGE=self.IMAGE)
+        rejected = self.sourced('credential_bound_stage native tpl native', check=False,
+                                EGRESS_IMAGE=self.IMAGE, EGRESS_INTERCEPTION_MODE="all")
+        self.assertNotEqual(rejected.returncode, 0)
+
+    def test_response_requires_peer_stream_identity_and_origin_credential(self):
+        receipt = {"ok": True, "verified": True, "connects": 1, "leaf_sha256": "a" * 64,
+                   "alpn": "h2", "socket_id": "guest", "local_port": 5000,
+                   "last": {"status": 200, "stream_id": 1, "origin": {
+                       "tag": "h2-a", "cred": "code-a", "credential_headers": ["x-api-key"]}}}
+        script = ('source "$SCRIPT_DIR/verify/credential-bound.sh"\n'
+                  'CB_RC=0; CB_ORIGIN_LEAF=origin; CB_RESULT="$RECEIPT"\n'
+                  'cb_h2_require_response "$CODE" "$STREAM" h2-a')
+        for code, stream, socket_id, good in [("code-a", "1", "guest", True), ("code-b", "1", "guest", False),
+                                               ("code-a", "3", "guest", False), ("code-a", "1", "", False)]:
+            receipt["socket_id"] = socket_id
+            with self.subTest(code=code, stream=stream, socket_id=socket_id):
+                proc = self.sourced(script, check=False, RECEIPT=json.dumps(receipt), CODE=code, STREAM=stream)
+                self.assertEqual(proc.returncode == 0, good, proc.stderr)
+
+    def test_missing_wire_or_reuse_evidence_fails_the_lane(self):
+        for lane, records, expected in [
+            ("native", [{"h2": "PASS"}], "NOT_RUN"),
+            ("overlaybd", [{"ac6": "PASS"}], "NOT_RUN"),
+            ("native", [{"h2": "PASS"}, {"ac6": "PASS"}], "PASS"),
+        ]:
+            with self.subTest(lane=lane, records=records):
+                lines = "\n".join(json.dumps(row) for row in records)
+                proc = self.sourced(
+                    'cb_h2_report_begin "$LANE" tpl\n'
+                    'echo "$CB_H2_REPORT" > "$WORK/report-path"\n'
+                    'printf "%s\\n" "$RECORDS" >> "$CB_H2_REPORT"\ncb_h2_finish "$LANE"',
+                    check=False, EGRESS_IMAGE=self.IMAGE, LANE=lane, RECORDS=lines)
+                self.assertEqual(proc.returncode == 0, expected == "PASS", proc.stderr)
+                with open(os.path.join(self.work, "report-path")) as handle:
+                    path = handle.read().strip()
+                with open(path) as handle:
+                    rows = [json.loads(line) for line in handle]
+                self.assertEqual(rows[0]["lane"], lane)
+                self.assertEqual(rows[-1]["status"], expected)
+
+
 class RenderPoolTest(ShellCase):
     def render(self, profile, mode, oci="1", warm="0", script=ENV_SH):
         return self.sourced(RENDER, script=script, EGRESS_INTERCEPTION_MODE=mode,

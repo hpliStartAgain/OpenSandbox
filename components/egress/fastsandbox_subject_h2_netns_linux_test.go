@@ -191,9 +191,17 @@ func TestFastSandboxPrivateSubjectH2Namespace(t *testing.T) {
 		command("nft", "add", "rule", "ip", table, "out", "ip", "saddr", src, "ip", "daddr", originIP, "tcp", "dport", "443", "dnat", "to", fmt.Sprintf("127.0.0.1:%d", listen))
 	}
 	s, _, _ := fastSandboxTestServer(t)
-	o := subjectTestOwner(t)
-	o.cfg.tlsAdmission, o.cfg.subjectH2Streams, o.cfg.processH2Streams = true, 2, 3
-	o.stop = func(r *mitmproxy.Running) { mitmproxy.GracefulShutdown(r, time.Second) }
+	parent, err := os.MkdirTemp("", "fsb-h2-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(parent)) })
+	o, err := newFastSandboxSubjectLaunchOwner(fastSandboxInterceptionMode{installReceiver: true, credentialBound: true}, parent, os.Getuid(), os.Getgid())
+	require.NoError(t, err)
+	if !fastSandboxPrivateH2Fixture {
+		require.Zero(t, o.cfg.subjectH2Streams)
+		require.Zero(t, o.cfg.processH2Streams)
+		// An ordinary build can exercise the private receiver only in this test.
+		o.cfg.subjectH2Streams, o.cfg.processH2Streams = 2, 3
+	}
 	caller, err := user.Current()
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

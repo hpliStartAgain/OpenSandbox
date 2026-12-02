@@ -74,6 +74,11 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 	source "$CB_SELF_DIR/vault.sh"
 fi
 
+if ! declare -F cb_h2_fixture >/dev/null; then
+	# shellcheck source=credential-bound-h2.sh
+	source "$CB_SELF_DIR/credential-bound-h2.sh"
+fi
+
 CB_CLIENT_SRC="$CB_SELF_DIR/credential-bound-client.py"
 CB_ORIGIN_SRC="$CB_SELF_DIR/credential-bound-origin.py"
 CB_FIXTURE_LABEL="opensandbox.io/fast-sandbox-env-fixture=credential-bound-origin"
@@ -351,9 +356,9 @@ cb_result_summary() { # closed vocabulary only — never credential material
 
 # --- held connections (one socket across a binding/rotation change)
 
-cb_hold_start() { # <sandbox-id> <name>
+cb_hold_start() { # <sandbox-id> <name> [mode] [guest client file]
 	local out
-	out="$(osb_api command run "$1" --background -o json -- python3 "$CB_GUEST_DIR/client.py" hold \
+	out="$(osb_api command run "$1" --background -o json -- python3 "$CB_GUEST_DIR/${4:-client.py}" "${3:-hold}" \
 		--host "$MITM_ECHO_DOMAIN" --ip "$CB_ORIGIN_IP" --port "$MITM_ECHO_PORT" \
 		--cafile "$CB_GUEST_CAFILE" --tag "$2" --dir "$CB_GUEST_DIR/$2" 2>>"$LOGS_DIR/cb-guest.err")" \
 		|| fail "credential-bound: background hold client $2 failed to start"
@@ -581,6 +586,7 @@ cb_log_scan() { # <values-file> <since-time>
 
 credential_bound_verify() {
 	CB_TEMPLATE_ID="${1:-$TEMPLATE_ID}"
+	if cb_h2_fixture; then cb_h2_report_begin "${2:-native}" "$CB_TEMPLATE_ID"; fi
 	[[ "$(effective_egress_interception_mode)" == "credential-bound" ]] \
 		|| fail "credential-bound verify requires default or EGRESS_INTERCEPTION_MODE=credential-bound"
 	# Credential values must never reach a trace.
@@ -740,8 +746,10 @@ credential_bound_verify() {
 	wait_for "AC5: held connection on A established before the removal (request 1)" 60 cb_hold_read "$sbx_a" hold-a2 r1
 	r1="$CB_RESULT"
 	cb_result_injected "$code_a2" || fail "AC5: A's held connection before the removal not injected with the rotated value ($(cb_result_summary))"
+	if cb_h2_fixture; then cb_h2_before_removal "$sbx_a" "$sbx_b" "$code_a2" "$code_b" "$pod" "$pod_uid"; fi
 	cb_vault_commit PATCH "$sbx_a" "$(jq -n --argjson rev "$rev_a2" '{expectedRevision: $rev, bindings: {delete: ["cbv"]}}')" \
 		"AC5 removal of A's last binding"
+	if cb_h2_fixture; then cb_h2_after_removal "$sbx_a" "$sbx_b" "$code_b" "$pod_uid" "$CB_ACK_REV"; fi
 	cb_hold_release "$sbx_a" hold-a2
 	wait_for "AC5: request 2 on the held decrypted socket completed" 60 cb_hold_read "$sbx_a" hold-a2 r2
 	r2="$CB_RESULT"
@@ -786,6 +794,10 @@ credential_bound_verify() {
 		if cb_ac6_reused "$sbx_c" "$uid_p" "$ip_p" "$pod_uid"; then
 			pass "AC6: source address $ip_p on Fastlet Pod UID $pod_uid reused by a new identity ($sbx_c) — origin leaf, no old credential"
 			reused=1
+			if cb_h2_fixture; then
+				jq -nc --arg address "$ip_p" --arg uid "$uid_p" --arg next "$sbx_c" --arg pod "$pod_uid" \
+					'{ac6:"PASS",reusedAddress:$address,predecessorUID:$uid,successorSandboxId:$next,fastletPodUID:$pod}' >> "$CB_H2_REPORT"
+			fi
 			break
 		fi
 		# Keep earlier clean-slot choices occupied, including off-Pod ones.
@@ -805,6 +817,7 @@ credential_bound_verify() {
 		cb_kill_sandbox "$id"
 	done
 	cb_cleanup
+	if cb_h2_fixture; then cb_h2_finish "${2:-native}"; fi
 	if [[ -n "$CB_PREV_EXIT_TRAP" ]]; then eval "$CB_PREV_EXIT_TRAP"; else trap - EXIT; fi
 }
 

@@ -77,6 +77,13 @@ func TestFSBInterceptionSessionUsesResolvedMode(t *testing.T) {
 				session, err := newFastSandboxSubjectSession(owner.cfg)
 				require.NoError(t, err)
 				require.Equal(t, tc.want, session.handoff.TLSAdmission)
+				if fastSandboxPrivateH2Fixture {
+					require.Equal(t, 2, session.handoff.SubjectH2Streams)
+					require.Equal(t, 3, session.handoff.ProcessH2Streams)
+				} else {
+					require.Zero(t, session.handoff.SubjectH2Streams)
+					require.Zero(t, session.handoff.ProcessH2Streams)
+				}
 				if tc.want {
 					require.Equal(t, `["a.example.com"]`, session.handoff.StaticPassthrough.JSON())
 					require.Equal(t, 17, session.handoff.TLSCapacity)
