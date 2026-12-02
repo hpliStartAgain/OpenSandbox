@@ -517,7 +517,10 @@ func (s *fastSandboxPolicyServer) stageRegisteredVaultImport(ctx context.Context
 	}
 	store := s.vaultForLocked(subj, fence)
 	entry := s.vaults[subj]
-	if !s.subjectVaultAuthoritativeLocked(subj) || store == nil || entry.fileMeta.version >= credentialvault.VaultFileVersion2 {
+	if entry.fileMeta.version >= credentialvault.VaultFileVersion2 && !entry.vaultStateUnknown {
+		return nil, http.StatusConflict, errors.New("v2 vault state is read-only until lineage-aware writes are supported")
+	}
+	if !s.subjectVaultAuthoritativeLocked(subj) || store == nil {
 		return nil, http.StatusServiceUnavailable, errors.New("published v1 Vault unavailable")
 	}
 	if current := s.subjectDrain.snapshots[subj]; current != nil && current.vaultRevision > vf.Revision {
