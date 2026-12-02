@@ -164,6 +164,8 @@ class AgentSandboxProvider(WorkloadProvider):
         resource_requests: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Create an agent-sandbox Sandbox CRD workload."""
+        if egress_settings and egress_settings.require_credential_bound:
+            raise ValueError("credential-bound startup requires the dedicated BatchSandbox provider")
         if (extensions or {}).get("poolRef", "").strip():
             raise ValueError("poolRef is not supported by agent-sandbox.")
         if image_spec is None:
