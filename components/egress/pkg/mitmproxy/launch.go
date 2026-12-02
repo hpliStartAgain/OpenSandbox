@@ -207,14 +207,14 @@ func buildMitmdumpChildEnv(base []string, home string, cfg Config) []string {
 		// intentionally: the disabled path has no reader for this prefix.
 		return env
 	}
+	s := cfg.SubjectRevisionIPC
 	clean := make([]string, 0, len(env)+12)
 	for _, value := range env {
 		name, _, _ := strings.Cut(value, "=")
-		if !strings.HasPrefix(name, subjectRevisionEnvPrefix) {
+		if !strings.HasPrefix(name, subjectRevisionEnvPrefix) && !(s.TLSAdmission && name == "PYTHONUNBUFFERED") {
 			clean = append(clean, value)
 		}
 	}
-	s := cfg.SubjectRevisionIPC
 	clean = append(clean,
 		subjectRevisionEnvPrefix+"MODE=subject-v2",
 		subjectRevisionEnvPrefix+"SOCKET="+s.SocketPath,
@@ -225,7 +225,8 @@ func buildMitmdumpChildEnv(base []string, home string, cfg Config) []string {
 		subjectRevisionEnvPrefix+"RETAINED_PAYLOAD_BUDGET="+strconv.FormatInt(s.RetainedPayloadBudget, 10),
 	)
 	if s.TLSAdmission {
-		clean = append(clean, subjectRevisionEnvPrefix+"TLS_ADMISSION=true",
+		// mitmdump writes gauge samples to a pipe while the child is running.
+		clean = append(clean, "PYTHONUNBUFFERED=1", subjectRevisionEnvPrefix+"TLS_ADMISSION=true",
 			subjectRevisionEnvPrefix+"TLS_CAPACITY="+strconv.Itoa(s.TLSCapacity),
 			subjectRevisionEnvPrefix+"PROCESS_TLS_CAPACITY="+strconv.Itoa(s.ProcessTLSCapacity),
 			subjectRevisionEnvPrefix+"DRAIN_TIMEOUT_SECONDS="+strconv.Itoa(s.DrainTimeoutSeconds),
