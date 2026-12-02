@@ -115,6 +115,7 @@ class Harness:
         max_streams=100,
         downstream_window=65535,
         local_response=None,
+        subject=None, stream_budget=None,
     ):
         self.client = connection.Client(
             peername=("127.0.0.1", 1),
@@ -149,6 +150,8 @@ class Harness:
         )
         self.root = layers.HttpLayer(self.context, layers.HTTPMode.transparent)
         self.runtime = Runtime(self.client, capacity)
+        self.runtime.registry.subject_key = subject
+        self.runtime.registry.stream_budget = stream_budget
         self.adapter = BoundH2Server(
             self.context.fork(), self.runtime, self.root, self.runtime.token
         )
@@ -394,6 +397,52 @@ class SocketFreeManualPeerStressTests(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             identity.stream_id = 3
         h.assert_no_origin(self)
+
+    def test_shared_stream_permits_cover_pending_resets_and_other_subjects(self):
+        from subject_admission import SubjectStreamBudget
+
+        budget = SubjectStreamBudget(1, 2)
+        def peer(subject, **options):
+            return Harness(subject=subject, stream_budget=budget, **options)
+        held = peer("a", hold={("requestheaders", 1)})
+        held.headers(1)
+        same = peer("a")
+        same.headers(1)
+        self.assertTrue(same.adapter.failed)
+        same.assert_no_origin(self)
+        sibling = peer("b", hold={("requestheaders", 1)})
+        sibling.headers(1)
+        self.assertTrue(budget.holds(sibling.runtime.token, 1))
+        full = peer("c")
+        full.headers(1)
+        self.assertTrue(full.adapter.failed)
+        full.assert_no_origin(self)
+        held.reset(1)
+        self.assertTrue(budget.holds(held.runtime.token, 1), "the paused hook still owns the stream")
+        held.release(("requestheaders", 1))
+        held.tick()
+        self.assertFalse(budget.holds(held.runtime.token, 1))
+        self.assertTrue(budget.holds(sibling.runtime.token, 1))
+        reused = peer("a", deny=True)
+        for sid in range(1, 20, 2):
+            reused.headers(sid, end=True)
+            self.assertFalse(budget.holds(reused.runtime.token, sid))
+        reused.assert_no_origin(self)
+
+    def test_admitted_permit_returns_only_after_buffered_response_finishes(self):
+        from subject_admission import SubjectStreamBudget
+
+        budget = SubjectStreamBudget(1, 1)
+        h = Harness(subject="a", stream_budget=budget, downstream_window=0)
+        h.headers(1, end=True)
+        h.response(1, body=b"data")
+        self.assertTrue(budget.holds(h.runtime.token, 1))
+        self.assertTrue(h.adapter._active)
+        h.peer.increment_flow_control_window(32, stream_id=1)
+        h.flush()
+        h.tick()
+        self.assertFalse(h.adapter._active)
+        self.assertFalse(budget.holds(h.runtime.token, 1))
 
     def test_repeated_refusal_cleans_three_tables_without_history(self):
         h = Harness(deny=True)

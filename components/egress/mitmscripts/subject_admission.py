@@ -67,13 +67,73 @@ class Teardown:
     everything: bool
 
 
+class SubjectStreamBudget:
+    """One process budget, including retired registrations of the same subject."""
+
+    def __init__(self, subject_limit, process_limit):
+        if any(type(n) is not int or not 1 <= n <= 1 << 20 for n in (subject_limit, process_limit)):
+            raise ValueError("invalid subject H2 stream limits")
+        self.subject_limit = subject_limit
+        self.process_limit = process_limit
+        self._lock = threading.Lock()
+        self._counts = {}
+        self._occupied = 0
+        self._connections = {}
+
+    def reserve(self, subject, token, stream_id):
+        with self._lock:
+            count = self._counts.get(subject, 0)
+            if self._occupied >= self.process_limit or count >= self.subject_limit:
+                return False
+            entry = self._connections.get(id(token))
+            if entry is None:
+                entry = (token, subject, set())
+                self._connections[id(token)] = entry
+            if entry[0] is not token or entry[1] != subject or stream_id in entry[2]:
+                return False
+            entry[2].add(stream_id)
+            self._occupied += 1
+            self._counts[subject] = count + 1
+            return True
+
+    def holds(self, token, stream_id):
+        with self._lock:
+            entry = self._connections.get(id(token))
+            return entry is not None and entry[0] is token and stream_id in entry[2]
+
+    def finish(self, token, stream_id=None):
+        # Whole-connection release is called only by the proven terminal owner.
+        with self._lock:
+            entry = self._connections.get(id(token))
+            if entry is None or entry[0] is not token:
+                return
+            _, subject, streams = entry
+            if stream_id is None:
+                released = len(streams)
+                del self._connections[id(token)]
+            elif stream_id in streams:
+                released = 1
+                streams.remove(stream_id)
+                if not streams:
+                    del self._connections[id(token)]
+            else:
+                return
+            self._occupied -= released
+            self._counts[subject] -= released
+            if not self._counts[subject]:
+                del self._counts[subject]
+
+
 class SubjectRegistry(BoundConnectionRegistry):
     """One entry lifetime; invalidation never releases a live transport token."""
 
-    def __init__(self, *, capacity, accounting, static_passthrough,
+    def __init__(self, *, capacity, accounting, static_passthrough, subject_key=None, stream_budget=None,
                  drain_timeout_seconds=DEFAULT_DRAIN_TIMEOUT_SECONDS):
         super().__init__(capacity=capacity, accounting=accounting,
+                         request_capacity=capacity if stream_budget is None else max(capacity, stream_budget.subject_limit),
                          drain_timeout_seconds=drain_timeout_seconds)
+        self.subject_key = subject_key
+        self.stream_budget = stream_budget
         self._static_config = StaticPassthrough(static_passthrough)
         self._dispatch_revision = None
         self._dispatch_snapshot = None
@@ -83,6 +143,12 @@ class SubjectRegistry(BoundConnectionRegistry):
         # admit() skips revalidation only for this exact startup-owned tuple;
         # an equal but distinct tuple must still take the validation path.
         return self._static_config.selectors
+
+    def release(self, token):
+        released = super().release(token)
+        if released and self.stream_budget is not None:
+            self.stream_budget.finish(token)
+        return released
 
     def publish_dispatch(self, snapshot):
         revision = None if snapshot is None else snapshot.revision
