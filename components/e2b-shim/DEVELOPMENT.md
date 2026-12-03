@@ -22,6 +22,21 @@ go vet ./...
 make golint         # golangci-lint (install-golint target included)
 ```
 
+## Operations fixtures and build entrypoints
+
+```bash
+make build
+./bin/e2b-shim version
+bash build.sh
+./bin/e2b-shim version
+go test -count=1 -run 'TestRunServeOperations|TestOperationsSupervisor|TestRunPrivateOperations|TestRunAdapterInitializesEnvd' -v .
+go test -race -count=1 ./...
+go vet ./...
+go build ./...
+```
+
+Both build entrypoints compile the package `.` so the CLI includes its operations supervisor. They preserve platform linker UUID defaults; suppressing `LC_UUID` makes host binaries unlaunchable on current macOS. The fixtures use the normal `run` entrypoint and real loopback TCP listeners with synthetic native/envd servers and separate operations secret refs. They cover split roles, dual-plane metrics in `serve`, `CloseStdin`, filesystem RPCs, unsupported 501, native failure/recovery, a single drain owner and shutdown of an active stream plus the private listener. These checks do not execute a real guest, pinned Python SDK or cluster, and are not attack/bypass reproductions. Record actual binary hashes and complete version evidence separately from source candidate pins.
+
 ## Dependencies
 
 The component currently uses only the standard library. The router uses `httputil.ReverseProxy` and Go `http.Protocols` for HTTP/1.1 and h2c. For future work, prefer maintained community packages over hand-rolled equivalents, and justify each new dependency in its PR:

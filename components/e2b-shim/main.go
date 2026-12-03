@@ -58,6 +58,7 @@ Flags for adapter, router and serve:
   --config string   JSON configuration file (optional)
   --listen string   control/role listen address; overrides environment/file
   --router-listen string  data listen address (required for serve only)
+  --operations-listen string  optional loopback IP:port for read-only operations
 
 See components/e2b-shim/README.md for configuration.
 `
@@ -96,6 +97,7 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "JSON configuration file")
 	listen := fs.String("listen", "", "listen address")
+	operationsListen := fs.String("operations-listen", "", "private operations loopback IP:port")
 	var routerListen string
 	if role == "serve" {
 		fs.StringVar(&routerListen, "router-listen", "", "data listen address")
@@ -117,6 +119,10 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 	if role == "serve" && routerListen == "" {
 		_, _ = io.WriteString(stderr, "e2b-shim serve: --router-listen is required\n")
 		return exitUsage
+	}
+	if err := service.ValidateOperationsListen(*operationsListen); err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitError
 	}
 	src := config.Source{LookupEnv: lookupEnv}
 	configSet := false
@@ -185,6 +191,23 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 		handler = service.NewHandlerWithExtra(adapterHandler.Mount)
 	}
 
+	var operations *service.Operations
+	var dataHandler service.DrainingHandler = routerHandler
+	if *operationsListen != "" {
+		operations, err = service.NewOperations(role, cfg, nativeClient.CheckReadiness)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return exitError
+		}
+		if role == "router" {
+			handler = operations.ObserveRouter(routerHandler)
+		} else {
+			handler = operations.Observe(handler)
+		}
+		if role == "serve" {
+			dataHandler = operations.ObserveRouter(routerHandler)
+		}
+	}
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		// Report the cause (for example "bind: address already in use")
@@ -198,6 +221,16 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 		return exitError
 	}
 	defer ln.Close()
+	var private net.Listener
+	if operations != nil {
+		private, err = net.Listen("tcp", *operationsListen)
+		if err != nil {
+			fmt.Fprintln(stderr, "operations listener failed")
+			return exitError
+		}
+		defer private.Close()
+	}
+	var runUser func(context.Context) error
 	if role == "serve" {
 		dataLn, listenErr := net.Listen("tcp", routerListen)
 		if listenErr != nil {
@@ -207,18 +240,27 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 		defer dataLn.Close()
 		logger.Info("listening", "role", "adapter", "addr", ln.Addr().String(), "health_path", config.HealthPath)
 		logger.Info("listening", "role", "router", "addr", dataLn.Addr().String(), "health_path", config.HealthPath)
-		err = service.ServeCoLocated(ctx, ln, dataLn, handler, routerHandler, service.ShutdownTimeout)
+		runUser = func(runCtx context.Context) error {
+			return service.ServeCoLocated(runCtx, ln, dataLn, handler, dataHandler, service.ShutdownTimeout)
+		}
 	} else {
 		logger.Info("listening", "role", role, "addr", ln.Addr().String(), "health_path", config.HealthPath)
 		serveHTTP := service.Serve
 		if role == "router" {
 			serveHTTP = service.ServeRouter
 		}
-		err = serveHTTP(ctx, ln, handler, service.ShutdownTimeout)
-		if routerHandler != nil {
-			err = errors.Join(err, routerHandler.Shutdown(context.Background()))
+		runUser = func(runCtx context.Context) error {
+			err := serveHTTP(runCtx, ln, handler, service.ShutdownTimeout)
+			if routerHandler != nil {
+				err = errors.Join(err, routerHandler.Shutdown(context.Background()))
+			}
+			return err
 		}
 	}
+	if operations != nil {
+		logger.Info("operations listening", "addr", private.Addr().String())
+	}
+	err = serveWithOperations(ctx, private, operations, runUser)
 	if err != nil {
 		logger.Error("server stopped with error", "role", role, "error", err.Error())
 		return exitError

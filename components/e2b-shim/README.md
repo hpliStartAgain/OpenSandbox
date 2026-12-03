@@ -18,7 +18,7 @@ The binary has three service subcommands that share configuration and liveness h
 
 HTTP behavior:
 
-- `GET /healthz` and `HEAD /healthz` return `200`. The check needs no API key and its body contains no configuration. It only reports that the process is running; it does not check the native backend, envd readiness, or E2B compatibility. There is no `/readyz`.
+- `GET /healthz` and `HEAD /healthz` return `200`. The check needs no API key and its body contains no configuration. It only reports that the process is running; it does not check the native backend, envd readiness, or E2B compatibility. Readiness is separate and available only on the optional private operations listener.
 - Other methods on `/healthz` return `405`.
 - The adapter registers lifecycle routes under `compat_prefix`. The router accepts envd paths at the root, using fixed-entrypoint headers or `<port>-<sandboxID>.<domain>`; conflicting selectors are rejected. Only port `49983` is admitted.
 
@@ -33,6 +33,24 @@ make build
 ```
 
 `--listen` overrides the listen address from the environment and the file. An explicitly empty `--config` is a usage error (exit code `2`). `SIGINT` and `SIGTERM` stop the server with a bounded graceful shutdown.
+
+## Private operations (E17 candidate)
+
+`adapter`, `router` and single-replica `serve` accept `--operations-listen 127.0.0.1:9091` (or an IPv6 loopback IP). Default: disabled. The address must be a literal loopback IP; DNS names, wildcard/public binds and invalid ports fail before listening. This adds one listener inside the existing process. Keep it private; do not publish or proxy it through a user entrypoint. Loopback HTTP depends on the local/Pod network boundary; no TLS or network policy is provisioned here.
+
+Enabling operations requires a separate `operations_api_key` secret reference, such as `{"file":"/run/secrets/e2b-operations-key"}` or `{"env":"MY_OPERATIONS_KEY"}`. `E2B_SHIM_OPERATIONS_API_KEY` and `E2B_SHIM_OPERATIONS_API_KEY_FILE` follow the existing secret precedence/redaction rules. This key is optional when operations is disabled. It must differ from the adapter key, native key and HMAC key. Monitors need only this read-only key in `X-API-KEY`; it does not authorize lifecycle requests. Exact `GET`/`HEAD /readyz` and `/metrics` are authenticated; unsupported methods return `405`. No management routes are added to the user listeners. `/healthz` and other defaults keep their existing behavior.
+
+Readiness requires the normal startup configuration and resolved protection secrets, plus one authenticated native single-object GET using the existing native client. The probe uses `fsb-00000000-0000-4000-8000-000000000027` to select Fast Sandbox on composite servers. A matching object or a structured `FSB::SANDBOX_NOT_FOUND` response confirms that the Fast Sandbox read route answered. The probe does not measure pool capacity, CRD health or guest readiness. Generic path `404`, redirects, invalid responses and errors fail closed. There are no shim list/endpoint/envd calls, mutations or application retries. Concurrent probes share a call, with a two-second deadline and one-second success/failure cache. Native GET may initialize a namespace informer and its initial LIST/WATCH internally; this backend cost is not eliminated or measured by the shim's single-object call.
+
+`/readyz` returns `200 ready` or `503 not ready: <class>`. Classes are bounded: `unknown`, `config`, `auth`, `transport`, `schema`, `redirect`, `backend_unavailable`, `draining` (and `ready` for successful metric observations). No native messages, URLs, IDs or secrets are copied into diagnostics. `config` covers an unusable native client; invalid required local startup configuration prevents listening. The startup snapshot is not a live secret-file permission/rotation check. This does not certify template capacity, native timeout policy, per-instance envd readiness, checkpoint continuity or deployment authentication enforcement. Empty template catalogs remain valid for cleanup-only operation.
+
+Prometheus counters and completion-latency histograms use fixed `role` (`adapter`/`router`), operation and result sets. The eleven operations are the seven lifecycle calls, `command`, `file`, `envd_other` and `unknown`. All `/process.Process/` RPCs (including `CloseStdin`) group as command; `/filesystem.Filesystem/` RPCs and `/files` subpaths group as file. Classification does not change forwarding permissions. Results are `success`, `auth_rejected`, `rejected`, `unavailable`, `canceled`, `internal_error`, `unsupported` (HTTP 501) and `redirect`. At most 88 operation/result combinations exist per role. Latency includes the entire forwarded stream and is recorded on completion, with bounds 0.005, 0.025, 0.1, 0.5, 2.5, 10 and 60 seconds plus infinity. No IDs, addresses, arbitrary paths/queries, keys, tokens, commands, environment, metadata or contents enter metric labels or samples. Liveness and operations requests are excluded; counters reset on process restart.
+
+`serve` collects both planes in the same private scrape using separate bounded roles. Its existing `ServeCoLocated` and real shared router retain the single admission/drain owner. An outer supervisor coordinates the read-only operations listener: cancellation or listener failure stops all surfaces and makes readiness fail; no second stream-revocation mechanism is introduced. Split adapter/router modes retain their existing admission limitations. Observability does not make them a shared-admission deployment.
+
+`e2b_shim_ready` reflects a successful probe within the cache TTL; it is zero before probing, after expiry or during drain. `e2b_shim_readiness_result` names the latest completed bounded result (or `unknown`/`draining`), and `e2b_shim_readiness_checked_timestamp_seconds` is zero before probing. Metrics scrapes never initiate probes.
+
+The current metric replaces the experimental `e2b_shim_profile_info` name. `e2b_shim_candidate_pins_info` discloses source-controlled SDK/envd candidate pins only. It is deliberately separate from real version evidence: no arbitrary build/configuration values become version labels, and `expected_envd_version` does not prove a running daemon version. A real compatibility record must independently bind the adapter patch/build digest, native/runtime revisions and transport, SDK lock, observed envd binary/version, image/template/payload digests, evidence owner and acceptance results. Missing dimensions remain unverified. Local fixtures, successful build scripts and a candidate metric do not establish Gate 2 or a supported tuple.
 
 ## Configuration file
 
@@ -77,6 +95,7 @@ The file must contain a JSON object. The loader rejects unknown fields, trailing
 | `timeout_min_seconds` | No | `60` | Integer, at least `1`. |
 | `timeout_max_seconds` | Yes | — | Integer. Copy it explicitly from the native deployment; the scaffold does not verify it against the native server. |
 | `templates` | No | `[]` | See below. An empty list means no template is available. |
+| `operations_api_key` | Only with operations enabled | absent | Independent read-only secret reference; same schema as other secrets. |
 | `adapter_api_key`, `native_api_key`, `hmac_key` | Yes | — | Secret reference: exactly one of `{"env": "NAME"}` or `{"file": "/path"}`. |
 
 Timeouts must be integer seconds and satisfy `timeout_min_seconds` ≤ `timeout_default_seconds` ≤ `timeout_max_seconds`. Each value must fit in a Go `time.Duration` after conversion to nanoseconds (at most `9223372036` seconds). Request-level timeout evaluation is implemented as pure functions in `pkg/rules` and is not yet wired to HTTP endpoints.
@@ -125,6 +144,7 @@ Environment variables override the file. An explicit empty value is used as the 
 | `E2B_SHIM_ADAPTER_API_KEY` or `E2B_SHIM_ADAPTER_API_KEY_FILE` | `adapter_api_key` |
 | `E2B_SHIM_NATIVE_API_KEY` or `E2B_SHIM_NATIVE_API_KEY_FILE` | `native_api_key` |
 | `E2B_SHIM_HMAC_KEY` or `E2B_SHIM_HMAC_KEY_FILE` | `hmac_key` |
+| `E2B_SHIM_OPERATIONS_API_KEY` or `E2B_SHIM_OPERATIONS_API_KEY_FILE` | Optional `operations_api_key` |
 
 Precedence, highest first: `--listen` flag, environment variable, configuration file, default. `--config` is optional; without it, all required settings must come from the environment.
 

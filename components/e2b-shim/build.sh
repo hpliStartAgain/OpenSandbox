@@ -36,8 +36,8 @@ cd "$(dirname "$0")"
 mkdir -p bin
 
 go build -trimpath -buildvcs=false \
-  -ldflags "-buildid= -B none \
+  -ldflags "-buildid= \
     -X 'github.com/alibaba/opensandbox/internal/version.Version=${VERSION}' \
     -X 'github.com/alibaba/opensandbox/internal/version.BuildTime=${BUILD_TIME}' \
     -X 'github.com/alibaba/opensandbox/internal/version.GitCommit=${GIT_COMMIT}'" \
-  -o bin/e2b-shim main.go
+  -o bin/e2b-shim .

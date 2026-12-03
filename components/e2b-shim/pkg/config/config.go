@@ -54,6 +54,7 @@ type Config struct {
 	TimeoutMinSeconds     int64             `json:"timeout_min_seconds"`
 	TimeoutMaxSeconds     int64             `json:"timeout_max_seconds"`
 	Templates             []TemplateMapping `json:"templates"`
+	OperationsAPIKey      Secret            `json:"operations_api_key"`
 	AdapterAPIKey         Secret            `json:"adapter_api_key"`
 	NativeAPIKey          Secret            `json:"native_api_key"`
 	HMACKey               Secret            `json:"hmac_key"`
@@ -125,11 +126,13 @@ const (
 
 var secretSpecs = []struct {
 	secretSpec
-	dst func(*Config) *Secret
+	dst      func(*Config) *Secret
+	optional bool
 }{
-	{secretSpec{"adapter_api_key", "E2B_SHIM_ADAPTER_API_KEY"}, func(c *Config) *Secret { return &c.AdapterAPIKey }},
-	{secretSpec{"native_api_key", "E2B_SHIM_NATIVE_API_KEY"}, func(c *Config) *Secret { return &c.NativeAPIKey }},
-	{secretSpec{"hmac_key", "E2B_SHIM_HMAC_KEY"}, func(c *Config) *Secret { return &c.HMACKey }},
+	{secretSpec{"adapter_api_key", "E2B_SHIM_ADAPTER_API_KEY"}, func(c *Config) *Secret { return &c.AdapterAPIKey }, false},
+	{secretSpec{"native_api_key", "E2B_SHIM_NATIVE_API_KEY"}, func(c *Config) *Secret { return &c.NativeAPIKey }, false},
+	{secretSpec{"hmac_key", "E2B_SHIM_HMAC_KEY"}, func(c *Config) *Secret { return &c.HMACKey }, false},
+	{secretSpec{"operations_api_key", "E2B_SHIM_OPERATIONS_API_KEY"}, func(c *Config) *Secret { return &c.OperationsAPIKey }, true},
 }
 
 func knownKeys() map[string]bool {
@@ -216,6 +219,13 @@ func Load(src Source) (*Config, error) {
 			ref = &SecretRef{}
 			if err := decodeStrict(s.field, msg, ref); err != nil {
 				errs = append(errs, err)
+				continue
+			}
+		}
+		if s.optional && ref == nil {
+			_, direct := lookupEnv(s.envName)
+			_, file := lookupEnv(s.envName + "_FILE")
+			if !direct && !file {
 				continue
 			}
 		}

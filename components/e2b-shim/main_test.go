@@ -36,6 +36,7 @@ import (
 // Obviously fake secret values. Real credentials never appear in tests.
 func serveEnv(listen string) map[string]string {
 	return map[string]string{
+		"E2B_SHIM_OPERATIONS_API_KEY":  "fake-operations-key",
 		"E2B_SHIM_LISTEN":              listen,
 		"E2B_SHIM_NATIVE_API_URL":      "https://native.example.internal/v1",
 		"E2B_SHIM_ADAPTER_ID":          "e2b-shim-test",
@@ -299,7 +300,9 @@ func TestRunAdapterInitializesEnvd(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var out, errOut syncBuffer
 	codes := make(chan int, 1)
-	go func() { codes <- run(ctx, []string{"adapter"}, &out, &errOut, lookup(env)) }()
+	go func() {
+		codes <- run(ctx, []string{"adapter", "--operations-listen", "127.0.0.1:0"}, &out, &errOut, lookup(env))
+	}()
 	defer func() {
 		cancel()
 		select {
@@ -335,7 +338,9 @@ func TestRunAdapterInitializesEnvd(t *testing.T) {
 	// A separately constructed router has no adapter memory/admission records.
 	var routerOut, routerErr syncBuffer
 	routerCodes := make(chan int, 1)
-	go func() { routerCodes <- run(ctx, []string{"router"}, &routerOut, &routerErr, lookup(env)) }()
+	go func() {
+		routerCodes <- run(ctx, []string{"router", "--operations-listen", "127.0.0.1:0"}, &routerOut, &routerErr, lookup(env))
+	}()
 	defer func() {
 		cancel()
 		select {
@@ -365,6 +370,15 @@ func TestRunAdapterInitializesEnvd(t *testing.T) {
 		t.Fatal(err)
 	}
 	routedResp.Body.Close()
+	for _, entry := range []struct {
+		logs      *syncBuffer
+		operation string
+	}{{&errOut, "create"}, {&routerErr, "envd_other"}} {
+		_, metrics := operationsHTTP(t, &http.Client{Timeout: time.Second}, "GET", "http://"+waitForOperations(t, entry.logs)+"/metrics", env["E2B_SHIM_OPERATIONS_API_KEY"])
+		if !strings.Contains(metrics, `operation="`+entry.operation+`",result="success"} 1`) {
+			t.Fatal("split profile did not observe real operation")
+		}
+	}
 	if routedResp.StatusCode != 204 || routedResp.ProtoMajor != 2 {
 		t.Fatalf("router wiring: status=%d protocol=%s", routedResp.StatusCode, routedResp.Proto)
 	}
