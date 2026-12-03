@@ -233,8 +233,13 @@ class VerifierTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(AssertionError):
                 e10.loopback_url(url)
 
-    def test_unsafe_manual_workflow_is_not_shipped_in_e10a(self):
-        self.assertFalse((ROOT.parents[1] / ".github/workflows/e2b-shim-gate1a.yml").exists())
+    def test_manual_workflow_uses_the_offline_preparer(self):
+        workflow = (ROOT.parents[1] / ".github/workflows/e2b-shim-gate1a.yml").read_text()
+        self.assertIn("workflow_dispatch:", workflow)
+        self.assertNotIn("pull_request", workflow)
+        self.assertNotIn("pip install", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertLess(workflow.index("e2b-gate1a-prepare.py prepare"), workflow.index("secrets.E2B_GATE1A_NATIVE_API_KEY"))
 
     def test_expiry_accepts_retained_terminal_cr_and_rejects_uid_replacement(self):
         item = self.item(case="expiry")

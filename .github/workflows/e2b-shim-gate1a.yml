@@ -1,0 +1,82 @@
+name: E2B Shim Gate 1a (Manual KVM)
+# Operator-only candidate instructions: docs/guides/e2b-gate1a-ci.md
+
+on:
+  workflow_dispatch:
+    inputs:
+      cache_state:
+        description: Operator-prepared cache state (one independent sample per run)
+        type: choice
+        options: [cold, hot]
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2b-gate1a-dedicated-lab
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    # Provision this trusted runner/environment separately; never attach a public PR runner.
+    runs-on: [self-hosted, Linux, X64, osep0027-kvm]
+    environment: e2b-gate1a-trusted
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash --noprofile --norc -euo pipefail {0}
+    steps:
+      - name: Checkout reviewed dispatch commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Prepare offline SDK without control credentials
+        id: prepare
+        env:
+          E10_BOOTSTRAP_PYTHON: ${{ vars.E2B_GATE1A_PYTHON3_12_3 }}
+          E10_BOOTSTRAP_PYTHON_SHA256: ${{ vars.E2B_GATE1A_PYTHON_SHA256 }}
+          E10_WHEELHOUSE: ${{ vars.E2B_GATE1A_WHEELHOUSE }}
+          E10_RUN_SPEC: ${{ inputs.cache_state == 'cold' && vars.E2B_GATE1A_COLD_SPEC || vars.E2B_GATE1A_HOT_SPEC }}
+          E10_SPEC_SHA256: ${{ inputs.cache_state == 'cold' && vars.E2B_GATE1A_COLD_SPEC_SHA256 || vars.E2B_GATE1A_HOT_SPEC_SHA256 }}
+        run: |
+          [[ "$E10_BOOTSTRAP_PYTHON" == /* && -x "$E10_BOOTSTRAP_PYTHON" ]]
+          test -f scripts/fast-sandbox-env/verify/e2b-compat.py
+          test -f scripts/fast-sandbox-env/verify/e2b-compat.sh
+          "$E10_BOOTSTRAP_PYTHON" -I -S .github/scripts/e2b-gate1a-prepare.py prepare \
+            --wheelhouse "$E10_WHEELHOUSE" \
+            --python-sha256 "$E10_BOOTSTRAP_PYTHON_SHA256" \
+            --spec "$E10_RUN_SPEC" --spec-sha256 "$E10_SPEC_SHA256" \
+            --venv "$RUNNER_TEMP/e2b-gate1a-venv-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+      - name: Verify existing isolated lab
+        id: verify
+        env:
+          E2B_COMPAT_VERIFY: '1'
+          E10_RUN_SPEC: ${{ inputs.cache_state == 'cold' && vars.E2B_GATE1A_COLD_SPEC || vars.E2B_GATE1A_HOT_SPEC }}
+          E10_NATIVE_API_KEY: ${{ secrets.E2B_GATE1A_NATIVE_API_KEY }}
+          E10_EXPECTED_CACHE_STATE: ${{ inputs.cache_state }}
+        run: |
+          [[ "$E10_RUN_SPEC" == /* && -f "$E10_RUN_SPEC" ]]
+          test -n "$E10_NATIVE_API_KEY"
+          export E10_PYTHON="$RUNNER_TEMP/e2b-gate1a-venv-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/e10-python"
+          private="$RUNNER_TEMP/e2b-gate1a-private-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          umask 077
+          mkdir -m 700 "$private"
+          ./scripts/fast-sandbox-env/integration-env.sh verify-e2b-compat \
+            --spec "$E10_RUN_SPEC" --output "$private/evidence" >"$private/runner.log" 2>&1
+      - name: Project structured summary without credentials
+        if: ${{ always() && steps.verify.outcome != 'skipped' && steps.prepare.outcome == 'success' }}
+        env:
+          E10_BOOTSTRAP_PYTHON: ${{ vars.E2B_GATE1A_PYTHON3_12_3 }}
+        run: |
+          "$E10_BOOTSTRAP_PYTHON" -I -S .github/scripts/e2b-gate1a-prepare.py summary \
+            --source "$RUNNER_TEMP/e2b-gate1a-private-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/evidence/results.json" \
+            --target "$RUNNER_TEMP/e2b-gate1a-summary-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/summary.json"
+      - name: Upload summary only
+        if: ${{ always() && steps.prepare.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: e2b-gate1a-${{ inputs.cache_state }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/e2b-gate1a-summary-${{ github.run_id }}-${{ github.run_attempt }}/summary.json
+          if-no-files-found: error
+          retention-days: 7
