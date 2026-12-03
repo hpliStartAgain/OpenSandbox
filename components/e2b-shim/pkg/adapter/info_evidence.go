@@ -34,6 +34,10 @@ var ErrInfoEvidence = errors.New("adapter: info evidence missing or invalid")
 // Hashes identify the retained measurement/build receipts; they are not measurements.
 // DiskBytes is root block capacity, not a requested rootfs size or filesystem size.
 type InfoFacts struct {
+	TemplateCreatedAt     string `json:"template_created_at,omitempty"`
+	ManifestRef           string `json:"manifest_ref,omitempty"`
+	SourceImageURI        string `json:"source_image_uri,omitempty"`
+	TemplateFormat        string `json:"template_format,omitempty"`
 	Revision              string `json:"revision"`
 	NativeTemplateID      string `json:"native_template_id"`
 	TemplateUID           string `json:"template_uid"`
@@ -59,8 +63,10 @@ type InfoProfile struct {
 // InitReceiptSHA256 refers to actual authenticated initialization evidence,
 // including the binary version, not ExpectedEnvdVersion from configuration.
 type InfoEvidence struct {
+	Source            string    `json:"source,omitempty"`
+	NativeImageURI    string    `json:"native_image_uri,omitempty"`
 	SandboxID         string    `json:"sandbox_id"`
-	SandboxUID        string    `json:"sandbox_uid"`
+	SandboxUID        string    `json:"sandbox_uid,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 	ObservedAt        time.Time `json:"observed_at"`
 	InitReceiptSHA256 string    `json:"init_receipt_sha256"`
@@ -104,12 +110,12 @@ func LoadInfoVerifier(cfg *config.Config) (*InfoVerifier, error) {
 // NewInfoVerifier can also be used by an embedding adapter with shared admission.
 // The supplied transport must not retry. Redirects and cookie jars are disabled.
 func NewInfoVerifier(cfg *config.Config, p InfoProfile, client *http.Client) (*InfoVerifier, error) {
-	if cfg == nil || cfg.HMACKey.IsZero() || p.Schema != "e14-instance-info-v1" || len(p.Revisions) == 0 || len(p.Revisions) > 64 {
+	if cfg == nil || cfg.ValidateInfoEvidence() != nil || p.Schema != "e14-instance-info-v1" || len(p.Revisions) == 0 || len(p.Revisions) > 64 {
 		return nil, ErrInfoEvidence
 	}
 	facts := make(map[string]InfoFacts, len(p.Revisions))
 	for _, f := range p.Revisions {
-		if !validInfoFacts(f) {
+		if !validInfoFacts(f) || !validInfoBinding(f) || !infoFactsFit(f) {
 			return nil, ErrInfoEvidence
 		}
 		if _, ok := facts[f.Revision]; ok {
@@ -133,8 +139,8 @@ func NewInfoVerifier(cfg *config.Config, p InfoProfile, client *http.Client) (*I
 	c.Timeout = 5 * time.Second
 	c.Jar = nil
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	scope, _ := json.Marshal([]string{"e14-instance-info-v1", cfg.NativeAPIURL, cfg.AdapterID, cfg.HMACKeyVersion})
-	return &InfoVerifier{facts: facts, key: []byte(cfg.HMACKey.Reveal()), scope: string(scope), client: &c}, nil
+	scope, _ := json.Marshal([]string{"e14-instance-info-v1", cfg.NativeAPIURL, cfg.AdapterID, cfg.HMACKeyVersion, cfg.InfoEvidenceKeyVersion})
+	return &InfoVerifier{facts: facts, key: []byte(cfg.InfoEvidenceKey.Reveal()), scope: string(scope), client: &c}, nil
 }
 
 func validInfoHash(s string) bool {
@@ -142,7 +148,7 @@ func validInfoHash(s string) bool {
 	return e == nil && len(b) == 32 && s == strings.ToLower(s)
 }
 func validInfoFacts(f InfoFacts) bool {
-	return rules.ValidateLabelValue(f.Revision) == nil && f.NativeTemplateID != "" && f.TemplateUID != "" && f.TemplateGeneration > 0 && validInfoHash(f.ArtifactDigest) && f.CPUCount > 0 && f.MemoryMiB > 0 && f.DiskBytes > 0 && f.DiskBytes%(1<<20) == 0 && envdVersionPattern.MatchString(f.EnvdVersion) && !strings.HasPrefix(f.EnvdVersion, "0.0.") && validInfoHash(f.EnvdBinarySHA256) && validInfoHash(f.CapacityReceiptSHA256) && validInfoHash(f.BuildReceiptSHA256)
+	return rules.ValidateLabelValue(f.Revision) == nil && len(f.NativeTemplateID) > 0 && len(f.NativeTemplateID) <= 128 && len(f.TemplateUID) > 0 && len(f.TemplateUID) <= 64 && f.TemplateGeneration > 0 && validInfoHash(f.ArtifactDigest) && f.CPUCount > 0 && f.MemoryMiB > 0 && f.DiskBytes > 0 && f.DiskBytes%(1<<20) == 0 && envdVersionPattern.MatchString(f.EnvdVersion) && !strings.HasPrefix(f.EnvdVersion, "0.0.") && validInfoHash(f.EnvdBinarySHA256) && validInfoHash(f.CapacityReceiptSHA256) && validInfoHash(f.BuildReceiptSHA256)
 }
 func decodeInfoJSON(r io.Reader, dst any) error {
 	b, e := io.ReadAll(io.LimitReader(r, 65537))
@@ -180,7 +186,7 @@ func (v *InfoVerifier) mac(payload []byte) []byte {
 // It never sends the patch. The output must be reviewed and applied separately
 // to the identified native object using existing metadata PATCH authorization.
 func (v *InfoVerifier) Seal(e InfoEvidence) (native.MetadataPatch, error) {
-	if v == nil || !isValidSandboxID(e.SandboxID) || e.SandboxUID == "" || e.CreatedAt.IsZero() || e.ReadyTransitionAt.IsZero() || e.ObservedAt.Before(e.ReadyTransitionAt) || e.ObservedAt.Before(e.CreatedAt) || !validInfoHash(e.InitReceiptSHA256) {
+	if v == nil || !isValidSandboxID(e.SandboxID) || len(e.SandboxID) > 128 || len(e.SandboxUID) > 64 || (e.SandboxUID == "" && e.Source != autoInfoSource) || e.CreatedAt.IsZero() || e.ReadyTransitionAt.IsZero() || e.ObservedAt.Before(e.ReadyTransitionAt) || e.ObservedAt.Before(e.CreatedAt) || !validInfoHash(e.InitReceiptSHA256) {
 		return nil, ErrInfoEvidence
 	}
 	f, ok := v.facts[e.Facts.Revision]
@@ -218,6 +224,17 @@ func (v *InfoVerifier) verify(s *native.Sandbox, revision string, now time.Time)
 	if err != nil || n < 1 || n > maxInfoChunks {
 		return e, ErrInfoEvidence
 	}
+	// The decoder below requires n chunks, the count and the signature.
+	// Extra reserved keys indicate a mixed or partially replaced capsule.
+	reserved := 0
+	for key := range s.Metadata {
+		if strings.HasPrefix(key, infoMetadataPrefix) {
+			reserved++
+		}
+	}
+	if reserved != n+2 || s.Metadata[infoMetadataPrefix+"n"] != strconv.Itoa(n) {
+		return e, ErrInfoEvidence
+	}
 	var encoded strings.Builder
 	for i := range n {
 		val := s.Metadata[infoMetadataPrefix+strconv.Itoa(i)]
@@ -238,12 +255,28 @@ func (v *InfoVerifier) verify(s *native.Sandbox, revision string, now time.Time)
 	if err != nil || !hmac.Equal(mac, v.mac(b)) {
 		return e, ErrInfoEvidence
 	}
-	if decodeInfoJSON(bytes.NewReader(b), &e) != nil || e.SandboxID != s.ID || e.SandboxUID == "" || !e.CreatedAt.Equal(s.CreatedAt) || s.Status.LastTransitionAt == nil || !e.ReadyTransitionAt.Equal(*s.Status.LastTransitionAt) || e.ObservedAt.Before(e.CreatedAt) || e.ObservedAt.After(now) || !validInfoHash(e.InitReceiptSHA256) || e.Facts.Revision != revision {
+	if decodeInfoJSON(bytes.NewReader(b), &e) != nil || e.SandboxID != s.ID || (e.SandboxUID == "" && e.Source != autoInfoSource) || !e.CreatedAt.Equal(s.CreatedAt) || s.Status.LastTransitionAt == nil || !e.ReadyTransitionAt.Equal(*s.Status.LastTransitionAt) || e.ObservedAt.Before(e.CreatedAt) || e.ObservedAt.After(now) || !validInfoHash(e.InitReceiptSHA256) || e.Facts.Revision != revision {
 		return e, ErrInfoEvidence
 	}
 	f, ok := v.facts[revision]
 	if !ok || f != e.Facts {
 		return e, ErrInfoEvidence
 	}
+	if e.Source != "" && (e.Source != autoInfoSource || e.NativeImageURI != infoImageURI(f) || s.ImageURI != e.NativeImageURI || !hasInfoBinding(f) || e.InitReceiptSHA256 != initObservationDigest(e)) {
+		return e, ErrInfoEvidence
+	}
 	return e, nil
+}
+
+// Reserve room for both supported capsule forms at profile-load time, rather
+// than accepting an unusable mapping and failing after an allocation.
+func infoFactsFit(f InfoFacts) bool {
+	t := time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC)
+	e := InfoEvidence{SandboxID: strings.Repeat("s", 128), SandboxUID: strings.Repeat("u", 64), CreatedAt: t, ObservedAt: t, ReadyTransitionAt: t, Facts: f, InitReceiptSHA256: strings.Repeat("0", 64)}
+	if hasInfoBinding(f) {
+		e.Source = autoInfoSource
+		e.NativeImageURI = infoImageURI(f)
+	}
+	b, err := json.Marshal(e)
+	return err == nil && base64.RawURLEncoding.EncodedLen(len(b)) <= maxInfoChunks*60
 }

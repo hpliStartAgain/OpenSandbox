@@ -377,6 +377,12 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 		return
 	}
 
+	infoPlan, err := h.prepareInfoCreate(r.Context(), validated.Template)
+	if err != nil {
+		h.respondError(w, start, reqID, opCreate, "", http.StatusServiceUnavailable, "approved template evidence could not be verified", "info_template_unverified", true)
+		return
+	}
+
 	// Strictly single native create attempt: never replay on ambiguous outcomes.
 	created, err := h.native.CreateTemplateSandbox(r.Context(), native.CreateTemplateSandboxRequest{
 		TemplateID: validated.Template.NativeTemplateID, TimeoutSeconds: validated.TimeoutSeconds, Metadata: validated.NativeMetadata,
@@ -401,8 +407,13 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 		h.respondError(w, start, reqID, opCreate, sandboxID, http.StatusServiceUnavailable, errMsg, errCode, true)
 	}
 
-	if err := h.waitForRunning(r.Context(), sandboxID, created.Status.State); err != nil {
+	running, err := h.waitForRunning(r.Context(), sandboxID, created.Status.State)
+	if err != nil {
 		failPostAlloc("sandbox failed to reach Running readiness", "sandbox_readiness_failed")
+		return
+	}
+	if err := h.anchorInfoCreate(sandboxID, infoPlan, running); err != nil {
+		failPostAlloc("failed to establish authoritative instance identity before init", "info_identity_unverified")
 		return
 	}
 	token, err := h.tokenDeriver.Derive(sandboxID)
@@ -422,6 +433,10 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 	})
 	if err != nil || initRes == nil || initRes.EnvdVersion == "" || initRes.EnvdVersion != validated.Template.ExpectedEnvdVersion {
 		failPostAlloc("failed to initialize sandbox envd daemon", "envd_init_failed")
+		return
+	}
+	if err := h.recordInfoCreate(r.Context(), sandboxID, infoPlan, initRes); err != nil {
+		failPostAlloc("failed to persist verified instance info evidence", "info_evidence_persist_failed")
 		return
 	}
 	if err := h.admission.Open(r.Context(), AdmissionRecord{
@@ -506,9 +521,9 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request, start tim
 	}
 }
 
-func (h *Handler) waitForRunning(ctx context.Context, sandboxID string, initialState native.State) error {
+func (h *Handler) waitForRunning(ctx context.Context, sandboxID string, initialState native.State) (*native.Sandbox, error) {
 	if initialState != native.StateRunning && initialState != native.StatePending {
-		return fmt.Errorf("adapter: unexpected initial sandbox state %q", initialState)
+		return nil, fmt.Errorf("adapter: unexpected initial sandbox state %q", initialState)
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, h.readinessTimeout)
 	defer cancel()
@@ -521,23 +536,23 @@ func (h *Handler) waitForRunning(ctx context.Context, sandboxID string, initialS
 	for {
 		select {
 		case <-waitCtx.Done():
-			return waitCtx.Err()
+			return nil, waitCtx.Err()
 		case <-timer.C:
 		}
 		sbx, err := h.native.GetSandbox(waitCtx, sandboxID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if sbx == nil {
-			return errors.New("adapter: backend returned no sandbox")
+			return nil, errors.New("adapter: backend returned no sandbox")
 		}
 		switch sbx.Status.State {
 		case native.StateRunning:
-			return nil
+			return sbx, nil
 		case native.StatePending:
 			timer.Reset(h.readinessPollInterval)
 		default:
-			return fmt.Errorf("adapter: sandbox transitioned to non-ready state %q", sbx.Status.State)
+			return nil, fmt.Errorf("adapter: sandbox transitioned to non-ready state %q", sbx.Status.State)
 		}
 	}
 }

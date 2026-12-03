@@ -22,7 +22,7 @@ import (
 )
 
 func main() {
-	cfgPath := flag.String("config", "", "protected shim config containing info_profile_path")
+	cfgPath := flag.String("config", "", "minimal evidence-only config containing info_profile_path")
 	evidencePath := flag.String("evidence", "", "operator-verified instance evidence JSON")
 	capacityPath := flag.String("capacity-receipt", "", "retained instance capacity receipt")
 	buildPath := flag.String("build-receipt", "", "retained artifact and envd binary build receipt")
@@ -31,7 +31,7 @@ func main() {
 	if *cfgPath == "" || *evidencePath == "" || flag.NArg() != 0 {
 		fail()
 	}
-	cfg, err := config.Load(config.Source{Path: *cfgPath})
+	cfg, err := config.LoadInfoSigner(config.Source{Path: *cfgPath})
 	if err != nil {
 		fail()
 	}

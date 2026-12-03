@@ -77,6 +77,7 @@ type CreateSandboxResult struct {
 }
 
 type Sandbox struct {
+	ImageURI             string
 	ID                   string
 	Status               SandboxStatus
 	Metadata, Extensions map[string]string

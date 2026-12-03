@@ -66,7 +66,7 @@ func (h *Handler) handleInfo(w http.ResponseWriter, r *http.Request, start time.
 	case native.StateTerminated:
 		fail(404, "sandbox not found", "sandbox_not_found")
 		return
-	case native.StatePausing, native.StateResuming:
+	case native.StatePending, native.StatePausing, native.StateResuming:
 		fail(409, "sandbox lifecycle transition", "lifecycle_conflict")
 		return
 	case native.StatePaused:
@@ -128,7 +128,7 @@ func (h *Handler) handleInfo(w http.ResponseWriter, r *http.Request, start time.
 		fail(404, "sandbox not found", "sandbox_not_found")
 		return
 	}
-	if after.Status.State == native.StatePausing || after.Status.State == native.StateResuming {
+	if after.Status.State == native.StatePending || after.Status.State == native.StatePausing || after.Status.State == native.StateResuming {
 		fail(409, "sandbox lifecycle transition", "lifecycle_conflict")
 		return
 	}

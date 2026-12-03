@@ -191,7 +191,7 @@ func newHarness(t *testing.T, ho harnessOpts) *harness {
 		"E2B_SHIM_NATIVE_API_URL": nativeSrv.URL + "/v1", "E2B_SHIM_ADAPTER_ID": testAdapterID,
 		"E2B_SHIM_HMAC_KEY_VERSION": testKeyVersion, "E2B_SHIM_TIMEOUT_MAX_SECONDS": "3600",
 		"E2B_SHIM_ADAPTER_API_KEY": testAdapterAPIKey, "E2B_SHIM_NATIVE_API_KEY": testNativeAPIKey,
-		"E2B_SHIM_HMAC_KEY": testHMACKey, "E2B_SHIM_TEMPLATES": string(templatesJSON),
+		"E2B_SHIM_HMAC_KEY": testHMACKey, "E2B_SHIM_INFO_EVIDENCE_KEY": "synthetic-e14-dedicated-evidence-key", "E2B_SHIM_INFO_EVIDENCE_KEY_VERSION": "proof-v2", "E2B_SHIM_TEMPLATES": string(templatesJSON),
 	}
 	if ho.domain != "" {
 		env["E2B_SHIM_DOMAIN"] = ho.domain

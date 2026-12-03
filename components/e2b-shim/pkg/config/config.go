@@ -44,20 +44,22 @@ const (
 // Config is the validated, resolved configuration. Secret fields are exported
 // so fmt's %v/%+v/%#v reach Secret's redacting Formatter.
 type Config struct {
-	InfoProfilePath       string            `json:"info_profile_path,omitempty"`
-	Listen                string            `json:"listen"`
-	CompatPrefix          string            `json:"compat_prefix"`
-	NativeAPIURL          string            `json:"native_api_url"`
-	AdapterID             string            `json:"adapter_id"`
-	Domain                string            `json:"domain"`
-	HMACKeyVersion        string            `json:"hmac_key_version"`
-	TimeoutDefaultSeconds int64             `json:"timeout_default_seconds"`
-	TimeoutMinSeconds     int64             `json:"timeout_min_seconds"`
-	TimeoutMaxSeconds     int64             `json:"timeout_max_seconds"`
-	Templates             []TemplateMapping `json:"templates"`
-	AdapterAPIKey         Secret            `json:"adapter_api_key"`
-	NativeAPIKey          Secret            `json:"native_api_key"`
-	HMACKey               Secret            `json:"hmac_key"`
+	InfoEvidenceKey        Secret            `json:"info_evidence_key,omitempty"`
+	InfoEvidenceKeyVersion string            `json:"info_evidence_key_version,omitempty"`
+	InfoProfilePath        string            `json:"info_profile_path,omitempty"`
+	Listen                 string            `json:"listen"`
+	CompatPrefix           string            `json:"compat_prefix"`
+	NativeAPIURL           string            `json:"native_api_url"`
+	AdapterID              string            `json:"adapter_id"`
+	Domain                 string            `json:"domain"`
+	HMACKeyVersion         string            `json:"hmac_key_version"`
+	TimeoutDefaultSeconds  int64             `json:"timeout_default_seconds"`
+	TimeoutMinSeconds      int64             `json:"timeout_min_seconds"`
+	TimeoutMaxSeconds      int64             `json:"timeout_max_seconds"`
+	Templates              []TemplateMapping `json:"templates"`
+	AdapterAPIKey          Secret            `json:"adapter_api_key"`
+	NativeAPIKey           Secret            `json:"native_api_key"`
+	HMACKey                Secret            `json:"hmac_key"`
 }
 
 // TemplateMapping maps an E2B template ID and aliases to an immutable native
@@ -105,6 +107,7 @@ type intField struct {
 }
 
 var stringFields = []stringField{
+	{"info_evidence_key_version", "E2B_SHIM_INFO_EVIDENCE_KEY_VERSION", func(c *Config) *string { return &c.InfoEvidenceKeyVersion }},
 	{"info_profile_path", "E2B_SHIM_INFO_PROFILE_PATH", func(c *Config) *string { return &c.InfoProfilePath }},
 	{"listen", "E2B_SHIM_LISTEN", func(c *Config) *string { return &c.Listen }},
 	{"compat_prefix", "E2B_SHIM_COMPAT_PREFIX", func(c *Config) *string { return &c.CompatPrefix }},
@@ -135,7 +138,7 @@ var secretSpecs = []struct {
 }
 
 func knownKeys() map[string]bool {
-	keys := map[string]bool{templatesKey: true}
+	keys := map[string]bool{templatesKey: true, evidenceKeyField: true}
 	for _, f := range stringFields {
 		keys[f.key] = true
 	}
@@ -227,6 +230,9 @@ func Load(src Source) (*Config, error) {
 			continue
 		}
 		*s.dst(cfg) = secret
+	}
+	if err := cfg.loadEvidenceKey(raw, lookupEnv); err != nil {
+		errs = append(errs, err)
 	}
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)

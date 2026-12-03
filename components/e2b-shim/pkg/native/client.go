@@ -277,6 +277,9 @@ type wireCreateTemplateRequest struct {
 }
 
 type wireSandbox struct {
+	Image *struct {
+		URI string `json:"uri"`
+	} `json:"image"`
 	ID     string `json:"id"`
 	Status struct {
 		State            string     `json:"state"`
@@ -462,8 +465,13 @@ func decodeWireSandbox(op string, resp *rawResponse) (*Sandbox, error) {
 	if w.CreatedAt != nil {
 		createdAt = *w.CreatedAt
 	}
+	imageURI := ""
+	if w.Image != nil {
+		imageURI = w.Image.URI
+	}
 	return &Sandbox{
-		ID: w.ID,
+		ImageURI: imageURI,
+		ID:       w.ID,
 		Status: SandboxStatus{
 			State: ParseState(w.Status.State), RawState: w.Status.State,
 			Reason: w.Status.Reason, Message: w.Status.Message, LastTransitionAt: w.Status.LastTransitionAt,

@@ -192,7 +192,7 @@ func TestInfoStateFailuresAndNoGuestWake(t *testing.T) {
 	cases := []struct {
 		state native.State
 		want  int
-	}{{native.StatePaused, 501}, {native.StatePausing, 409}, {native.StateResuming, 409}, {native.StatePending, 503}, {native.StateFailed, 503}, {native.StateUnknown, 503}, {native.StateStopping, 503}, {native.StateTerminated, 404}}
+	}{{native.StatePaused, 501}, {native.StatePausing, 409}, {native.StateResuming, 409}, {native.StatePending, 409}, {native.StateFailed, 503}, {native.StateUnknown, 503}, {native.StateStopping, 503}, {native.StateTerminated, 404}}
 	for _, tt := range cases {
 		t.Run(string(tt.state), func(t *testing.T) {
 			f := newInfoFixture(t)
