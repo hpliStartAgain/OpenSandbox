@@ -119,6 +119,7 @@ func ServeRouter(ctx context.Context, ln net.Listener, handler http.Handler, shu
 func serve(ctx context.Context, ln net.Listener, handler http.Handler, shutdownTimeout time.Duration, h2c bool) error {
 	srv := &http.Server{
 		Handler:           handler,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
 	}
@@ -146,4 +147,37 @@ func serve(ctx context.Context, ln net.Listener, handler http.Handler, shutdownT
 		return err
 	}
 	return nil
+}
+
+// DrainingHandler is implemented by the real shared data-plane admission owner.
+type DrainingHandler interface {
+	http.Handler
+	Shutdown(context.Context) error
+}
+
+// ServeCoLocated owns two listeners and one admission owner. Either listener's
+// failure stops both; shutdown denies/cancels data traffic before waiting for
+// servers. The caller binds both listeners before invoking this function.
+func ServeCoLocated(ctx context.Context, control, data net.Listener, adapter http.Handler, router DrainingHandler, timeout time.Duration) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan error, 2)
+	go func() { results <- Serve(ctx, control, adapter, timeout) }()
+	go func() { results <- ServeRouter(ctx, data, router, timeout) }()
+	var first error
+	count := 0
+	select {
+	case first = <-results:
+		count++
+	case <-ctx.Done():
+	}
+	cancel()
+	drainCtx, stop := context.WithTimeout(context.Background(), timeout)
+	defer stop()
+	err := errors.Join(first, router.Shutdown(drainCtx))
+	for count < 2 {
+		err = errors.Join(err, <-results)
+		count++
+	}
+	return err
 }

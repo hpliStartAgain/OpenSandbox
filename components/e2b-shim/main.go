@@ -45,17 +45,19 @@ const (
 const usage = `Usage: e2b-shim <command> [flags]
 
 Optional OpenSandbox E2B compatibility component (OSEP-0027).
-Both commands also serve unauthenticated GET/HEAD /healthz.
+All service commands also serve unauthenticated GET/HEAD /healthz.
 
 Commands:
   adapter   run the lifecycle adapter
   router    run the thin envd router (HTTP/1.1 and h2c)
+  serve     run one co-located adapter/router replica on separate listeners
   version   print build information
   help      print this help
 
-Flags for adapter and router:
+Flags for adapter, router and serve:
   --config string   JSON configuration file (optional)
-  --listen string   listen address; overrides E2B_SHIM_LISTEN and the file
+  --listen string   control/role listen address; overrides environment/file
+  --router-listen string  data listen address (required for serve only)
 
 See components/e2b-shim/README.md for configuration.
 `
@@ -81,7 +83,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, lookupEnv
 	case "version":
 		version.EchoVersion("OpenSandbox E2B Shim")
 		return exitOK
-	case "adapter", "router":
+	case "adapter", "router", "serve":
 		return serve(ctx, args[0], args[1:], stdout, stderr, lookupEnv)
 	default:
 		_, _ = fmt.Fprint(stderr, "e2b-shim: unknown command\n\n", usage)
@@ -94,6 +96,10 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "JSON configuration file")
 	listen := fs.String("listen", "", "listen address")
+	var routerListen string
+	if role == "serve" {
+		fs.StringVar(&routerListen, "router-listen", "", "data listen address")
+	}
 	fs.Usage = func() {}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -108,6 +114,10 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 		return exitUsage
 	}
 
+	if role == "serve" && routerListen == "" {
+		_, _ = io.WriteString(stderr, "e2b-shim serve: --router-listen is required\n")
+		return exitUsage
+	}
 	src := config.Source{LookupEnv: lookupEnv}
 	configSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -129,6 +139,14 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 		return exitError
 	}
 
+	if role == "serve" {
+		dataCfg := *cfg
+		dataCfg.Listen = routerListen
+		if err := dataCfg.Validate(); err != nil {
+			_, _ = fmt.Fprintln(stderr, "e2b-shim serve: invalid router listen configuration")
+			return exitError
+		}
+	}
 	logger := slog.New(slog.NewTextHandler(stderr, nil))
 	handler := service.NewHandler()
 	nativeClient, err := native.NewClient(native.ClientConfig{
@@ -139,12 +157,25 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 		_, _ = fmt.Fprintf(stderr, "e2b-shim %s: invalid native client configuration:\n%v\n", role, err)
 		return exitError
 	}
-	if role == "adapter" {
+	var routerHandler *router.Handler
+	if role == "router" || role == "serve" {
+		routerHandler, err = router.New(router.Options{Config: cfg, Native: nativeClient, Logger: logger, RequireOpen: role == "serve"})
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "e2b-shim %s: invalid router configuration:\n%v\n", role, err)
+			return exitError
+		}
+		handler = routerHandler
+	}
+	if role == "adapter" || role == "serve" {
+		var admission adapter.AdmissionController = adapter.NewMemoryAdmissionController()
+		if role == "serve" {
+			admission = routerHandler
+		}
 		adapterHandler, err := adapter.New(adapter.Options{
 			Config:      cfg,
 			Native:      nativeClient,
 			Initializer: envdinit.New(nil),
-			Admission:   adapter.NewMemoryAdmissionController(),
+			Admission:   admission,
 			Logger:      logger,
 		})
 		if err != nil {
@@ -152,13 +183,6 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 			return exitError
 		}
 		handler = service.NewHandlerWithExtra(adapterHandler.Mount)
-	} else {
-		routerHandler, err := router.New(router.Options{Config: cfg, Native: nativeClient, Logger: logger})
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "e2b-shim %s: invalid router configuration:\n%v\n", role, err)
-			return exitError
-		}
-		handler = routerHandler
 	}
 
 	ln, err := net.Listen("tcp", cfg.Listen)
@@ -173,13 +197,29 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 		_, _ = fmt.Fprintf(stderr, "e2b-shim %s: listen failed%s\n", role, cause)
 		return exitError
 	}
-	logger.Info("listening", "role", role, "addr", ln.Addr().String(), "health_path", config.HealthPath)
-
-	serveHTTP := service.Serve
-	if role == "router" {
-		serveHTTP = service.ServeRouter
+	defer ln.Close()
+	if role == "serve" {
+		dataLn, listenErr := net.Listen("tcp", routerListen)
+		if listenErr != nil {
+			_, _ = fmt.Fprintln(stderr, "e2b-shim serve: router listen failed")
+			return exitError
+		}
+		defer dataLn.Close()
+		logger.Info("listening", "role", "adapter", "addr", ln.Addr().String(), "health_path", config.HealthPath)
+		logger.Info("listening", "role", "router", "addr", dataLn.Addr().String(), "health_path", config.HealthPath)
+		err = service.ServeCoLocated(ctx, ln, dataLn, handler, routerHandler, service.ShutdownTimeout)
+	} else {
+		logger.Info("listening", "role", role, "addr", ln.Addr().String(), "health_path", config.HealthPath)
+		serveHTTP := service.Serve
+		if role == "router" {
+			serveHTTP = service.ServeRouter
+		}
+		err = serveHTTP(ctx, ln, handler, service.ShutdownTimeout)
+		if routerHandler != nil {
+			err = errors.Join(err, routerHandler.Shutdown(context.Background()))
+		}
 	}
-	if err := serveHTTP(ctx, ln, handler, service.ShutdownTimeout); err != nil {
+	if err != nil {
 		logger.Error("server stopped with error", "role", role, "error", err.Error())
 		return exitError
 	}

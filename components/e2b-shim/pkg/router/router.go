@@ -16,6 +16,7 @@
 package router
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -52,12 +53,17 @@ type Options struct {
 	Logger *slog.Logger
 	// CacheTTL defaults to two seconds and may only shorten that bound.
 	CacheTTL time.Duration
+	// RequireOpen is for a single co-located adapter/router replica. After a
+	// restart, existing IDs stay denied until a reconciled explicit Open.
+	RequireOpen bool
 }
 
 type route struct {
-	target  url.URL
-	headers map[string]string
-	expires time.Time
+	target   url.URL
+	headers  map[string]string
+	expires  time.Time
+	deadline time.Time
+	revision string
 }
 
 type Handler struct {
@@ -72,6 +78,9 @@ type Handler struct {
 	mu                            sync.Mutex
 	cache                         map[string]route
 	epoch                         uint64
+	requireOpen                   bool
+	stopping                      bool
+	admissions                    map[string]*admission
 }
 
 var _ adapter.AdmissionController = (*Handler)(nil)
@@ -114,7 +123,8 @@ func New(opts Options) (*Handler, error) {
 	transport.Proxy = nil
 	return &Handler{native: opts.Native, tokens: tokens, catalog: catalog,
 		adapterID: cfg.AdapterID, keyVersion: cfg.HMACKeyVersion, domain: strings.ToLower(strings.TrimSuffix(cfg.Domain, ".")),
-		ttl: ttl, logger: logger, transport: transport, health: service.NewHandler(), cache: make(map[string]route)}, nil
+		ttl: ttl, logger: logger, transport: transport, health: service.NewHandler(), cache: make(map[string]route),
+		requireOpen: opts.RequireOpen, admissions: make(map[string]*admission)}, nil
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -150,7 +160,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Token possession stands in for initialization: adapter only releases it in
 	// the 201 after private /init succeeds, and destroys failed-init instances.
 	// This assumes the OSEP's trusted native administrative scope and stable key.
-	ep, status := h.lookup(r.Context(), id)
+	ctx, cancel, finish, ok := h.begin(r.Context(), id, w)
+	if !ok {
+		writeError(out, http.StatusServiceUnavailable)
+		return
+	}
+	defer finish()
+	r = r.WithContext(ctx)
+	out.ctx = ctx
+	ep, status := h.lookup(ctx, id)
 	if status != 0 {
 		writeError(out, status)
 		return
@@ -193,6 +211,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.Out.Header.Set("X-Access-Token", token)
 		},
 	}
+	observeCtx, stopObservation := context.WithCancel(ctx)
+	observed := make(chan struct{})
+	go func() {
+		defer close(observed)
+		h.observe(observeCtx, cancel, id, ep)
+	}()
+	defer func() {
+		// Stop observation before finish reports the forwarding operation ended.
+		stopObservation()
+		<-observed
+	}()
 	proxy.ServeHTTP(out, r)
 }
 
@@ -252,6 +281,10 @@ func managementPath(p string) bool {
 func (h *Handler) lookup(ctx context.Context, id string) (route, int) {
 	started := time.Now()
 	h.mu.Lock()
+	if !h.allowedLocked(id) {
+		h.mu.Unlock()
+		return route{}, http.StatusServiceUnavailable
+	}
 	ep, ok := h.cache[id]
 	epoch := h.epoch
 	if ok && started.Before(ep.expires) {
@@ -260,6 +293,33 @@ func (h *Handler) lookup(ctx context.Context, id string) (route, int) {
 	}
 	delete(h.cache, id)
 	h.mu.Unlock()
+	ep, status := h.readRoute(ctx, id)
+	if status != 0 {
+		return route{}, status
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	// An invalidation/Close racing a native read cannot restore stale routing.
+	if epoch != h.epoch || !h.allowedLocked(id) || !time.Now().Before(ep.expires) || ctx.Err() != nil {
+		return route{}, http.StatusServiceUnavailable
+	}
+	for key, entry := range h.cache {
+		if !time.Now().Before(entry.expires) {
+			delete(h.cache, key)
+		}
+	}
+	h.cache[id] = ep
+	if a := h.admissions[id]; a != nil {
+		a.deadline = ep.deadline
+	}
+	return ep, 0
+}
+
+// readRoute always reads authoritative state, expiry and routing without a lock.
+func (h *Handler) readRoute(ctx context.Context, id string) (route, int) {
+	ctx, cancel := context.WithTimeout(ctx, ObservationTimeout)
+	defer cancel()
+	started := time.Now()
 	sbx, err := h.native.GetSandbox(ctx, id)
 	if native.IsNotFound(err) {
 		return route{}, http.StatusNotFound
@@ -270,10 +330,7 @@ func (h *Handler) lookup(ctx context.Context, id string) (route, int) {
 	if !rules.DecodeSandboxOwnership(sbx.Metadata, h.adapterID, h.keyVersion, h.catalog).Owned {
 		return route{}, http.StatusNotFound
 	}
-	if sbx.Status.State != native.StateRunning {
-		return route{}, http.StatusServiceUnavailable
-	}
-	if sbx.ExpiresAt == nil || !started.Before(*sbx.ExpiresAt) {
+	if sbx.Status.State != native.StateRunning || sbx.ExpiresAt == nil || !started.Before(*sbx.ExpiresAt) {
 		return route{}, http.StatusServiceUnavailable
 	}
 	endpoint, err := h.native.GetEndpoint(ctx, id, adapter.EnvdPort)
@@ -284,19 +341,11 @@ func (h *Handler) lookup(ctx context.Context, id string) (route, int) {
 	if err != nil || target.Host == "" || (target.Scheme != "http" && target.Scheme != "https") || target.User != nil || target.Fragment != "" || target.Opaque != "" {
 		return route{}, http.StatusServiceUnavailable
 	}
-	ep = route{target: *target, headers: maps.Clone(endpoint.Headers), expires: minTime(started.Add(h.ttl), *sbx.ExpiresAt)}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	// An invalidation racing a native read must not repopulate stale routing.
-	if epoch != h.epoch || !time.Now().Before(ep.expires) || ctx.Err() != nil {
+	ep := route{target: *target, headers: maps.Clone(endpoint.Headers), expires: minTime(started.Add(h.ttl), *sbx.ExpiresAt),
+		deadline: *sbx.ExpiresAt, revision: sbx.Metadata[rules.MetaKeyRevision]}
+	if ctx.Err() != nil || !time.Now().Before(ep.expires) {
 		return route{}, http.StatusServiceUnavailable
 	}
-	for key, entry := range h.cache {
-		if !time.Now().Before(entry.expires) {
-			delete(h.cache, key)
-		}
-	}
-	h.cache[id] = ep
 	return ep, 0
 }
 
@@ -308,64 +357,12 @@ func minTime(a, b time.Time) time.Time {
 }
 
 // Invalidate drops the positive route and fences in-flight cache refreshes.
-// Separate processes converge within CacheTTL after native state changes.
-// Existing streams are not interrupted; native/runtime teardown may end them.
+// This alone does not close admission or interrupt existing streams.
 func (h *Handler) Invalidate(id string) {
 	h.mu.Lock()
 	delete(h.cache, id)
 	h.epoch++
 	h.mu.Unlock()
-}
-
-// Open validates initialized adapter evidence, then resolves native admission.
-// No admission registry is required or shared between processes.
-func (h *Handler) Open(ctx context.Context, rec adapter.AdmissionRecord) error {
-	if !rec.Initialized {
-		return adapter.ErrAdmissionUninitialized
-	}
-	if !rules.ValidSandboxID(rec.SandboxID) || rec.TemplateRevision == "" || rec.EnvdVersion == "" {
-		return adapter.ErrInvalidAdmissionRecord
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	h.Invalidate(rec.SandboxID)
-	_, status := h.lookup(ctx, rec.SandboxID)
-	if status != 0 {
-		return errors.New("router: admission unavailable")
-	}
-	return nil
-}
-
-// Close invalidates locally; it does not cut existing streams or retain a
-// tombstone. The adapter follows Close with native deletion; failed deletion
-// while native still reports Running can admit a later authenticated refresh.
-func (h *Handler) Close(ctx context.Context, id string) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if !rules.ValidSandboxID(id) {
-		return adapter.ErrInvalidAdmissionRecord
-	}
-	h.Invalidate(id)
-	return nil
-}
-
-func (h *Handler) IsOpen(ctx context.Context, id string) (bool, error) {
-	if ctx.Err() != nil {
-		return false, ctx.Err()
-	}
-	if !rules.ValidSandboxID(id) {
-		return false, adapter.ErrInvalidAdmissionRecord
-	}
-	_, status := h.lookup(ctx, id)
-	if status == http.StatusNotFound {
-		return false, nil
-	}
-	if status != 0 {
-		return false, errors.New("router: admission unavailable")
-	}
-	return true, nil
 }
 
 func values(h http.Header, key string) []string {
@@ -403,11 +400,34 @@ func writeError(w http.ResponseWriter, status int) {
 
 type responseWriter struct {
 	http.ResponseWriter
+	ctx    context.Context
 	status int
 	wrote  bool
 }
 
 func (w *responseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// ResponseController deadlines no longer control a hijacked connection. Keep
+// upgrades attached to the same forwarding context after ReverseProxy hijacks.
+func (w *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	stop := context.AfterFunc(w.ctx, func() { _ = conn.Close() })
+	return &cancelConn{Conn: conn, stop: stop}, rw, nil
+}
+
+type cancelConn struct {
+	net.Conn
+	stop func() bool
+}
+
+func (c *cancelConn) Close() error {
+	c.stop()
+	return c.Conn.Close()
+}
+
 func (w *responseWriter) WriteHeader(status int) {
 	if !w.wrote {
 		w.status = status

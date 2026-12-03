@@ -167,3 +167,44 @@ func httpGet(addr string) (string, error) {
 	n, _ := resp.Body.Read(buf)
 	return string(buf[:n]), nil
 }
+
+type drainingFixture struct{ stopped chan struct{} }
+
+func (f *drainingFixture) ServeHTTP(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }
+func (f *drainingFixture) Shutdown(context.Context) error                   { close(f.stopped); return nil }
+
+func TestCoLocatedListenerFailureStopsSiblingAndDrains(t *testing.T) {
+	control, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	control.Close()
+	data, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	fixture := &drainingFixture{stopped: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() {
+		done <- service.ServeCoLocated(context.Background(), control, data, service.NewHandler(), fixture, time.Second)
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("listener error was lost")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("sibling server did not stop")
+	}
+	select {
+	case <-fixture.stopped:
+	default:
+		t.Fatal("data owner was not drained")
+	}
+	rebound, err := net.Listen("tcp", data.Addr().String())
+	if err != nil {
+		t.Fatalf("sibling listener leaked: %v", err)
+	}
+	rebound.Close()
+}

@@ -46,6 +46,7 @@ type fixture struct {
 	cfg                 *config.Config
 	id, token, upstream string
 	logs                bytes.Buffer
+	streamResult        <-chan error
 }
 
 func setup(t *testing.T, data http.Handler, ttl time.Duration) *fixture {
@@ -422,10 +423,6 @@ func TestStreamingAndClientDisconnect(t *testing.T) {
 		t.Fatal("buffered until upstream finished")
 	default:
 	}
-	// Close invalidates only new requests and does not terminate this stream.
-	if err := f.h.Close(context.Background(), f.id); err != nil {
-		t.Fatal(err)
-	}
 	close(release)
 	if _, err := io.ReadFull(resp.Body, frame); err != nil || !bytes.Equal(frame, second) {
 		t.Fatalf("second frame: %v", err)
@@ -460,7 +457,11 @@ func TestCacheDeletionAndRefresh(t *testing.T) {
 			} else {
 				time.Sleep(ttl + 5*time.Millisecond)
 			}
-			requireStatus(t, f.status(f.request("GET", "/files", nil)), 404)
+			want := http.StatusNotFound
+			if invalidate {
+				want = http.StatusServiceUnavailable // retained local close gate
+			}
+			requireStatus(t, f.status(f.request("GET", "/files", nil)), want)
 		})
 	}
 	f := setup(t, http.HandlerFunc(okHandler), 25*time.Millisecond)
@@ -544,7 +545,7 @@ func TestInvalidateFencesRefresh(t *testing.T) {
 	requireStatus(t, f.status(f.request("GET", "/files", nil)), 204)
 }
 
-func TestSharedAdapterInvalidatesOnDelete(t *testing.T) {
+func TestSharedAdapterClosesOnDelete(t *testing.T) {
 	f := setup(t, http.HandlerFunc(okHandler), 0)
 	ctx := context.Background()
 	if err := f.h.Open(ctx, adapter.AdmissionRecord{SandboxID: f.id, Initialized: true, TemplateRevision: "rev-1", EnvdVersion: "0.8.0"}); err != nil {
@@ -563,7 +564,7 @@ func TestSharedAdapterInvalidatesOnDelete(t *testing.T) {
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, r)
 	requireStatus(t, w.Code, 204)
-	requireStatus(t, f.status(f.request("GET", "/files", nil)), 404)
+	requireStatus(t, f.status(f.request("GET", "/files", nil)), 503)
 	if open, err := f.h.IsOpen(ctx, f.id); err != nil || open {
 		t.Fatalf("admission open=%t error=%v", open, err)
 	}

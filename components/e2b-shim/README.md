@@ -8,12 +8,13 @@ Development commands and dependency guidelines: [DEVELOPMENT.md](DEVELOPMENT.md)
 
 ## Service roles
 
-The binary has two service subcommands that share configuration and liveness handling, plus `version` (build information) and `help`:
+The binary has three service subcommands that share configuration and liveness handling, plus `version` (build information) and `help`:
 
 | Subcommand | Role | Current behavior |
 |---|---|---|
 | `adapter` | Translate E2B lifecycle requests to the native lifecycle API | Gate 1a create/delete under `compat_prefix`, private envd initialization, `/healthz` |
 | `router` | Forward E2B command and file traffic to upstream envd | Token admission, native ownership/state/endpoint resolution, streaming passthrough, `/healthz`; HTTP/1.1 and h2c |
+| `serve` | Single co-located adapter/router replica | Separate control/data listeners sharing the real router admission controller; explicit open, close and stream drain |
 
 HTTP behavior:
 
@@ -140,11 +141,29 @@ Run `e2b-shim router` with the same native API, adapter identity, HMAC key/versi
 
 Every client request resolves one sandbox and port, verifies `X-Access-Token` before native calls, then checks native ownership, `Running`, non-expiration, and the native port `49983` endpoint. Token possession stands in for completed initialization because the adapter returns it only after private `/init` succeeds and deletes instances whose initialization fails. This relies on the OSEP's trusted native administrative scope and protected stable HMAC key; metadata alone is not authorization.
 
-Positive native state/endpoint results are cached for at most two seconds, capped by native expiration. Failures are not cached, and refresh errors fail closed. `router.Handler` implements `adapter.AdmissionController`; sharing that instance with an adapter lets `Close` invalidate its cache immediately. `Close` does not retain a denial tombstone: if subsequent native deletion fails while the instance remains `Running`, a later authenticated refresh can admit it. Separate processes converge after native deletion/state change within the cache TTL. Existing streams are not cut by invalidation; they continue until a peer disconnects or native/runtime teardown ends them, with no router-enforced lifetime bound.
+Positive native state/endpoint results are cached for at most two seconds, capped by native expiration. Failures are not cached, and refresh errors fail closed. Every active forwarding request also observes fresh native state, expiration and endpoint routing at most every two seconds, with a two-second observation budget capped by its last observed absolute expiration. Non-running/absent state, unknown observations, changed routing or expiration cancel the stream without replay. The nominal detection window for a direct native change is up to four seconds, plus scheduling and transport cancellation; this is not an instantaneous revocation guarantee. A concurrent renewal not observed before the previous deadline can conservatively end a stream; a new request must resolve current native state.
+
+`router.Handler` implements `adapter.AdmissionController` and the structural capability `CloseAndDrain(context.Context, string) error`; `Close` delegates to that capability. Closing first denies new requests, invalidates cached routing and fences pending native lookups, then cancels registered operations and waits up to five seconds (or the caller's shorter deadline) for local forwarding and observation to end. A failed or timed-out drain retains denial and must not satisfy deletion/pause success. Cancellation interrupts downstream read/write waits as well as upstream requests. Confirmation concerns local transport forwarding, not guest process exit, bytes already delivered/buffered, checkpoint completion or physical resource release. Network operations and waits run without the admission mutex. Lifecycle callers must serialize explicit reopen against close and independently prove native deletion or pause/resume completion and same-instance readiness; `Open` checks fresh native state/routing, not checkpoint/attempt continuity.
+
+The separate `adapter` command still uses `MemoryAdmissionController`, which has no `CloseAndDrain` capability and cannot close a separately running router. That mode does not establish OSEP deletion condition (1) or completed pause suspension. Standalone router calls to `Close` retain denial until explicit `Open` or process exit; those local tombstones are not durable. Native observation and cancellation still apply to its active streams.
 
 The router uses `httputil.ReverseProxy.Rewrite` with immediate flushing, without full-body buffering, protocol translation, redirects, or request replay. The native endpoint supplies the upstream host/base URL and routing headers; client native routing headers and hop-by-hop headers are removed before injection. SDK selectors and `X-Access-Token` remain available to envd. Native base-path/query scope is preserved while the incoming envd path/raw query is appended. Upstream response status, end-to-end headers, body and trailers pass through unchanged.
 
 Client access to `/envs`, `/metrics`, `/init`, `/upgrade`, `/freeze`, `/unfreeze`, `/collapse`, `/fsfreeze`, and `/fsthaw` is rejected before native queries, including normalized aliases and subpaths. These management operations come from the [pinned envd route table](https://github.com/e2b-dev/runtime/blob/f32ee8a2a50052f32e3632ceb451111a98dd5104/packages/envd/internal/api/api.gen.go#L931-L948) and [upgrade registration](https://github.com/e2b-dev/runtime/blob/f32ee8a2a50052f32e3632ceb451111a98dd5104/packages/envd/main.go#L402). Other envd methods are forwarded without an RPC whitelist; that does not establish compatibility for untested methods. Router-generated errors use value-free JSON `{ "code": <status>, "message": "<status text>" }`; each request logs only status and duration.
+
+
+## Single-replica co-located mode
+
+Use `serve` when lifecycle operations need to share actual data-plane admission. Bind both listeners before exposing either one; TLS termination and access to these listeners remain operator responsibilities. Existing `adapter` and `router` commands are retained.
+
+```bash
+./bin/e2b-shim serve --config ./e2b-shim.json \
+  --listen 127.0.0.1:8080 --router-listen 127.0.0.1:8081
+```
+
+Use the pinned SDK's fixed overrides: `api_url="http://127.0.0.1:8080/compat/e2b"` and `sandbox_url="http://127.0.0.1:8081"` (plus the configured API key). Keep `E2B_CONNECTION_RETRIES=0` and `retries=0` for evidence runs. `--router-listen` is required only for `serve`; it has no file/environment default. Each listener serves its own `/healthz`, which remains liveness only. A listener failure or SIGINT/SIGTERM stops both listeners and cancels/drains known data requests; failed drain/shutdown exits nonzero.
+
+Only `serve` sets `RequireOpen`: a valid token/native Running observation alone cannot admit an ID. Create opens admission only after initialization; explicit Close keeps it denied even when native deletion fails. Closed/drained records can be removed because missing IDs are denied. On restart, all prior IDs remain denied until an explicit lifecycle reconciliation opens them; startup does not rerun `/init`, resume or recreate them. Baseline connect/pause remain unsupported, so existing sessions need operator recovery or finite native expiry rather than an automatic reconnect promise. This patch adds no persistent operation record and does not establish Gate 1b restart recovery. Run exactly one replica, and route every control/data request to it: multiple replicas or mixed co-located/standalone listeners have no shared closure confirmation. Native administrators remain unfenced; physical reclamation and native lifecycle/checkpoint races require separate real-backend evidence.
 
 ## Limitations
 

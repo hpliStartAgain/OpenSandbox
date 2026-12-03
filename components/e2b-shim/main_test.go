@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -72,7 +73,7 @@ func (s *syncBuffer) String() string {
 }
 
 func TestRunHelpAndUsage(t *testing.T) {
-	for _, args := range [][]string{{"help"}, {"-h"}, {"--help"}, {"adapter", "--help"}, {"adapter", "-h"}, {"router", "-h"}} {
+	for _, args := range [][]string{{"help"}, {"-h"}, {"--help"}, {"adapter", "--help"}, {"adapter", "-h"}, {"router", "-h"}, {"serve", "-h"}} {
 		var out, errOut bytes.Buffer
 		if code := run(context.Background(), args, &out, &errOut, lookup(nil)); code != exitOK {
 			t.Errorf("%v: exit code = %d, want 0", args, code)
@@ -114,6 +115,9 @@ func TestRunFlagErrors(t *testing.T) {
 	for _, args := range [][]string{
 		{"adapter", "--bogus"},
 		{"adapter", "extra-arg"},
+		{"serve"},
+		{"serve", "--router-listen", ""},
+		{"adapter", "--router-listen", "127.0.0.1:0"},
 		{"router", "--listen"},
 		{"router", "--config"},
 	} {
@@ -259,10 +263,15 @@ func TestRunServeStartsStopsAndServesHealthz(t *testing.T) {
 // waitForListening extracts the bound address from the startup log line.
 func waitForListening(t *testing.T, errOut *syncBuffer) string {
 	t.Helper()
+	return waitForRoleListening(t, errOut, "")
+}
+
+func waitForRoleListening(t *testing.T, errOut *syncBuffer, role string) string {
+	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		for _, line := range strings.Split(errOut.String(), "\n") {
-			if strings.Contains(line, "msg=listening") {
+			if strings.Contains(line, "msg=listening") && (role == "" || strings.Contains(line, "role="+role+" ")) {
 				for _, field := range strings.Fields(line) {
 					if addr, ok := strings.CutPrefix(field, "addr="); ok {
 						return addr
@@ -359,4 +368,140 @@ func TestRunAdapterInitializesEnvd(t *testing.T) {
 	if routedResp.StatusCode != 204 || routedResp.ProtoMajor != 2 {
 		t.Fatalf("router wiring: status=%d protocol=%s", routedResp.StatusCode, routedResp.Proto)
 	}
+}
+
+func TestRunCoLocatedSharedAdmission(t *testing.T) {
+	ended := make(chan struct{})
+	fake := fakeenvd.New(fakeenvd.Config{DataHandler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ready\n")
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+		close(ended)
+	})})
+	es := httptest.NewServer(fake)
+	defer es.Close()
+	env := serveEnv("127.0.0.1:0")
+	fn := fakenative.New(fakenative.Config{APIKey: env["E2B_SHIM_NATIVE_API_KEY"], BasePath: "/v1",
+		DefaultTemplates: []fakenative.TemplateSpec{{ID: "native-base", Ready: true, InitialState: native.StateRunning}}})
+	fn.SetEndpoint("*", adapter.EnvdPort, native.Endpoint{URL: es.URL})
+	ns := httptest.NewServer(fn.Handler())
+	defer ns.Close()
+	env["E2B_SHIM_NATIVE_API_URL"] = ns.URL + "/v1"
+	env["E2B_SHIM_TEMPLATES"] = `[{"template_id":"base","native_template_id":"native-base","revision":"base.rev-1","default_user":"user","expected_envd_version":"0.8.0"}]`
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errOut syncBuffer
+	codes := make(chan int, 1)
+	go func() {
+		codes <- run(ctx, []string{"serve", "--router-listen", "127.0.0.1:0"}, &out, &errOut, lookup(env))
+	}()
+	defer func() {
+		cancel()
+		select {
+		case code := <-codes:
+			if code != exitOK {
+				t.Errorf("co-located shutdown code %d", code)
+			}
+		case <-time.After(15 * time.Second):
+			t.Error("co-located shutdown timed out")
+		}
+	}()
+	control := waitForListening(t, &errOut)
+	data := waitForRoleListening(t, &errOut, "router")
+	if data == "" || data == control {
+		t.Fatal("independent data listener not found")
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	request := func(method, target string, body io.Reader) *http.Response {
+		t.Helper()
+		r, err := http.NewRequest(method, "http://"+control+target, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("X-API-KEY", env["E2B_SHIM_ADAPTER_API_KEY"])
+		resp, err := client.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	resp := request("POST", "/compat/e2b/v2/sandboxes", strings.NewReader(`{"templateID":"base"}`))
+	var created struct{ SandboxID, EnvdAccessToken string }
+	if resp.StatusCode != 201 {
+		t.Fatalf("create status %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	routed, _ := http.NewRequest("GET", "http://"+data+"/files", nil)
+	routed.Header.Set("E2b-Sandbox-Id", created.SandboxID)
+	routed.Header.Set("E2b-Sandbox-Port", "49983")
+	routed.Header.Set("X-Access-Token", created.EnvdAccessToken)
+	stream, err := (&http.Client{}).Do(routed.WithContext(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Body.Close()
+	first := make([]byte, len("ready\n"))
+	if _, err := io.ReadFull(stream.Body, first); err != nil {
+		t.Fatal(err)
+	}
+	streamErr := make(chan error, 1)
+	go func() { _, err := io.Copy(io.Discard, stream.Body); streamErr <- err }()
+	fn.AddFault(fakenative.FaultRule{Operation: "delete", StatusCode: 409, Remaining: 1})
+	resp = request("DELETE", "/compat/e2b/sandboxes/"+created.SandboxID, nil)
+	resp.Body.Close()
+	if resp.StatusCode != 409 {
+		t.Fatalf("delete conflict status %d", resp.StatusCode)
+	}
+	select {
+	case <-ended:
+	case <-time.After(3 * time.Second):
+		t.Fatal("adapter Close did not end shared stream")
+	}
+	select {
+	case err := <-streamErr:
+		if err == nil {
+			t.Fatal("delete turned interrupted stream into success")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("untimed client stream still blocked after delete")
+	}
+	resp, err = client.Do(routed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 503 {
+		t.Fatalf("native still Running but admission status %d", resp.StatusCode)
+	}
+	resp = request("DELETE", "/compat/e2b/sandboxes/"+created.SandboxID, nil)
+	resp.Body.Close()
+	if resp.StatusCode != 204 || fn.Stats().ActiveSandboxes != 0 {
+		t.Fatal("delete/release fixture failed")
+	}
+}
+
+func TestRunCoLocatedSecondBindFailureClosesFirstListener(t *testing.T) {
+	control, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := control.Addr().String()
+	control.Close()
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{"serve", "--router-listen", occupied.Addr().String()}, &out, &errOut, lookup(serveEnv(addr)))
+	if code != exitError || strings.Contains(errOut.String(), "msg=listening") {
+		t.Fatal("bind failure was not atomic")
+	}
+	rebound, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("control listener leaked: %v", err)
+	}
+	rebound.Close()
 }
