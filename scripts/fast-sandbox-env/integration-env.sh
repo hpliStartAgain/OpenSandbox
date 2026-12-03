@@ -128,6 +128,12 @@
 # -E (errtrace): stage functions must inherit the ERR trap, or on_error
 # (and its failure dump) never fires — every stage runs inside a function.
 set -euEo pipefail
+# Explicit E9 action for an already provisioned isolated stack. Dispatch before
+# normal defaults/stages: never alter the standard CA, template or cluster path.
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == "envd-only" ]]; then
+	shift
+	exec "${E9_PYTHON:-python3}" "$(dirname "${BASH_SOURCE[0]}")/envd-only.py" "$@"
+fi
 ENV_PID=$BASHPID
 
 OSB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

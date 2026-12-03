@@ -20,6 +20,8 @@ Requires a bare-metal Linux host with KVM (`/dev/kvm`), Docker, Go ≥ 1.25, cgr
 
 ## Usage
 
+The explicit `envd-only` E9 action targets an existing isolated stack and stays outside `up` and the standard verification matrix. It requires the native server no-execd prototype, a dedicated pool and a compatible configuration; see [the experimental envd-only recipe](../../docs/guides/envd-only-templates.md). It never removes the default environment's CA configuration.
+
 ```bash
 ./scripts/fast-sandbox-env/integration-env.sh up              # environment: stack + pool + server/ingress + native template
 ./scripts/fast-sandbox-env/integration-env.sh verify-native   # native boot-path + egress-rules + rootfs-only snapshot verify (needs up)

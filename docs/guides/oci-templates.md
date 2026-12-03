@@ -57,4 +57,6 @@ OCI publishing requires `overlaybd`, which remains the default format. For S3-co
 osb template create --image python:3.12 --publish s3://bucket/publish --format native -o json
 ```
 
+For an explicitly selected envd-only test template, follow the [experimental integration recipe](/guides/envd-only-templates). It requires the native no-execd server prototype and an isolated compatible configuration.
+
 Deleting a template removes its catalog entry and Kubernetes build resource. Registry artifacts remain subject to the registry's retention and garbage collection policies.
