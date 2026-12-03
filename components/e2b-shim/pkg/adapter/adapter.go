@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -75,6 +76,8 @@ type Options struct {
 // It must be constructed with New; its zero value cannot serve requests.
 type Handler struct {
 	nativePrototype                                         bool
+	lifecycleBusy                                           *sync.Map
+	connectTimeout                                          rules.TimeoutPolicy
 	prefix, adapterID, domain, hmacKeyVersion               string
 	apiKeyHash                                              [32]byte
 	catalog                                                 *rules.TemplateCatalog
@@ -159,8 +162,9 @@ func New(opts Options) (*Handler, error) {
 		clk = time.Now
 	}
 	h := &Handler{
-		nativePrototype: opts.NativePrototype,
-		prefix:          prefix, adapterID: cfg.AdapterID, domain: cfg.Domain, hmacKeyVersion: cfg.HMACKeyVersion,
+		nativePrototype: opts.NativePrototype, lifecycleBusy: new(sync.Map),
+		connectTimeout: rules.TimeoutPolicy{DefaultSeconds: cfg.TimeoutDefaultSeconds, MinSeconds: cfg.TimeoutMinSeconds, MaxSeconds: cfg.TimeoutMaxSeconds},
+		prefix:         prefix, adapterID: cfg.AdapterID, domain: cfg.Domain, hmacKeyVersion: cfg.HMACKeyVersion,
 		apiKeyHash: sha256.Sum256([]byte(rawAPIKey)),
 		catalog:    catalog, tokenDeriver: deriver, native: opts.Native,
 		initializer: opts.Initializer, admission: opts.Admission, logger: logger,
@@ -214,10 +218,14 @@ func (h *Handler) registerRoutes() {
 	h.mux.HandleFunc("GET "+v2Sandboxes, h.wrapAuth(opList, http.MethodGet, "GET, POST", h.handleUnsupported(opList)))
 	h.mux.HandleFunc(v2Sandboxes, h.handleMethodNotAllowed("GET, POST"))
 
-	h.mux.HandleFunc("POST "+v2Connect, h.wrapAuth(opConnect, http.MethodPost, "", h.handleUnsupported(opConnect)))
+	connectHandler := h.handleUnsupported(opConnect)
+	if h.nativePrototype {
+		connectHandler = h.handleConnect
+	}
+	h.mux.HandleFunc("POST "+v2Connect, h.wrapAuth(opConnect, http.MethodPost, "", h.serializeLifecycle(opConnect, connectHandler)))
 	h.mux.HandleFunc(v2Connect, h.handleMethodNotAllowed("POST"))
 
-	h.mux.HandleFunc("DELETE "+v1Sandbox, h.wrapAuth(opDelete, http.MethodDelete, "", h.handleDelete))
+	h.mux.HandleFunc("DELETE "+v1Sandbox, h.wrapAuth(opDelete, http.MethodDelete, "", h.serializeLifecycle(opDelete, h.handleDelete)))
 	h.mux.HandleFunc("GET "+v1Sandbox, h.wrapAuth(opGetInfo, http.MethodGet, "DELETE, GET", h.handleUnsupported(opGetInfo)))
 	h.mux.HandleFunc(v1Sandbox, h.handleMethodNotAllowed("DELETE, GET"))
 
@@ -225,7 +233,7 @@ func (h *Handler) registerRoutes() {
 	if h.nativePrototype {
 		pauseHandler = h.handlePause
 	}
-	h.mux.HandleFunc("POST "+v1Pause, h.wrapAuth(opPause, http.MethodPost, "", pauseHandler))
+	h.mux.HandleFunc("POST "+v1Pause, h.wrapAuth(opPause, http.MethodPost, "", h.serializeLifecycle(opPause, pauseHandler)))
 	h.mux.HandleFunc(v1Pause, h.handleMethodNotAllowed("POST"))
 
 	h.mux.HandleFunc("POST "+v1Timeout, h.wrapAuth(opSetTimeout, http.MethodPost, "", h.handleUnsupported(opSetTimeout)))

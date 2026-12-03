@@ -60,7 +60,7 @@ Flags for adapter, router and serve:
   --router-listen string  data listen address (required for serve only)
 
 Experimental serve flag:
-  --native-prototype  enable pause against the separate native lifecycle prototype
+  --native-prototype  enable manual pause and conditional running connect with the separate native prototype
 
 See components/e2b-shim/README.md for configuration.
 `
