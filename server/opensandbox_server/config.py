@@ -806,6 +806,10 @@ class KubernetesRuntimeConfig(BaseModel):
     # -- fsb (fast-sandbox) backend --------------------------------------
     # Shared with the kubernetes runtime, which also serves fsb (fsb-)
     # sandboxes side by side; unused fields are harmless per provider.
+    e2b_lifecycle_prototype_enabled: bool = Field(
+        default=False,
+        description="Enable fork-only authenticated E2B lifecycle observations and conditional pause receipts.",
+    )
     fastpath_endpoint: str = Field(
         default="fast-sandbox-fastpath.opensandbox.svc:9090",
         description="fast-sandbox Fast-Path Server gRPC endpoint.",

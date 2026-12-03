@@ -233,6 +233,7 @@ class K8sClient:
         name: str,
         *,
         use_cache: bool = True,
+        request_timeout: Optional[Tuple[float, float]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Get a namespaced custom resource by name.
 
@@ -255,6 +256,7 @@ class K8sClient:
                 namespace=namespace,
                 plural=plural,
                 name=name,
+                **({"_request_timeout": request_timeout} if request_timeout is not None else {}),
             )
             if not isinstance(obj, dict):
                 raise TypeError("Custom object GET returned a non-dict response")

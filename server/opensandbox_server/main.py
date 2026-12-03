@@ -100,6 +100,9 @@ from opensandbox_server.api.diagnostics import router as diagnostics_router  # n
 from opensandbox_server.api.metrics import router as metrics_router  # noqa: E402
 from opensandbox_server.api.pool import router as pool_router  # noqa: E402
 from opensandbox_server.api.lifecycle import router, sandbox_service, snapshot_service  # noqa: E402
+from opensandbox_server.api.e2b_lifecycle_prototype import (  # noqa: E402
+    router as e2b_prototype_router, PrototypeNoStoreMiddleware,
+)
 from opensandbox_server.api.proxy import router as proxy_router  # noqa: E402
 from opensandbox_server.api.network_policy import router as policy_router  # noqa: E402
 from opensandbox_server.api.credential_vault import router as credential_vault_router  # noqa: E402
@@ -255,6 +258,7 @@ app.state.tenant_provider = tenant_provider
 # DateHeaderMiddleware wraps the complete stack, including ServerErrorMiddleware.
 # Add auth and CORS first so they run after RequestIdMiddleware.
 app.add_middleware(AuthMiddleware, config=app_config, tenant_provider=tenant_provider)
+app.add_middleware(PrototypeNoStoreMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -281,6 +285,7 @@ app.include_router(proxy_router)
 app.include_router(policy_router)
 app.include_router(credential_vault_router)
 app.include_router(router, prefix="/v1")
+app.include_router(e2b_prototype_router, prefix="/v1")
 app.include_router(diagnostics_router, prefix="/v1")
 app.include_router(pool_router, prefix="/v1")
 app.include_router(templates_router, prefix="/v1")
