@@ -258,9 +258,6 @@ func (c *Client) ResumeSandbox(context.Context, string) error { return ErrNotImp
 func (c *Client) RenewExpiration(context.Context, string, time.Time) (*RenewExpirationResult, error) {
 	return nil, ErrNotImplemented
 }
-func (c *Client) ListSandboxes(context.Context, ListSandboxesRequest) (*ListSandboxesResult, error) {
-	return nil, ErrNotImplemented
-}
 
 type rawResponse struct {
 	statusCode int

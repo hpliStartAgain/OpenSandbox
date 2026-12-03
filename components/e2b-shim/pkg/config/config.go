@@ -44,6 +44,7 @@ const (
 // Config is the validated, resolved configuration. Secret fields are exported
 // so fmt's %v/%+v/%#v reach Secret's redacting Formatter.
 type Config struct {
+	ListReadinessPath      string            `json:"list_readiness_path,omitempty"`
 	InfoEvidenceKey        Secret            `json:"info_evidence_key,omitempty"`
 	InfoEvidenceKeyVersion string            `json:"info_evidence_key_version,omitempty"`
 	InfoProfilePath        string            `json:"info_profile_path,omitempty"`
@@ -107,6 +108,7 @@ type intField struct {
 }
 
 var stringFields = []stringField{
+	{"list_readiness_path", "E2B_SHIM_LIST_READINESS_PATH", func(c *Config) *string { return &c.ListReadinessPath }},
 	{"info_evidence_key_version", "E2B_SHIM_INFO_EVIDENCE_KEY_VERSION", func(c *Config) *string { return &c.InfoEvidenceKeyVersion }},
 	{"info_profile_path", "E2B_SHIM_INFO_PROFILE_PATH", func(c *Config) *string { return &c.InfoProfilePath }},
 	{"listen", "E2B_SHIM_LISTEN", func(c *Config) *string { return &c.Listen }},

@@ -17,6 +17,7 @@ package adapter
 import (
 	"cmp"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -79,6 +80,10 @@ type Handler struct {
 	tokenDeriver                                            *rules.TokenDeriver
 	native                                                  native.Lifecycle
 	initializer                                             EnvdInitializer
+	listInFlight                                            *atomic.Bool
+	listCursorKey                                           [32]byte
+	listAliases                                             map[string]bool
+	listReadinessPath, listNativeURL                        string
 	info                                                    *InfoVerifier
 	admission                                               AdmissionController
 	logger                                                  *slog.Logger
@@ -161,15 +166,26 @@ func New(opts Options) (*Handler, error) {
 	}
 
 	h := &Handler{
-		prefix: prefix, adapterID: cfg.AdapterID, domain: cfg.Domain, hmacKeyVersion: cfg.HMACKeyVersion,
+		listInFlight: new(atomic.Bool),
+		prefix:       prefix, adapterID: cfg.AdapterID, domain: cfg.Domain, hmacKeyVersion: cfg.HMACKeyVersion,
 		apiKeyHash: sha256.Sum256([]byte(rawAPIKey)),
 		catalog:    catalog, tokenDeriver: deriver, native: opts.Native,
+		listReadinessPath: cfg.ListReadinessPath, listNativeURL: cfg.NativeAPIURL,
 		info: info, initializer: opts.Initializer, admission: opts.Admission, logger: logger,
 		readinessTimeout:      positiveOr(opts.ReadinessTimeout, DefaultReadinessTimeout),
 		readinessPollInterval: positiveOr(opts.ReadinessPollInterval, DefaultReadinessPollInterval),
 		cleanupTimeout:        positiveOr(opts.CleanupTimeout, DefaultCleanupTimeout),
 		maxBodyBytes:          positiveOr(opts.MaxBodyBytes, DefaultMaxBodyBytes),
 		clock:                 clk, reqSeq: new(atomic.Uint64), mux: http.NewServeMux(),
+	}
+	cursorMAC := hmac.New(sha256.New, []byte(cfg.HMACKey.Reveal()))
+	cursorMAC.Write([]byte("e16-list-cursor-v1\x00" + cfg.AdapterID + "\x00" + cfg.NativeAPIURL + "\x00" + cfg.HMACKeyVersion + "\x00" + fmt.Sprintf("%x", h.apiKeyHash)))
+	copy(h.listCursorKey[:], cursorMAC.Sum(nil))
+	h.listAliases = map[string]bool{}
+	for _, tpl := range cfg.Templates {
+		for _, alias := range tpl.Aliases {
+			h.listAliases[alias] = true
+		}
 	}
 	h.registerRoutes()
 	return h, nil
@@ -212,7 +228,7 @@ func (h *Handler) registerRoutes() {
 	v1Timeout := h.prefix + "/sandboxes/{id}/timeout"
 
 	h.mux.HandleFunc("POST "+v2Sandboxes, h.wrapAuth(opCreate, http.MethodPost, "", h.handleCreate))
-	h.mux.HandleFunc("GET "+v2Sandboxes, h.wrapAuth(opList, http.MethodGet, "GET, POST", h.handleUnsupported(opList)))
+	h.mux.HandleFunc("GET "+v2Sandboxes, h.wrapAuth(opList, http.MethodGet, "GET, POST", h.handleList))
 	h.mux.HandleFunc(v2Sandboxes, h.handleMethodNotAllowed("GET, POST"))
 
 	h.mux.HandleFunc("POST "+v2Connect, h.wrapAuth(opConnect, http.MethodPost, "", h.handleUnsupported(opConnect)))

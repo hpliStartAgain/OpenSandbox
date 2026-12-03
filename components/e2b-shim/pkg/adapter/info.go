@@ -7,10 +7,7 @@ package adapter
 
 import (
 	"context"
-	"io"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 
 	"github.com/alibaba/opensandbox/e2b-shim/pkg/native"
@@ -163,46 +160,5 @@ func (h *Handler) handleInfo(w http.ResponseWriter, r *http.Request, start time.
 // The actual version comes from the signed initialization receipt, not this
 // metrics response (the pinned metrics handler does not return a version).
 func (v *InfoVerifier) authenticated(ctx context.Context, ep *native.Endpoint, token string) bool {
-	if ep == nil || token == "" {
-		return false
-	}
-	u, err := url.Parse(ep.URL)
-	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" || u.Opaque != "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return false
-	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/metrics"
-	if u.RawPath != "" {
-		u.RawPath = strings.TrimRight(u.RawPath, "/") + "/metrics"
-	}
-	for _, auth := range []bool{true, false} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-		if err != nil {
-			return false
-		}
-		for k, val := range ep.Headers {
-			if strings.EqualFold(k, "Host") {
-				req.Host = val
-			} else {
-				req.Header.Set(k, val)
-			}
-		}
-		req.Header.Del("X-Access-Token")
-		if auth {
-			req.Header.Set("X-Access-Token", token)
-		}
-		res, err := v.client.Do(req)
-		if err != nil {
-			return false
-		}
-		_, err = io.Copy(io.Discard, io.LimitReader(res.Body, 4097))
-		res.Body.Close()
-		want := http.StatusUnauthorized
-		if auth {
-			want = http.StatusOK
-		}
-		if err != nil || res.StatusCode != want {
-			return false
-		}
-	}
-	return true
+	return authenticatedEnvd(v.client, ctx, ep, token)
 }

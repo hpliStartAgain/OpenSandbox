@@ -586,7 +586,6 @@ func TestInvalidArgumentsSendZeroRequestsAndUnimplementedMethods(t *testing.T) {
 		{"Pause", client.PauseSandbox(ctx, "sbx-1"), native.ErrNotImplemented},
 		{"Resume", client.ResumeSandbox(ctx, "sbx-1"), native.ErrNotImplemented},
 		{"Renew", func() error { _, e := client.RenewExpiration(ctx, "sbx-1", time.Now().Add(time.Minute)); return e }(), native.ErrNotImplemented},
-		{"List", func() error { _, e := client.ListSandboxes(ctx, native.ListSandboxesRequest{}); return e }(), native.ErrNotImplemented},
 	} {
 		assertErr(tc.label, tc.err, tc.want)
 	}

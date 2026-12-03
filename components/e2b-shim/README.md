@@ -155,3 +155,17 @@ Client access to `/envs`, `/metrics`, `/init`, `/upgrade`, `/freeze`, `/unfreeze
 - `/healthz` is liveness only.
 - `timeout_max_seconds` is not checked against the native server.
 - Template mappings are not checked against native templates.
+
+## Bounded list (opt-in)
+
+List remains disabled (`501`) unless E14 info/evidence authority and a protected readiness receipt are configured. The receipt must describe an actual approved deployment observation, not a refreshed timestamp alone.
+
+| File setting | Environment override | Default |
+|---|---|---|
+| `list_readiness_path` | `E2B_SHIM_LIST_READINESS_PATH` | Empty: list disabled |
+
+R3 admits one list request per handler at a time. An authenticated contender receives `503 list_busy` before native or envd access; requests are not queued. The slot is released on every admitted request exit. The ordinary adapter process creates one handler; separate handlers/processes have independent limits, not a cluster-wide admission budget. Other lifecycle requests are unchanged.
+
+Each accepted SDK page re-enumerates and checks the entire owning range: one native `page=1&pageSize=200` response, at most 200 owned records and a 10-second page context. Every Running record costs two admission checks, one native endpoint GET, one native sandbox GET and two envd metrics GETs; admission may add its own bounded native reads, and existing non-list read retries still apply. SDK filters, cursor position and `limit` do not reduce this health coverage. A stable 200-item range with `limit=1` can require 200 pages and 40,000 item projections; this is a bound, not a demonstrated scale or completion-time promise.
+
+Operator receipts cover a small two-instance automatic create/info/list traversal with the pinned SDK. This does not establish larger-scale behavior, strict real-time completeness or R3 native request projection. Pending/Failed/Paused, ownership, readiness and cursor failure boundaries are unchanged. See [list contracts and protected readiness inputs](DEVELOPMENT.md#e16-bounded-list-candidate-r2).
