@@ -111,3 +111,5 @@ A separate fork build at `a89203cae` offers a single-replica `serve` command. Bu
 The baseline `483665126` includes gateway correction `445177cb`. On that baseline, SDK create succeeded while the native GET still reported Pending and the first command received 503. The committed shim waits for the same native ID to reach Running. [Readiness fix](https://github.com/hpliStartAgain/OpenSandbox/commit/91c7b25c344f1cf4f8f346437a393eb81854746c)
 
 Keep the operator-managed HMAC key and its version stable for running instances. Drain and recreate instances before replacing that key. The fixed router entrypoint depends on the pinned SDK’s deprecated sandbox URL override. Record a new version tuple and repeat the matrix before upgrading.
+
+See the [rollout and rollback procedure](/guides/e2b-compatibility-rollout) for the later KVM evidence and remaining release conditions.

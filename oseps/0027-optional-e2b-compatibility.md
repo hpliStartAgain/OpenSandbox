@@ -348,6 +348,8 @@ Before enabling list, distinguish backend unavailability from observed instance 
 
 A December 2026 fork experiment exercised the official Python SDK 2.62.1 on the envd-only Fast Sandbox template. The committed shim passed hot create, command/file round trips and native resource reclamation. In the separate-process deployment, active streams persisted after SDK kill and native deletion. A private TLS sample also failed its file permission check. The separate cold sample exceeded the 30-second creation budget. Gate 1a remains incomplete. The deployment guide records the exact tuple and per-operation results. [Fork experiment](../docs/guides/e2b-compatibility.md)
 
+The fork recommends deferring advertisement. One pinned framework command and a drained shim/HMAC upgrade and rollback passed on the KVM setup. The SDK pause/connect path, immediate cross-node routing and several Gate 1a checks remain open. Maintainers retain the release decision. [Release evidence and operator procedure](../docs/guides/e2b-compatibility-rollout.md)
+
 | Gate | Deliverable | Exit condition |
 |---|---|---|
 | 0 — Target agreement | Confirm Fast Sandbox/envd-only, one trusted scope, a template/pool/restore recipe, operator network prerequisites, framework scenario, pins/options and limits | Maintainer confirmation and contributor opt-in in this PR or a tracking issue. Distinguish the 1a subset from the complete candidate; scope/pin changes remain visible. |
