@@ -299,6 +299,7 @@ export default withMermaid(defineConfig({
             { text: "Qwen Code", link: "/examples/qwen-code" },
             { text: "Kimi CLI", link: "/examples/kimi-cli" },
             { text: "LangGraph", link: "/examples/langgraph" },
+            { text: "E2B Compatibility Candidate", link: "/examples/e2b-compat-deep-agents" },
             { text: "Google ADK", link: "/examples/google-adk" },
             { text: "OpenClaw", link: "/examples/openclaw" },
             { text: "DeerFlow", link: "/examples/deer-flow" },

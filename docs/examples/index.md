@@ -26,6 +26,7 @@ Run coding CLIs and AI agent frameworks inside isolated sandboxes.
 | [Kimi CLI](/examples/kimi-cli) | Run Kimi CLI (Moonshot AI) in a sandbox |
 | [LangGraph](/examples/langgraph) | LangGraph state-machine workflow with sandbox |
 | [Deep Agents](/examples/deep-agents) | Deep Agents file/shell tools running in a sandbox |
+| [Deep Agents E2B compatibility candidate](/examples/e2b-compat-deep-agents) | Fork-only OSEP-0027 candidate: one fixed arithmetic command through the official E2B backend |
 | [Google ADK](/examples/google-adk) | Google ADK agent using OpenSandbox tools |
 | [OpenClaw](/examples/openclaw) | OpenClaw Gateway inside a sandbox |
 | [DeerFlow](/examples/deer-flow) | DeerFlow agent turns with tools running in a sandbox |
