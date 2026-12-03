@@ -133,6 +133,13 @@ ENV_PID=$BASHPID
 OSB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MANIFESTS_DIR="$SCRIPT_DIR/manifests"
+# E10 is independent of normal provisioning and E9 template preparation.
+# Dispatch before loading shared defaults or contacting the environment.
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == "verify-e2b-compat" ]]; then
+	shift
+	exec bash "$SCRIPT_DIR/verify/e2b-compat.sh" "$@"
+fi
+
 # Heavy run-state belongs on a data volume, not the repo/root disk.
 if [[ -d /data ]] && [[ -z "${WORK:-}" ]]; then
 	WORK="/data/fast-sandbox-env"
