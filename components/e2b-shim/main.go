@@ -57,6 +57,9 @@ Flags for adapter and router:
   --config string   JSON configuration file (optional)
   --listen string   listen address; overrides E2B_SHIM_LISTEN and the file
 
+Experimental adapter flag (default off):
+  --experimental-positive-timeout  enable positive set-timeout candidate
+
 See components/e2b-shim/README.md for configuration.
 `
 
@@ -94,6 +97,7 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "JSON configuration file")
 	listen := fs.String("listen", "", "listen address")
+	positiveTimeout := fs.Bool("experimental-positive-timeout", false, "enable experimental positive set-timeout (adapter only)")
 	fs.Usage = func() {}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -108,6 +112,10 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 		return exitUsage
 	}
 
+	if role != "adapter" && *positiveTimeout {
+		_, _ = fmt.Fprintln(stderr, "e2b-shim: positive timeout is adapter-only")
+		return exitUsage
+	}
 	src := config.Source{LookupEnv: lookupEnv}
 	configSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -141,11 +149,13 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 	}
 	if role == "adapter" {
 		adapterHandler, err := adapter.New(adapter.Options{
-			Config:      cfg,
-			Native:      nativeClient,
-			Initializer: envdinit.New(nil),
-			Admission:   adapter.NewMemoryAdmissionController(),
-			Logger:      logger,
+			PositiveTimeout:  *positiveTimeout,
+			TimeoutReadiness: adapter.NewEnvdReadiness(nil),
+			Config:           cfg,
+			Native:           nativeClient,
+			Initializer:      envdinit.New(nil),
+			Admission:        adapter.NewMemoryAdmissionController(),
+			Logger:           logger,
 		})
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "e2b-shim %s: invalid adapter configuration:\n%v\n", role, err)

@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -67,6 +68,9 @@ type Options struct {
 	ReadinessTimeout, ReadinessPollInterval, CleanupTimeout time.Duration
 	MaxBodyBytes                                            int64
 	Clock                                                   func() time.Time
+	// PositiveTimeout is experimental and independent of info/pause/connect.
+	PositiveTimeout  bool
+	TimeoutReadiness *EnvdReadiness
 }
 
 // Handler serves E2B control-plane routes beneath the compatibility prefix.
@@ -85,6 +89,10 @@ type Handler struct {
 	clock                                                   func() time.Time
 	reqSeq                                                  *atomic.Uint64
 	mux                                                     *http.ServeMux
+	timeoutPolicy                                           rules.TimeoutPolicy
+	positiveTimeout                                         bool
+	timeoutReadiness                                        *EnvdReadiness
+	timeoutMu                                               *sync.Mutex // serialization only; does not fence native administrators
 }
 
 type errorResponse struct {
@@ -159,7 +167,12 @@ func New(opts Options) (*Handler, error) {
 		readinessPollInterval: positiveOr(opts.ReadinessPollInterval, DefaultReadinessPollInterval),
 		cleanupTimeout:        positiveOr(opts.CleanupTimeout, DefaultCleanupTimeout),
 		maxBodyBytes:          positiveOr(opts.MaxBodyBytes, DefaultMaxBodyBytes),
-		clock:                 clk, reqSeq: new(atomic.Uint64), mux: http.NewServeMux(),
+		clock:                 clk, reqSeq: new(atomic.Uint64), mux: http.NewServeMux(), timeoutMu: new(sync.Mutex),
+	}
+	h.timeoutPolicy = rules.TimeoutPolicy{DefaultSeconds: cfg.TimeoutDefaultSeconds, MinSeconds: cfg.TimeoutMinSeconds, MaxSeconds: cfg.TimeoutMaxSeconds}
+	h.positiveTimeout, h.timeoutReadiness = opts.PositiveTimeout, opts.TimeoutReadiness
+	if h.positiveTimeout && h.timeoutReadiness == nil {
+		return nil, errors.New("adapter: positive timeout requires authenticated readiness")
 	}
 	h.registerRoutes()
 	return h, nil
@@ -215,7 +228,7 @@ func (h *Handler) registerRoutes() {
 	h.mux.HandleFunc("POST "+v1Pause, h.wrapAuth(opPause, http.MethodPost, "", h.handleUnsupported(opPause)))
 	h.mux.HandleFunc(v1Pause, h.handleMethodNotAllowed("POST"))
 
-	h.mux.HandleFunc("POST "+v1Timeout, h.wrapAuth(opSetTimeout, http.MethodPost, "", h.handleUnsupported(opSetTimeout)))
+	h.mux.HandleFunc("POST "+v1Timeout, h.wrapAuth(opSetTimeout, http.MethodPost, "", h.handleSetTimeout))
 	h.mux.HandleFunc(v1Timeout, h.handleMethodNotAllowed("POST"))
 
 	h.mux.HandleFunc(h.prefix+"/", h.handleNotFound)
@@ -304,8 +317,8 @@ func (h *Handler) serveAbnormalIDRoute(w http.ResponseWriter, r *http.Request, o
 		h.respondError(w, start, reqID, op, "", http.StatusUnauthorized, "unauthorized", "unauthorized", false)
 		return
 	}
-	if op == opDelete {
-		h.respondError(w, start, reqID, opDelete, "", http.StatusBadRequest, "invalid sandbox ID", "invalid_sandbox_id", false)
+	if op == opDelete || (op == opSetTimeout && h.positiveTimeout) {
+		h.respondError(w, start, reqID, op, "", http.StatusBadRequest, "invalid sandbox ID", "invalid_sandbox_id", false)
 		return
 	}
 	h.respondUnsupported(w, start, reqID, op)
