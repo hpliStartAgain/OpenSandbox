@@ -253,11 +253,60 @@ func (c *Client) PatchMetadata(ctx context.Context, sandboxID string, patch Meta
 	return decodeWireSandbox(op, resp)
 }
 
-func (c *Client) PauseSandbox(context.Context, string) error  { return ErrNotImplemented }
-func (c *Client) ResumeSandbox(context.Context, string) error { return ErrNotImplemented }
-func (c *Client) RenewExpiration(context.Context, string, time.Time) (*RenewExpirationResult, error) {
-	return nil, ErrNotImplemented
+// PauseSandbox submits one pause request. Success means accepted, not Paused;
+// the caller must reconcile GetSandbox and suspend admission/transport streams.
+func (c *Client) PauseSandbox(ctx context.Context, sandboxID string) error {
+	const op = OpPauseSandbox
+	escapedID, err := c.prepareSandboxOp(op, sandboxID)
+	if err != nil {
+		return err
+	}
+	_, err = c.doMutation(ctx, op, http.MethodPost, "/sandboxes/"+escapedID+"/pause", http.StatusAccepted, nil)
+	return err
 }
+
+// ResumeSandbox submits one resume request. Success means accepted, not Running;
+// it neither waits for readiness nor refreshes endpoint routing credentials.
+func (c *Client) ResumeSandbox(ctx context.Context, sandboxID string) error {
+	const op = OpResumeSandbox
+	escapedID, err := c.prepareSandboxOp(op, sandboxID)
+	if err != nil {
+		return err
+	}
+	_, err = c.doMutation(ctx, op, http.MethodPost, "/sandboxes/"+escapedID+"/resume", http.StatusAccepted, nil)
+	return err
+}
+
+// RenewExpiration sets an absolute future deadline once and returns the server's
+// expiresAt. It may shorten or extend lifetime; profile limits and extension-only
+// connect policy belong to the caller. An ambiguous error must not be replayed.
+func (c *Client) RenewExpiration(ctx context.Context, sandboxID string, expiresAt time.Time) (*RenewExpirationResult, error) {
+	const op = OpRenewExpiration
+	escapedID, err := c.prepareSandboxOp(op, sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	if expiresAt.IsZero() || !expiresAt.After(time.Now()) {
+		return nil, invalidArgError(op, "expiresAt must be in the future")
+	}
+	resp, err := c.doMutation(ctx, op, http.MethodPost, "/sandboxes/"+escapedID+"/renew-expiration", http.StatusOK, struct {
+		ExpiresAt time.Time `json:"expiresAt"`
+	}{ExpiresAt: expiresAt.UTC()})
+	if err != nil {
+		return nil, err
+	}
+	var w struct {
+		ExpiresAt *time.Time `json:"expiresAt"`
+	}
+	if err := decodeWireJSON(op, resp, &w); err != nil {
+		return nil, err
+	}
+	if w.ExpiresAt == nil || w.ExpiresAt.IsZero() {
+		return nil, ambiguousBodyError(op, resp, "native: expiration response missing or invalid expiresAt")
+	}
+	return &RenewExpirationResult{ExpiresAt: *w.ExpiresAt}, nil
+}
+
 func (c *Client) ListSandboxes(context.Context, ListSandboxesRequest) (*ListSandboxesResult, error) {
 	return nil, ErrNotImplemented
 }
