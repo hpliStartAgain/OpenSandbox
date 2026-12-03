@@ -134,7 +134,7 @@ func newConnectFixture(t *testing.T, enabled bool, change func(*connectFixture))
 		ExpiresAt: &expiry, State: native.StateRunning, DesiredState: "Running", Ownership: maps.Clone(meta)}},
 		p: &connectProbe{fakeInitializer: &fakeInitializer{}}, a: &connectAdmission{MemoryAdmissionController: adapter.NewMemoryAdmissionController()}}
 	// Model the trusted create/init Open in this process, bypassing connect counters.
-	_ = f.a.MemoryAdmissionController.Open(context.Background(), adapter.AdmissionRecord{SandboxID: "sbx-1", TemplateRevision: "tpl-base.rev-1", EnvdVersion: "0.1.4", Initialized: true})
+	_ = f.a.MemoryAdmissionController.Open(context.Background(), trustedConnectRecord(f))
 	if change != nil {
 		change(f)
 	}
@@ -317,7 +317,7 @@ func TestConnectObservationChangesFailClosed(t *testing.T) {
 }
 func TestConnectAlreadyOpenPreservesAdmissionAndFailureCloses(t *testing.T) {
 	f := newConnectFixture(t, true, nil)
-	_ = f.a.MemoryAdmissionController.Open(context.Background(), adapter.AdmissionRecord{SandboxID: "sbx-1", TemplateRevision: "tpl-base.rev-1", EnvdVersion: "0.1.4", Initialized: true})
+	_ = f.a.MemoryAdmissionController.Open(context.Background(), trustedConnectRecord(f))
 	checkConnect(t, f, connectCall(f, `{}`), 200)
 	if f.a.opens.Load() != 0 || f.a.closes.Load() != 0 {
 		t.Fatal("running stream admission was needlessly changed")
@@ -466,4 +466,12 @@ func TestConnectCloseAfterInitialAdmissionCheckWins(t *testing.T) {
 	if f.a.opens.Load() != 0 {
 		t.Fatal("late close was overwritten")
 	}
+}
+
+// Unit fixtures model the same-process trusted init record. Production records
+// are populated only by the normal create/init path and serving router Open.
+func trustedConnectRecord(f *connectFixture) adapter.AdmissionRecord {
+	o, s := f.n.observation, f.n.sandbox
+	return adapter.AdmissionRecord{SandboxID: s.ID, TemplateRevision: "tpl-base.rev-1", EnvdVersion: "0.1.4", Initialized: true,
+		NativeIdentity: &adapter.EnvdIdentity{Namespace: o.Namespace, UID: o.UID, Generation: o.Generation, CreatedAt: s.CreatedAt, ExpiresAt: *o.ExpiresAt, AdapterID: testAdapterID, HMACKeyVersion: testKeyVersion}}
 }

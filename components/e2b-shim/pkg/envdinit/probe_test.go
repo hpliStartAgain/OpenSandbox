@@ -29,7 +29,7 @@ import (
 )
 
 func TestProbePreservesOriginalTokenAndNativeScopeWithoutInit(t *testing.T) {
-	for _, mode := range []string{"success", "wrong version", "wrong token", "unprotected", "redirect", "timeout"} {
+	for _, mode := range []string{"success", "irrelevant version header", "wrong token", "unprotected", "redirect", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			var hits, mutations, targetHits atomic.Int32
 			target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { targetHits.Add(1) }))
@@ -56,10 +56,12 @@ func TestProbePreservesOriginalTokenAndNativeScopeWithoutInit(t *testing.T) {
 				}
 				if r.Header.Get("X-Access-Token") == "original" && mode != "wrong token" {
 					version := "0.8.0"
-					if mode == "wrong version" {
+					if mode == "irrelevant version header" {
 						version = "0.9.0"
 					}
-					w.Header().Set("X-Envd-Version", version)
+					if mode == "irrelevant version header" {
+						w.Header().Set("X-Envd-Version", version)
+					}
 					w.WriteHeader(200)
 				} else {
 					w.WriteHeader(401)
@@ -71,8 +73,8 @@ func TestProbePreservesOriginalTokenAndNativeScopeWithoutInit(t *testing.T) {
 			defer cancel()
 			got, err := client.Probe(ctx, adapter.EnvdInitRequest{AccessToken: "original", ExpectedEnvdVersion: "0.8.0",
 				Endpoint: &native.Endpoint{URL: srv.URL + "/native%20scope?signature=fake", Headers: map[string]string{"Host": "route.internal", "X-Native-Route": "scope", "X-Access-Token": "must-strip"}}})
-			if mode == "success" {
-				if err != nil || got == nil || got.EnvdVersion != "0.8.0" || hits.Load() != 2 {
+			if mode == "success" || mode == "irrelevant version header" {
+				if err != nil || got == nil || got.EnvdVersion != "" || hits.Load() != 2 {
 					t.Fatalf("got=%v err=%v hits=%d", got, err, hits.Load())
 				}
 			} else if got != nil || err == nil {

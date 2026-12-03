@@ -66,7 +66,7 @@ func (c *Client) ExtendExpirationFenced(ctx context.Context, id string, f Expira
 	}
 	if receipt.Protocol != ExpirationProtocol || receipt.SandboxID != id || receipt.Namespace != f.Namespace || receipt.UID != f.UID ||
 		receipt.PreGeneration != f.Generation || receipt.Generation <= f.Generation || receipt.Generation != f.Generation+1 ||
-		receipt.State != StateRunning || !receipt.PreviousExpiresAt.Equal(f.ExpectedExpiresAt) || !receipt.ExpiresAt.Equal(f.ExpiresAt) || receipt.CheckpointIdentity != nil {
+		(receipt.State != StateRunning && receipt.State != StatePending) || !receipt.PreviousExpiresAt.Equal(f.ExpectedExpiresAt) || !receipt.ExpiresAt.Equal(f.ExpiresAt) || receipt.CheckpointIdentity != nil {
 		return nil, ambiguousBodyError(op, resp, "native: unconfirmed expiration receipt")
 	}
 	return &receipt, nil

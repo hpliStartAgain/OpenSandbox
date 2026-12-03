@@ -127,6 +127,17 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request, start ti
 		fail(503, "connect_proof_unavailable")
 		return
 	}
+	evidence, ok := h.admission.(EnvdEvidenceAdmission)
+	if !ok {
+		fail(503, "init_evidence_unavailable")
+		return
+	}
+	trusted, err := evidence.EnvdEvidence(ctx, id)
+	if err != nil || !h.matchesInitEvidence(trusted, before, sbx, own.Revision, own.Template.ExpectedEnvdVersion) {
+		fail(503, "init_evidence_unavailable")
+		return
+	}
+	measuredVersion := trusted.EnvdVersion
 	needsExtension := target.After(*before.ExpiresAt)
 	if needsExtension {
 		if _, ok := h.native.(expirationExtender); !ok {
@@ -158,7 +169,7 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request, start ti
 	}
 	result, err := probe.Probe(ctx, EnvdInitRequest{SandboxID: id, AccessToken: token, DefaultUser: own.Template.DefaultUser,
 		ExpectedEnvdVersion: own.Template.ExpectedEnvdVersion, Endpoint: ep})
-	if err != nil || result == nil || result.EnvdVersion != own.Template.ExpectedEnvdVersion {
+	if err != nil || result == nil {
 		h.closeConnectAdmission(id)
 		fail(503, "envd_authentication_unavailable")
 		return
@@ -194,7 +205,7 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request, start ti
 		}
 		result, err = probe.Probe(ctx, EnvdInitRequest{SandboxID: id, AccessToken: token, DefaultUser: own.Template.DefaultUser,
 			ExpectedEnvdVersion: own.Template.ExpectedEnvdVersion, Endpoint: ep})
-		if err != nil || result == nil || result.EnvdVersion != own.Template.ExpectedEnvdVersion {
+		if err != nil || result == nil {
 			h.closeConnectAdmission(id)
 			fail(503, "envd_authentication_unavailable")
 			return
@@ -217,7 +228,7 @@ func (h *Handler) handleConnect(w http.ResponseWriter, r *http.Request, start ti
 		return
 	}
 	h.respondJSON(w, 200, reqID, false, createSandboxResponse{TemplateID: own.Template.TemplateID, SandboxID: id, ClientID: h.adapterID,
-		EnvdVersion: result.EnvdVersion, EnvdAccessToken: token, Domain: h.domain})
+		EnvdVersion: measuredVersion, EnvdAccessToken: token, Domain: h.domain})
 	h.logRequest(start, reqID, opConnect, "success", 200, id, "")
 }
 
@@ -274,7 +285,7 @@ func (h *Handler) extendConnectExpiration(ctx context.Context, id string, observ
 	receipt, err := extender.ExtendExpirationFenced(ctx, id, fence)
 	if err != nil || receipt == nil || receipt.Protocol != native.ExpirationProtocol || receipt.SandboxID != id ||
 		receipt.Namespace != before.Namespace || receipt.UID != before.UID || receipt.PreGeneration != before.Generation ||
-		receipt.Generation <= before.Generation || receipt.Generation != before.Generation+1 || receipt.State != native.StateRunning ||
+		receipt.Generation <= before.Generation || receipt.Generation != before.Generation+1 || (receipt.State != native.StateRunning && receipt.State != native.StatePending) ||
 		!receipt.PreviousExpiresAt.Equal(*before.ExpiresAt) || !receipt.ExpiresAt.Equal(target) || receipt.CheckpointIdentity != nil {
 		reconcile, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.cleanupTimeout)
 		defer cancel()
@@ -285,9 +296,37 @@ func (h *Handler) extendConnectExpiration(ctx context.Context, id string, observ
 	expected.Generation = receipt.Generation
 	expiry := receipt.ExpiresAt
 	expected.ExpiresAt = &expiry
-	latest, err := observer.ObservePause(ctx, id)
-	if !h.sameConnectObservation(&expected, latest, err) {
-		return nil, errors.New("adapter: conditional expiration state changed")
+	var latest *native.PauseObservation
+	for {
+		latest, err = observer.ObservePause(ctx, id)
+		if h.sameConnectObservation(&expected, latest, err) {
+			break
+		}
+		// Only a confirmed receipt permits bounded Pending convergence. Every
+		// observation must retain the exact CAS postimage; unknown/failure or
+		// another mutation is never treated as a transient readiness delay.
+		if err != nil || latest == nil || latest.State != native.StatePending {
+			return nil, errors.New("adapter: conditional expiration state changed")
+		}
+		projected := *latest
+		projected.State = native.StateRunning
+		if !h.sameConnectObservation(&expected, &projected, nil) {
+			return nil, errors.New("adapter: conditional expiration state changed")
+		}
+		timer := time.NewTimer(h.readinessPollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	evidence, ok := h.admission.(EnvdEvidenceAdmission)
+	if !ok {
+		return nil, errors.New("adapter: init evidence unavailable")
+	}
+	if err := evidence.RetainEnvdEvidence(ctx, id, fence, receipt); err != nil {
+		return nil, err
 	}
 	return latest, nil
 }

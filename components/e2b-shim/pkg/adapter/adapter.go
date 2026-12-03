@@ -345,6 +345,27 @@ func (h *Handler) wrapAuth(op, wantMethod, allowOnMismatch string, next authedHa
 			h.respondError(w, start, reqID, op, "", http.StatusUnauthorized, "unauthorized", "unauthorized", false)
 			return
 		}
+		if h.nativePrototype && (op == opConnect || op == opPause || op == opCreate) {
+			ctx, cancel := context.WithTimeout(r.Context(), h.readinessTimeout)
+			defer cancel()
+			r = r.WithContext(ctx)
+			if r.Body != nil {
+				deadline, _ := ctx.Deadline()
+				controller := http.NewResponseController(w)
+				err := controller.SetReadDeadline(deadline)
+				if err != nil && !errors.Is(err, http.ErrNotSupported) {
+					h.respondError(w, start, reqID, op, "", http.StatusServiceUnavailable, "request deadline unavailable", "request_deadline_unavailable", true)
+					return
+				}
+				if errors.Is(err, http.ErrNotSupported) {
+					// A handler embedded without a connection can still cancel the body.
+					// The Request.Body contract requires Close to unblock an active Read.
+					body := r.Body
+					stop := context.AfterFunc(ctx, func() { _ = body.Close() })
+					defer stop()
+				}
+			}
+		}
 		next(w, r, start, reqID)
 	}
 }
@@ -412,10 +433,12 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 		h.respondError(w, start, reqID, opCreate, sandboxID, http.StatusServiceUnavailable, errMsg, errCode, true)
 	}
 
-	if err := h.waitForRunning(r.Context(), sandboxID, created.Status.State); err != nil {
+	running, err := h.waitForRunning(r.Context(), sandboxID, created.Status.State)
+	if err != nil {
 		failPostAlloc("sandbox failed to reach Running readiness", "sandbox_readiness_failed")
 		return
 	}
+	identity := h.readInitIdentity(r.Context(), sandboxID, validated.Template.Revision, running)
 	token, err := h.tokenDeriver.Derive(sandboxID)
 	if err != nil {
 		failPostAlloc("failed to derive sandbox access token", "initialization_failed")
@@ -435,9 +458,14 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 		failPostAlloc("failed to initialize sandbox envd daemon", "envd_init_failed")
 		return
 	}
+	if identity != nil && !h.confirmInitIdentity(r.Context(), sandboxID, validated.Template.Revision, identity) {
+		// A replacement may now own this ID. Leave cleanup to the native lease.
+		h.respondError(w, start, reqID, opCreate, sandboxID, http.StatusServiceUnavailable, "sandbox identity changed or could not be confirmed during initialization", "init_identity_unconfirmed", true)
+		return
+	}
 	if err := h.admission.Open(r.Context(), AdmissionRecord{
 		SandboxID: sandboxID, TemplateRevision: validated.Template.Revision,
-		EnvdVersion: initRes.EnvdVersion, Initialized: true,
+		EnvdVersion: initRes.EnvdVersion, Initialized: true, NativeIdentity: identity,
 	}); err != nil {
 		failPostAlloc("failed to open sandbox admission", "admission_open_failed")
 		return
@@ -517,9 +545,9 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request, start tim
 	}
 }
 
-func (h *Handler) waitForRunning(ctx context.Context, sandboxID string, initialState native.State) error {
+func (h *Handler) waitForRunning(ctx context.Context, sandboxID string, initialState native.State) (*native.Sandbox, error) {
 	if initialState != native.StateRunning && initialState != native.StatePending {
-		return fmt.Errorf("adapter: unexpected initial sandbox state %q", initialState)
+		return nil, fmt.Errorf("adapter: unexpected initial sandbox state %q", initialState)
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, h.readinessTimeout)
 	defer cancel()
@@ -532,23 +560,23 @@ func (h *Handler) waitForRunning(ctx context.Context, sandboxID string, initialS
 	for {
 		select {
 		case <-waitCtx.Done():
-			return waitCtx.Err()
+			return nil, waitCtx.Err()
 		case <-timer.C:
 		}
 		sbx, err := h.native.GetSandbox(waitCtx, sandboxID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if sbx == nil {
-			return errors.New("adapter: backend returned no sandbox")
+			return nil, errors.New("adapter: backend returned no sandbox")
 		}
 		switch sbx.Status.State {
 		case native.StateRunning:
-			return nil
+			return sbx, nil
 		case native.StatePending:
 			timer.Reset(h.readinessPollInterval)
 		default:
-			return fmt.Errorf("adapter: sandbox transitioned to non-ready state %q", sbx.Status.State)
+			return nil, fmt.Errorf("adapter: sandbox transitioned to non-ready state %q", sbx.Status.State)
 		}
 	}
 }

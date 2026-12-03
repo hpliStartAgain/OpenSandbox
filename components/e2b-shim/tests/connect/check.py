@@ -27,7 +27,7 @@ args = parser.parse_args()
 assert importlib.metadata.version('e2b') == '2.62.1'
 signal.alarm(60)
 lock = threading.Lock()
-state = {'sandbox': None, 'token': '', 'mutations': 0, 'inits': 0, 'proofs': 0, 'mode': '', 'generation': 1, 'expirations': 0}
+state = {'sandbox': None, 'token': '', 'mutations': 0, 'inits': 0, 'proofs': 0, 'mode': '', 'generation': 1, 'expirations': 0, 'proof_pending': 0}
 
 def stamp(value):
     return value.isoformat().replace('+00:00', 'Z')
@@ -56,7 +56,7 @@ class Fixture(BaseHTTPRequestHandler):
                 valid = state['token'] and self.headers.get('X-Access-Token') == state['token']
                 valid = valid and self.headers.get('X-Native-Route') == 'fixture-route'
                 if path == '/envd/metrics':
-                    return self.response(200 if valid else 401, headers={'X-Envd-Version': '0.8.0'})
+                    return self.response(200 if valid else 401)
                 if path == '/envd/files':
                     return self.response(200 if valid else 401, 'original-instance-marker' if valid else None)
                 return self.response(404)
@@ -71,8 +71,12 @@ class Fixture(BaseHTTPRequestHandler):
                 if state['mode'] == 'old-server':
                     return self.response(404)
                 s = state['sandbox']
+                observed_state = s['status']['state']
+                if state['proof_pending'] > 0:
+                    observed_state = 'Pending'
+                    state['proof_pending'] -= 1
                 return self.response(200, {'protocol': 'e2b-lifecycle-v1', 'sandboxId': s['id'], 'namespace': 'fixture-ns', 'uid': 'fixture-uid',
-                    'generation': state['generation'], 'expiresAt': s['expiresAt'], 'state': s['status']['state'], 'desiredState': 'Running', 'deleting': False,
+                    'generation': state['generation'], 'expiresAt': s['expiresAt'], 'state': observed_state, 'desiredState': 'Running', 'deleting': False,
                     'released': False, 'checkpointIdentity': None, 'ownership': s['metadata']})
             return self.response(404)
 
@@ -81,6 +85,8 @@ class Fixture(BaseHTTPRequestHandler):
         with lock:
             if self.path == '/envd/init':
                 state['inits'] += 1
+                if state['mode'] == 'generation-during-init':
+                    state['generation'] += 1
                 state['token'] = body['accessToken']
                 return self.response(204, headers={'X-Envd-Version': '0.8.0', 'X-Envd-Defaults': '{"user":"user","fallback":false}'})
             if self.path == '/v1/internal/e2b/sandboxes/sdk-connect/expiration' and args.expiration_v2:
@@ -102,21 +108,24 @@ class Fixture(BaseHTTPRequestHandler):
                 state['expirations'] += 1
                 state['sandbox']['expiresAt'] = body['expiresAt']
                 state['generation'] += 1
+                if state['mode'] == 'pending-receipt':
+                    state['proof_pending'] = 1
                 if state['mode'] == 'drop-expiration':
                     self.connection.shutdown(socket.SHUT_RDWR)
                     self.connection.close()
                     return
                 return self.response(200, {'protocol': 'e2b-lifecycle-v2', 'sandboxId': 'sdk-connect', 'namespace': 'fixture-ns', 'uid': 'fixture-uid',
-                    'preGeneration': generation, 'generation': generation + 1, 'state': 'Running', 'previousExpiresAt': old,
+                    'preGeneration': generation, 'generation': generation + 1, 'state': 'Pending' if state['mode'] == 'pending-receipt' else 'Running', 'previousExpiresAt': old,
                     'expiresAt': body['expiresAt'], 'checkpointIdentity': None})
             if self.path.startswith('/v1/internal/e2b/'):
                 return self.response(404)
             state['mutations'] += 1
             if self.path == '/v1/sandboxes' and self.headers.get('OPEN-SANDBOX-API-KEY') == 'fixture-native':
                 state['generation'] = 1
-                state['sandbox'] = {'id': 'sdk-connect', 'createdAt': stamp(now()), 'expiresAt': stamp(now() + timedelta(seconds=body['timeout'])),
+                request_clock = now().replace(microsecond=700001)
+                state['sandbox'] = {'id': 'sdk-connect', 'createdAt': stamp(request_clock.replace(microsecond=0)), 'expiresAt': stamp(now() + timedelta(seconds=body['timeout'])),
                     'status': {'state': 'Running'}, 'metadata': body['metadata']}
-                return self.response(202, state['sandbox'])
+                return self.response(202, {**state['sandbox'], 'createdAt': stamp(request_clock)})
             return self.response(500)
 
     def do_DELETE(self):
@@ -213,8 +222,16 @@ try:
         assert state['mutations'] == mutations and state['inits'] == inits and state['token'] == original_token
         print('PASS default-off, invalid timeout/memory, proof capability gap, Paused and missing conditional-renew rejection; no replay/init', flush=True)
     else:
+        # Fresh explicit create supplies the real init measurement and original
+        # short native lifetime; connect must not adopt an unexplained rewrite.
+        session.kill()
+        session = Sandbox.create(template='base', timeout=60, **options)
+        mutations, inits = state['mutations'], state['inits']
+        original_token = state['token']
+        state['mode'] = 'pending-receipt'
         begin = now()
         session = Sandbox.connect('sdk-connect', timeout=180, **options)
+        state['mode'] = ''
         fixed = datetime.fromisoformat(state['sandbox']['expiresAt'].replace('Z', '+00:00'))
         assert 179 <= (fixed - begin).total_seconds() <= 181
         assert state['expirations'] == 1 and state['mutations'] == mutations + 1
@@ -222,11 +239,12 @@ try:
         assert session.files.read('/marker') == 'original-instance-marker'
         session.connect(timeout=59)
         assert state['expirations'] == 1  # existing longer TTL: read-only
-        print('PASS SDK Running extension: one exact CAS receipt, authoritative reads, original token/router; longer TTL stays read-only', flush=True)
+        print('PASS SDK Pending receipt converges by exact read-only v1 observations; original/init-measured version and token/router retained, longer TTL read-only', flush=True)
         # A lost response after actual extension must remain an error, even when
         # reconciliation sees the new deadline; a later request cannot reopen.
-        state['sandbox']['expiresAt'] = stamp(now() + timedelta(seconds=30))
-        state['generation'] += 1
+        session.kill()
+        session = Sandbox.create(template='base', timeout=60, **options)
+        inits = state['inits']
         state['mode'] = 'drop-expiration'
         assert rejected(timeout=180) == 'ServiceBusyException'
         assert state['expirations'] == 2
@@ -242,6 +260,19 @@ try:
         assert state['expirations'] == before
         assert datetime.fromisoformat(state['sandbox']['expiresAt'].replace('Z', '+00:00')) > now() + timedelta(minutes=50)
         print('PASS SDK conditional conflict preserves administrator longer deadline; no unconditional fallback', flush=True)
+    state['mode'] = ''
+    session.kill()
+    state['mode'] = 'generation-during-init'
+    mutations = state['mutations']
+    try:
+        Sandbox.create(template='base', timeout=60, **options)
+    except ServiceBusyException:
+        pass
+    else:
+        raise AssertionError('create returned admission after generation changed during init')
+    assert state['mutations'] == mutations + 1 and state['sandbox'] is not None
+    assert rejected(timeout=10) == 'ServiceBusyException'
+    print('PASS init identity drift denies create and connect; no unconditional delete or second allocation', flush=True)
 finally:
     if process is not None and process.poll() is None:
         stop(process)

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/alibaba/opensandbox/e2b-shim/pkg/adapter"
+	"github.com/alibaba/opensandbox/e2b-shim/pkg/native"
 	"github.com/alibaba/opensandbox/e2b-shim/pkg/rules"
 )
 
@@ -42,6 +43,7 @@ type admission struct {
 	closed   bool
 	deadline time.Time
 	streams  map[*stream]struct{}
+	evidence adapter.AdmissionRecord
 }
 
 func (h *Handler) allowedLocked(id string) bool {
@@ -189,7 +191,11 @@ func (h *Handler) Open(ctx context.Context, rec adapter.AdmissionRecord) error {
 	if a := h.admissions[rec.SandboxID]; a != nil && len(a.streams) != 0 {
 		return errors.New("router: forwarding still active")
 	}
-	h.admissions[rec.SandboxID] = &admission{deadline: ep.deadline, streams: make(map[*stream]struct{})}
+	if identity := rec.NativeIdentity; identity != nil && (identity.Namespace == "" || identity.UID == "" || identity.Generation < 1 || identity.CreatedAt.IsZero() ||
+		identity.AdapterID != h.adapterID || identity.HMACKeyVersion != h.keyVersion || !identity.ExpiresAt.Equal(ep.deadline)) {
+		return adapter.ErrInvalidAdmissionRecord
+	}
+	h.admissions[rec.SandboxID] = &admission{deadline: ep.deadline, streams: make(map[*stream]struct{}), evidence: adapter.CloneAdmissionRecord(rec)}
 	h.cache[rec.SandboxID] = ep
 	return nil
 }
@@ -214,6 +220,7 @@ func (h *Handler) CloseAndDrain(ctx context.Context, id string) error {
 		h.admissions[id] = a
 	}
 	a.closed = true
+	a.evidence = adapter.AdmissionRecord{}
 	delete(h.cache, id)
 	h.epoch++
 	streams := make([]*stream, 0, len(a.streams))
@@ -286,4 +293,39 @@ func (h *Handler) IsOpen(ctx context.Context, id string) (bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.allowedLocked(id), nil
+}
+
+// EnvdEvidence reads the same bounded-lifetime admission entry installed by
+// trusted create/init Open. Closed, unknown, expired or restarted entries never
+// yield a measured version. This method cannot open or allocate an entry.
+func (h *Handler) EnvdEvidence(ctx context.Context, id string) (*adapter.AdmissionRecord, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	a := h.admissions[id]
+	if h.stopping || a == nil || a.closed || a.evidence.NativeIdentity == nil || !time.Now().Before(a.deadline) {
+		return nil, errors.New("router: init evidence unavailable")
+	}
+	copy := adapter.CloneAdmissionRecord(a.evidence)
+	return &copy, nil
+}
+func (h *Handler) RetainEnvdEvidence(ctx context.Context, id string, f native.ExpirationFence, r *native.ExpirationReceipt) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	a := h.admissions[id]
+	if h.stopping || a == nil || a.closed {
+		return errors.New("router: admission closed")
+	}
+	next, err := adapter.RenewAdmissionEvidence(a.evidence, f, r)
+	if err != nil {
+		return err
+	}
+	a.evidence = next
+	a.deadline = next.NativeIdentity.ExpiresAt
+	return nil
 }

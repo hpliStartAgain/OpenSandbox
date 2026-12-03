@@ -159,3 +159,17 @@ func TestExpirationFencedRejectsInvalidPreimageBeforeHTTP(t *testing.T) {
 		t.Fatal("invalid fence sent request")
 	}
 }
+
+func TestExpirationReceiptReportsPendingRatherThanEchoingRunning(t *testing.T) {
+	f := expirationFence()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receipt := expirationReceipt(f)
+		receipt["state"] = "Pending"
+		_ = json.NewEncoder(w).Encode(receipt)
+	}))
+	defer srv.Close()
+	receipt, err := mustNewClient(t, srv.URL+"/v1", nil).ExtendExpirationFenced(context.Background(), "sbx-1", f)
+	if err != nil || receipt == nil || receipt.State != native.StatePending {
+		t.Fatalf("receipt=%v err=%v", receipt, err)
+	}
+}

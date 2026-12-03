@@ -15,6 +15,7 @@
 package adapter_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -34,6 +35,7 @@ func TestConnectExpirationWireHTTPRegression(t *testing.T) {
 	expiry := time.Now().Add(20 * time.Second)
 	f.n.sandbox.ExpiresAt = &expiry
 	f.n.observation.ExpiresAt = &expiry
+	_ = f.a.MemoryAdmissionController.Open(context.Background(), trustedConnectRecord(f))
 	var posts atomic.Int32
 	var mu sync.Mutex
 	var state = &expiry

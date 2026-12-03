@@ -55,6 +55,10 @@ func newExtendingFixture(t *testing.T, modify func(*connectFixture, *extendingNa
 	if modify != nil {
 		modify(f, n)
 	}
+	// Bind the customized fresh-init fixture, retaining closed/unknown cases.
+	if open, _ := f.a.IsOpen(context.Background(), "sbx-1"); open {
+		_ = f.a.MemoryAdmissionController.Open(context.Background(), trustedConnectRecord(f))
+	}
 	cfg := newHarness(t, harnessOpts{}).cfg
 	start := time.Now()
 	h, err := adapter.New(adapter.Options{Config: cfg, Native: n, Initializer: f.p, Admission: f.a, NativePrototype: true,

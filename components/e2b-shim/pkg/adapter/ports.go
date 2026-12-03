@@ -24,6 +24,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/alibaba/opensandbox/e2b-shim/pkg/native"
 )
@@ -91,6 +92,7 @@ type EnvdInitializer interface {
 type AdmissionRecord struct {
 	SandboxID, TemplateRevision, EnvdVersion string
 	Initialized                              bool
+	NativeIdentity                           *EnvdIdentity
 }
 
 // AdmissionController gates E2B data-plane admission per sandbox.
@@ -129,7 +131,7 @@ func (m *MemoryAdmissionController) Open(ctx context.Context, rec AdmissionRecor
 		return ErrInvalidAdmissionRecord
 	}
 	m.mu.Lock()
-	m.records[rec.SandboxID] = rec
+	m.records[rec.SandboxID] = CloneAdmissionRecord(rec)
 	m.mu.Unlock()
 	return nil
 }
@@ -155,4 +157,73 @@ func (m *MemoryAdmissionController) IsOpen(ctx context.Context, sandboxID string
 	rec, ok := m.records[sandboxID]
 	m.mu.RUnlock()
 	return ok && rec.Initialized, nil
+}
+
+// EnvdIdentity binds the trusted /init measurement in AdmissionRecord.EnvdVersion
+// to an observed native instance and scope. It contains no token or route secret.
+type EnvdIdentity struct {
+	Namespace, UID, AdapterID, HMACKeyVersion string
+	Generation                                int64
+	CreatedAt, ExpiresAt                      time.Time
+}
+
+// EnvdEvidenceAdmission reuses the serving controller's existing per-instance
+// record/lifecycle. It does not create a second registry or reopen admission.
+type EnvdEvidenceAdmission interface {
+	EnvdEvidence(context.Context, string) (*AdmissionRecord, error)
+	RetainEnvdEvidence(context.Context, string, native.ExpirationFence, *native.ExpirationReceipt) error
+}
+
+func CloneAdmissionRecord(rec AdmissionRecord) AdmissionRecord {
+	if rec.NativeIdentity != nil {
+		identity := *rec.NativeIdentity
+		rec.NativeIdentity = &identity
+	}
+	return rec
+}
+
+// RenewAdmissionEvidence only carries the existing measured version across the
+// one verified expiration CAS. It cannot install another version or identity.
+func RenewAdmissionEvidence(rec AdmissionRecord, f native.ExpirationFence, r *native.ExpirationReceipt) (AdmissionRecord, error) {
+	old := rec.NativeIdentity
+	if old == nil || r == nil || !rec.Initialized || rec.EnvdVersion == "" || old.Namespace != f.Namespace || old.UID != f.UID || old.Generation != f.Generation ||
+		!old.ExpiresAt.Equal(f.ExpectedExpiresAt) || r.Protocol != native.ExpirationProtocol || r.SandboxID != rec.SandboxID || r.Namespace != old.Namespace || r.UID != old.UID ||
+		r.PreGeneration != old.Generation || r.Generation <= old.Generation || r.Generation != old.Generation+1 || (r.State != native.StateRunning && r.State != native.StatePending) || r.CheckpointIdentity != nil ||
+		!r.PreviousExpiresAt.Equal(old.ExpiresAt) || !r.ExpiresAt.Equal(f.ExpiresAt) || !r.ExpiresAt.After(old.ExpiresAt) {
+		return AdmissionRecord{}, errors.New("adapter: init evidence expiration mismatch")
+	}
+	next := CloneAdmissionRecord(rec)
+	next.NativeIdentity.Generation = r.Generation
+	next.NativeIdentity.ExpiresAt = r.ExpiresAt
+	return next, nil
+}
+func (m *MemoryAdmissionController) EnvdEvidence(ctx context.Context, id string) (*AdmissionRecord, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rec, ok := m.records[id]
+	if !ok || !rec.Initialized || rec.NativeIdentity == nil || !rec.NativeIdentity.ExpiresAt.After(time.Now()) {
+		return nil, errors.New("adapter: init evidence unavailable")
+	}
+	copy := CloneAdmissionRecord(rec)
+	return &copy, nil
+}
+func (m *MemoryAdmissionController) RetainEnvdEvidence(ctx context.Context, id string, f native.ExpirationFence, r *native.ExpirationReceipt) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, ok := m.records[id]
+	if !ok {
+		return errors.New("adapter: admission closed")
+	}
+	next, err := RenewAdmissionEvidence(rec, f, r)
+	if err != nil {
+		return err
+	}
+	m.records[id] = next
+	return nil
 }

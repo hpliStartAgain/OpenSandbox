@@ -29,7 +29,7 @@ var _ adapter.EnvdProbe = (*Initializer)(nil)
 // Probe only reads the existing daemon. Authentication must succeed with the
 // original token and fail without it; it never calls /init or any guest mutation.
 func (i *Initializer) Probe(ctx context.Context, req adapter.EnvdInitRequest) (*adapter.EnvdInitResult, error) {
-	if i == nil || i.client == nil || ctx == nil || req.Endpoint == nil || req.AccessToken == "" || req.ExpectedEnvdVersion == "" {
+	if i == nil || i.client == nil || ctx == nil || req.Endpoint == nil || req.AccessToken == "" {
 		return nil, fmt.Errorf("%w: invalid probe request", ErrDefiniteFailure)
 	}
 	base, err := url.Parse(req.Endpoint.URL)
@@ -59,13 +59,14 @@ func (i *Initializer) Probe(ctx context.Context, req adapter.EnvdInitRequest) (*
 		if authenticated {
 			probe.Header.Set(accessTokenHeader, req.AccessToken)
 		}
-		status, version, _, err := i.call(probe)
+		status, _, _, err := i.call(probe)
 		if err != nil {
 			return nil, err
 		}
-		if authenticated && (status != 200 || version != req.ExpectedEnvdVersion) || !authenticated && status != 401 {
+		if authenticated && status != 200 || !authenticated && status != 401 {
 			return nil, fmt.Errorf("%w: existing envd authentication not proven", ErrDefiniteFailure)
 		}
 	}
-	return &adapter.EnvdInitResult{EnvdVersion: req.ExpectedEnvdVersion}, nil
+	// Metrics carries authentication only; it is not a version measurement.
+	return &adapter.EnvdInitResult{}, nil
 }
