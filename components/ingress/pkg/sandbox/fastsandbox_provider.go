@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -86,8 +87,9 @@ type FastSandboxProvider struct {
 	accessMode   fastpathv2.EndpointAccessMode
 	now          func() time.Time
 
-	mu    sync.RWMutex
-	cache map[EndpointTarget]EndpointInfo
+	mu                 sync.RWMutex
+	cache              map[EndpointTarget]EndpointInfo
+	routeCacheDisabled atomic.Bool
 }
 
 func NewFastSandboxProvider(endpoint string, waitTimeout time.Duration, accessMode string) (*FastSandboxProvider, error) {
@@ -223,6 +225,13 @@ func (p *FastSandboxProvider) sweepExpired(now time.Time) {
 
 func (*FastSandboxProvider) RequiresAuthenticatedRouteScope() {}
 
+// DisableRouteCache selects per-request resolution for an experimental profile.
+// Configure it before serving requests; existing in-flight routes are unchanged.
+// It changes neither route validation nor workload retry behavior.
+func (p *FastSandboxProvider) DisableRouteCache() {
+	p.routeCacheDisabled.Store(true)
+}
+
 func (p *FastSandboxProvider) ResolveEndpoint(ctx context.Context, target EndpointTarget) (*EndpointInfo, error) {
 	if target.Namespace == "" || target.SandboxID == "" {
 		return nil, errors.New("Fast Sandbox endpoint target requires namespace and sandbox ID")
@@ -233,8 +242,10 @@ func (p *FastSandboxProvider) ResolveEndpoint(ctx context.Context, target Endpoi
 	if target.Port == EgressPort {
 		return nil, fmt.Errorf("%w: use the lifecycle networkpolicy API instead of port %d", ErrTargetUnsupported, EgressPort)
 	}
-	if cached, ok := p.cached(target); ok {
-		return &cached, nil
+	if !p.routeCacheDisabled.Load() {
+		if cached, ok := p.cached(target); ok {
+			return &cached, nil
+		}
 	}
 
 	request := &fastpathv2.ResolveEndpointRequest{
@@ -256,9 +267,11 @@ func (p *FastSandboxProvider) ResolveEndpoint(ctx context.Context, target Endpoi
 	if err != nil {
 		return nil, err
 	}
-	p.mu.Lock()
-	p.cache[target] = *info
-	p.mu.Unlock()
+	if !p.routeCacheDisabled.Load() {
+		p.mu.Lock()
+		p.cache[target] = *info
+		p.mu.Unlock()
+	}
 	return info, nil
 }
 

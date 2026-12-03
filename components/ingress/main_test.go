@@ -100,3 +100,14 @@ func TestIngressHandlerServesStatusPaths(t *testing.T) {
 		t.Errorf("/status.ok%%2Fnetwork-readiness handled as %q; want it proxied", got)
 	}
 }
+
+func TestValidateRouteCachePolicy(t *testing.T) {
+	for _, tc := range []struct{ disabled, fastPath, wake, valid bool }{
+		{valid: true}, {wake: true, valid: true}, {disabled: true, fastPath: true, valid: true},
+		{disabled: true}, {disabled: true, fastPath: true, wake: true},
+	} {
+		if err := validateRouteCachePolicy(tc.disabled, tc.fastPath, tc.wake); (err == nil) != tc.valid {
+			t.Fatal("unexpected cache policy validation")
+		}
+	}
+}

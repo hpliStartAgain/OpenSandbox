@@ -84,3 +84,12 @@ WebSocket upgrades carry the header on the handshake request; long-lived connect
 ## Fast Sandbox routes
 
 The `FastSandboxProvider` resolves endpoints through FastPath v2 and forwards traffic to Fastlet pods. It can run standalone or share one ingress process with the legacy Kubernetes providers. Header and URI `f1.` route scopes use the same signing key ring as the server. The single-value `--fast-sandbox-namespace` option additionally enables unsigned `<fsb-sandbox-id>-<port>.<gateway-domain>` Host routes in header mode and restricts all Fast Sandbox routes, including signed scopes, to that namespace. Unsigned routes require external access control; they do not authenticate clients. See [Fast Sandbox: Networking](/architecture/fast-sandbox/networking).
+
+
+### Experimental per-request FastPath resolution
+
+For an experimental profile that explicitly pauses and resumes sandboxes across Fastlets, set `--fastpath-route-cache-disabled=true` and keep `--wake-enabled=false`. The default is `false`: existing ingress deployments continue to reuse successful routes until their credentials approach expiry.
+
+With the option enabled, each Fast Sandbox endpoint resolution calls the existing FastPath resolver instead of reading or retaining a successful local route. This avoids reusing an ingress-cached route to the previous Fastlet when a migration has already completed and the resolver can see the new assignment. Route-scope verification, namespace and port restrictions, the configured access mode, upstream credential validation, request paths and application credentials are unchanged. A resolver failure fails that request; ingress does not fall back to an earlier route or replay the workload. The option rejects wake-on-access because that separate feature can replay a parked request.
+
+This increases control-plane work: each Fast Sandbox HTTP request or WebSocket handshake needs a resolution RPC, including requests that previously hit the local cache. There is no request coalescing or added retry. The existing `--fastpath-wait-timeout-millis` still bounds each resolution. Existing streams retain their selected upstream; the option does not migrate or replay an in-flight stream, and it cannot remove a race where a sandbox moves after resolution. Legacy Kubernetes providers are unaffected. Use this profile only after measuring FastPath capacity and end-to-end latency; removing the option restores the default cache policy.

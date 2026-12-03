@@ -92,6 +92,9 @@ var (
 
 	// FastPathWaitTimeoutMillis bounds one FastPath ResolveEndpoint RPC per ingress request.
 	FastPathWaitTimeoutMillis int
+
+	// FastPathRouteCacheDisabled resolves each Fast Sandbox request through FastPath.
+	FastPathRouteCacheDisabled bool
 )
 
 // Network-readiness shadow assessment: connectivity observations are aggregated

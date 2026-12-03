@@ -59,3 +59,27 @@ func TestFastSandboxNamespaceFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestFastPathRouteCacheDisabledFlag(t *testing.T) {
+	originalFlags, originalArgs, originalValue := flag.CommandLine, os.Args, FastPathRouteCacheDisabled
+	t.Cleanup(func() {
+		flag.CommandLine, os.Args, FastPathRouteCacheDisabled = originalFlags, originalArgs, originalValue
+	})
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{want: false}, {args: []string{"--fastpath-route-cache-disabled=true"}, want: true},
+	} {
+		flag.CommandLine = flag.NewFlagSet("ingress", flag.ContinueOnError)
+		flag.CommandLine.SetOutput(io.Discard)
+		os.Args = []string{"ingress"}
+		InitFlags()
+		if err := flag.CommandLine.Parse(tc.args); err != nil {
+			t.Fatal(err)
+		}
+		if FastPathRouteCacheDisabled != tc.want {
+			t.Fatal("unexpected cache policy")
+		}
+	}
+}

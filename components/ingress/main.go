@@ -56,6 +56,19 @@ func validateFastPathRouting(endpoint, namespace, mode, keys string) error {
 	return nil
 }
 
+func validateRouteCachePolicy(disabled, fastPathEnabled, wakeEnabled bool) error {
+	if !disabled {
+		return nil
+	}
+	if !fastPathEnabled {
+		return errors.New("--fastpath-route-cache-disabled requires --fastpath-endpoint")
+	}
+	if wakeEnabled {
+		return errors.New("--fastpath-route-cache-disabled requires --wake-enabled=false to avoid workload replay")
+	}
+	return nil
+}
+
 func main() {
 	version.EchoVersion("OpenSandbox Ingress")
 
@@ -95,6 +108,10 @@ func main() {
 		log.Panic(err)
 	}
 
+	if err := validateRouteCachePolicy(flag.FastPathRouteCacheDisabled, fastPathEnabled, flag.WakeEnabled); err != nil {
+		log.Panic(err)
+	}
+
 	// Parsing Kubernetes config registers global flags and must only happen once.
 	var kubeConfig *rest.Config
 	if providerType != sandbox.ProviderTypeFastSandbox || flag.WakeEnabled {
@@ -129,6 +146,10 @@ func main() {
 	}
 	if err != nil {
 		log.Panicf("Failed to create sandbox provider: %v", err)
+	}
+
+	if fsbProvider != nil && flag.FastPathRouteCacheDisabled {
+		fsbProvider.DisableRouteCache()
 	}
 
 	// Start provider (includes cache sync)

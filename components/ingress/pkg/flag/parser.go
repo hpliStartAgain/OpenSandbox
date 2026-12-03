@@ -76,6 +76,8 @@ func InitFlags() {
 	flag.StringVar(&FastPathAccessMode, "fastpath-access-mode", "direct-fastlet-proxy", "FastPath Fast Sandbox data-plane mode: central-proxy or direct-fastlet-proxy")
 	flag.IntVar(&FastPathWaitTimeoutMillis, "fastpath-wait-timeout-millis", 2000, "FastPath ResolveEndpoint RPC timeout for one ingress request")
 
+	flag.BoolVar(&FastPathRouteCacheDisabled, "fastpath-route-cache-disabled", false, "Experimental: resolve every Fast Sandbox request through FastPath; requires wake-on-access disabled")
+
 	// Network-readiness shadow assessment.
 	flag.DurationVar(&NetworkReadinessShadowWindow, "network-readiness-shadow-window", time.Minute, "Shadow connectivity assessment window")
 	flag.IntVar(&NetworkReadinessShadowMaxTargets, "network-readiness-shadow-max-targets", 1024, "Maximum distinct upstream targets retained per shadow window")
