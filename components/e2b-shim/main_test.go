@@ -114,6 +114,8 @@ func TestRunFlagErrors(t *testing.T) {
 	env := serveEnv("127.0.0.1:0")
 	for _, args := range [][]string{
 		{"adapter", "--bogus"},
+		{"adapter", "--native-prototype"},
+		{"router", "--native-prototype"},
 		{"adapter", "extra-arg"},
 		{"serve"},
 		{"serve", "--router-listen", ""},

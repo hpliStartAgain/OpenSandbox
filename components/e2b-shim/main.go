@@ -59,6 +59,9 @@ Flags for adapter, router and serve:
   --listen string   control/role listen address; overrides environment/file
   --router-listen string  data listen address (required for serve only)
 
+Experimental serve flag:
+  --native-prototype  enable pause against the separate native lifecycle prototype
+
 See components/e2b-shim/README.md for configuration.
 `
 
@@ -97,7 +100,9 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 	configPath := fs.String("config", "", "JSON configuration file")
 	listen := fs.String("listen", "", "listen address")
 	var routerListen string
+	var nativePrototype bool
 	if role == "serve" {
+		fs.BoolVar(&nativePrototype, "native-prototype", false, "enable the separate native lifecycle prototype")
 		fs.StringVar(&routerListen, "router-listen", "", "data listen address")
 	}
 	fs.Usage = func() {}
@@ -172,11 +177,12 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 			admission = routerHandler
 		}
 		adapterHandler, err := adapter.New(adapter.Options{
-			Config:      cfg,
-			Native:      nativeClient,
-			Initializer: envdinit.New(nil),
-			Admission:   admission,
-			Logger:      logger,
+			NativePrototype: nativePrototype,
+			Config:          cfg,
+			Native:          nativeClient,
+			Initializer:     envdinit.New(nil),
+			Admission:       admission,
+			Logger:          logger,
 		})
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "e2b-shim %s: invalid adapter configuration:\n%v\n", role, err)

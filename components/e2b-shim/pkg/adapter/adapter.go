@@ -59,6 +59,8 @@ const (
 
 // Options configures a Gate 1a E2B control-plane Handler.
 type Options struct {
+	// NativePrototype enables the separately deployed authenticated REST lifecycle prototype.
+	NativePrototype                                         bool
 	Config                                                  *config.Config
 	Native                                                  native.Lifecycle
 	Initializer                                             EnvdInitializer
@@ -72,6 +74,7 @@ type Options struct {
 // Handler serves E2B control-plane routes beneath the compatibility prefix.
 // It must be constructed with New; its zero value cannot serve requests.
 type Handler struct {
+	nativePrototype                                         bool
 	prefix, adapterID, domain, hmacKeyVersion               string
 	apiKeyHash                                              [32]byte
 	catalog                                                 *rules.TemplateCatalog
@@ -108,6 +111,11 @@ var envdVersionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.
 func New(opts Options) (*Handler, error) {
 	if opts.Config == nil || opts.Native == nil || opts.Initializer == nil || opts.Admission == nil {
 		return nil, errors.New("adapter: config, native, initializer, and admission are required")
+	}
+	if opts.NativePrototype {
+		if _, ok := opts.Admission.(DrainingAdmission); !ok {
+			return nil, errors.New("adapter: native prototype requires co-located admission drain")
+		}
 	}
 	cfg := opts.Config
 	for _, template := range cfg.Templates {
@@ -151,7 +159,8 @@ func New(opts Options) (*Handler, error) {
 		clk = time.Now
 	}
 	h := &Handler{
-		prefix: prefix, adapterID: cfg.AdapterID, domain: cfg.Domain, hmacKeyVersion: cfg.HMACKeyVersion,
+		nativePrototype: opts.NativePrototype,
+		prefix:          prefix, adapterID: cfg.AdapterID, domain: cfg.Domain, hmacKeyVersion: cfg.HMACKeyVersion,
 		apiKeyHash: sha256.Sum256([]byte(rawAPIKey)),
 		catalog:    catalog, tokenDeriver: deriver, native: opts.Native,
 		initializer: opts.Initializer, admission: opts.Admission, logger: logger,
@@ -212,7 +221,11 @@ func (h *Handler) registerRoutes() {
 	h.mux.HandleFunc("GET "+v1Sandbox, h.wrapAuth(opGetInfo, http.MethodGet, "DELETE, GET", h.handleUnsupported(opGetInfo)))
 	h.mux.HandleFunc(v1Sandbox, h.handleMethodNotAllowed("DELETE, GET"))
 
-	h.mux.HandleFunc("POST "+v1Pause, h.wrapAuth(opPause, http.MethodPost, "", h.handleUnsupported(opPause)))
+	pauseHandler := h.handleUnsupported(opPause)
+	if h.nativePrototype {
+		pauseHandler = h.handlePause
+	}
+	h.mux.HandleFunc("POST "+v1Pause, h.wrapAuth(opPause, http.MethodPost, "", pauseHandler))
 	h.mux.HandleFunc(v1Pause, h.handleMethodNotAllowed("POST"))
 
 	h.mux.HandleFunc("POST "+v1Timeout, h.wrapAuth(opSetTimeout, http.MethodPost, "", h.handleUnsupported(opSetTimeout)))

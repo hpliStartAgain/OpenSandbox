@@ -172,3 +172,21 @@ Only `serve` sets `RequireOpen`: a valid token/native Running observation alone 
 - `/healthz` is liveness only.
 - `timeout_max_seconds` is not checked against the native server.
 - Template mappings are not checked against native templates.
+
+## Independent native lifecycle prototype
+
+The experimental `serve --native-prototype` profile is reserved for the independently deployed OSEP-0027 native lifecycle prototype. It uses the existing native API key and tenant scope over authenticated REST. It requires the co-located router's real admission drain; separate `adapter`/`router` processes cannot enable it. The default profile keeps manual pause unsupported. An older native server cannot establish the prototype proof and fails closed without falling back to an unfenced pause.
+
+Manual pause accepts only a JSON object with `memory` omitted or `true`. It drains E2B transport streams before submitting one fenced native pause, then waits for the same sandbox ID/UID, exact committed generation, and opaque full-state checkpoint/release evidence. An already paused instance returns `409` only after the same complete checkpoint is reconciled across the drain. Other conflicts or uncertain outcomes return `503` with `Should-Retry: false`. There is no mutation replay, reinitialization, reset, recreation, or automatic admission reopening. Paused lifetime retains the existing native expiry.
+
+This is a separate prototype configuration, not compatibility with the original native server or a Gate 1b acceptance claim. The exact prototype wire and the frozen implementation/verification identities must be pinned together by the deployment operator. With the prototype native server at a separate management URL configured as `native_api_url`, run:
+
+```bash
+./e2b-shim serve --config ./prototype.json --router-listen 127.0.0.1:8081 --native-prototype
+```
+
+The native server must independently enable `kubernetes.e2b_lifecycle_prototype_enabled`; the shim flag cannot enable or upgrade it. The REST client calls `GET /internal/e2b/sandboxes/{id}/pause-state` and exactly one conditional `POST /internal/e2b/sandboxes/{id}/pause` relative to the existing `/v1` API URL. The request fence is namespace/UID/generation, not a new credential. The protocol marker is `e2b-lifecycle-v1`. No Kubernetes or FastPath credentials are given to the shim.
+
+A missing/disabled proof route returns `503` for an otherwise present owned instance; it never falls back to ordinary unfenced REST pause. Proof-route `404` is only projected as sandbox not found after the ordinary scoped lookup independently confirms absence or termination. Initial transition/failure states return `503`; after an exact successful pause receipt, temporary `Pending`/`Running`/`Pausing` at that committed generation may converge through bounded read-only polling. Native `409`, `412`, lost responses and malformed receipts cannot become the SDK's already-paused `409`.
+
+The prototype uses pre/post authoritative checks for expiry and deletion around existing native UID/generation CAS; it cannot atomically prevent every late submission. A `503` can follow an accepted native mutation. The shim never replays it or infers a success receipt after restart. Final observations describe a point in time and cannot fence subsequent native administrators. The co-located mode remains single replica and denies existing IDs after process restart. A later explicit connect feature must share a per-ID gate with pause/delete before reopening admission; connect is not enabled by this batch.
