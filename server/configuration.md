@@ -131,6 +131,8 @@ The server-proxied data path (`/sandboxes/{id}/proxy/{port}`) is deprecated: no 
 
 The fork-only `e2b_lifecycle_prototype_enabled` boolean defaults to `false`. When enabled on an independent authenticated server deployment, it adds private authoritative pause observations and conditional submission receipts. It does not change existing lifecycle endpoints or grant new Kubernetes authority. See [the experimental helper guide](../docs/guides/e2b-native-prototype.md) for its wire contract and concurrency limits.
 
+The fork-only `e2b_expiration_prototype_enabled` boolean defaults to `false`. Enable it alongside `e2b_lifecycle_prototype_enabled` on a deployment approved to change sandbox deadlines. A pause-only configuration keeps the expiration and resume helpers disabled after an upgrade. The [experimental expiration guide](../docs/guides/e2b-native-prototype-v2.md) describes the supported states and receipts.
+
 Missing table → defaults from `KubernetesRuntimeConfig`.
 
 | Key | Type | Default | Description |

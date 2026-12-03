@@ -103,6 +103,7 @@ from opensandbox_server.api.lifecycle import router, sandbox_service, snapshot_s
 from opensandbox_server.api.e2b_lifecycle_prototype import (  # noqa: E402
     router as e2b_prototype_router, PrototypeNoStoreMiddleware,
 )
+from opensandbox_server.api.e2b_lifecycle_prototype_v2 import router as e2b_prototype_v2_router  # noqa: E402
 from opensandbox_server.api.proxy import router as proxy_router  # noqa: E402
 from opensandbox_server.api.network_policy import router as policy_router  # noqa: E402
 from opensandbox_server.api.credential_vault import router as credential_vault_router  # noqa: E402
@@ -286,6 +287,7 @@ app.include_router(policy_router)
 app.include_router(credential_vault_router)
 app.include_router(router, prefix="/v1")
 app.include_router(e2b_prototype_router, prefix="/v1")
+app.include_router(e2b_prototype_v2_router, prefix="/v1")
 app.include_router(diagnostics_router, prefix="/v1")
 app.include_router(pool_router, prefix="/v1")
 app.include_router(templates_router, prefix="/v1")

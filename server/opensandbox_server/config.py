@@ -810,6 +810,10 @@ class KubernetesRuntimeConfig(BaseModel):
         default=False,
         description="Enable fork-only authenticated E2B lifecycle observations and conditional pause receipts.",
     )
+    e2b_expiration_prototype_enabled: bool = Field(
+        default=False,
+        description="Enable fork-only conditional expiration helpers alongside the E2B lifecycle prototype.",
+    )
     fastpath_endpoint: str = Field(
         default="fast-sandbox-fastpath.opensandbox.svc:9090",
         description="fast-sandbox Fast-Path Server gRPC endpoint.",
