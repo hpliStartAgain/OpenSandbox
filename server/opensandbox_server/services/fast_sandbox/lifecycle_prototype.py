@@ -42,6 +42,40 @@ LABEL_VALUE = re.compile(r"[A-Za-z0-9](?:[-_.A-Za-z0-9]{0,61}[A-Za-z0-9])?\Z")
 SANDBOX_ID = re.compile(r"fsb-[a-z0-9](?:[-a-z0-9]{0,57}[a-z0-9])?\Z")
 
 
+def canonical_checkpoint_digest(value: object) -> str | None:
+    """CheckpointStatus.artifactDigest is the SHA-256 of the manifest document."""
+    if not isinstance(value, str):
+        return None
+    hex_digest = value.removeprefix("sha256:")
+    if re.fullmatch(r"[0-9a-f]{64}", hex_digest) is None:
+        return None
+    return "sha256:" + hex_digest
+
+
+def checkpoint_identity(cr: dict) -> str | None:
+    checkpoint = (cr.get("status") or {}).get("runtime", {}).get("checkpoint")
+    if not isinstance(checkpoint, dict):
+        return None
+    checkpoint_id = checkpoint.get("checkpointID")
+    manifest_ref = checkpoint.get("manifestRef")
+    digest = canonical_checkpoint_digest(checkpoint.get("artifactDigest"))
+    if not (
+        isinstance(checkpoint_id, str)
+        and checkpoint_id
+        and isinstance(manifest_ref, str)
+        and manifest_ref
+        and digest
+    ):
+        return None
+    meta = cr["metadata"]
+    raw = json.dumps(
+        [PROTOCOL, meta["namespace"], meta["uid"], checkpoint_id, manifest_ref, digest],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    ).encode()
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
 def failure(status: int, code: str) -> HTTPException:
     # Never expose raw native exceptions, status messages or artifact fields.
     return HTTPException(
@@ -99,9 +133,6 @@ class LifecyclePrototype:
         meta, spec, status = cr["metadata"], cr["spec"], cr.get("status") or {}
         runtime = status.get("runtime") or {}
         generation = meta["generation"]
-        checkpoint = runtime.get("checkpoint") or {}
-        fields = [checkpoint.get(k) for k in ("checkpointID", "manifestRef", "artifactDigest")]
-        digest = checkpoint.get("artifactDigest")
         placement = status.get("placement") or {}
         suspended = any(
             c.get("type") == "Suspended"
@@ -109,7 +140,7 @@ class LifecyclePrototype:
             and c.get("observedGeneration") == generation
             for c in status.get("conditions") or []
         )
-        released = (
+        release_observed = (
             spec.get("state") == "Paused"
             and runtime.get("state") == "Paused"
             and not meta.get("deletionTimestamp")
@@ -119,19 +150,8 @@ class LifecyclePrototype:
             # ClearAssignment retains the placement attempt as a fence. Only
             # runtime bindings/recovery must be gone; do not infer task epochs.
             and not any(placement.get(k) for k in ("fastletName", "fastletPodUID", "recovery"))
-            and all(isinstance(v, str) and v for v in fields)
-            and isinstance(digest, str)
-            and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is not None
         )
-        identity = None
-        if released:
-            # Opaque fingerprint, NOT a credential or the native task ID recipe.
-            raw = json.dumps(
-                [PROTOCOL, meta["namespace"], meta["uid"], *fields],
-                ensure_ascii=True,
-                separators=(",", ":"),
-            ).encode()
-            identity = "sha256:" + hashlib.sha256(raw).hexdigest()
+        identity = checkpoint_identity(cr) if release_observed else None
         sandbox = sandbox_from_cr(cr)
         if sandbox.expires_at is not None and sandbox.expires_at.tzinfo is None:
             raise ValueError("expiration must be timezone-aware")
@@ -156,7 +176,7 @@ class LifecyclePrototype:
             if spec.get("state") in ("Running", "Paused")
             else "Unknown",
             "deleting": bool(meta.get("deletionTimestamp")),
-            "released": bool(released),
+            "released": identity is not None,
             "checkpointIdentity": identity,
             "ownership": ownership,
         }

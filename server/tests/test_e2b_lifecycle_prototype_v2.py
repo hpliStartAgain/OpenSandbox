@@ -170,6 +170,40 @@ def test_running_extension_actual_readback_and_condition_lag(f2):
     assert "s3://" not in response.text and response.headers["cache-control"] == "no-store"
 
 
+def test_native_checkpoint_digest_matches_existing_opaque_identity(f2):
+    f = f2
+    payload = body(f, "Paused")
+    # This is the original v1 fingerprint for this fixture's prefixed digest.
+    assert (
+        payload["checkpointIdentity"]
+        == "sha256:d1f957b4c3cfa580cbf17a22e2024463a134b40de0f89ad6ed0e67bc2478190a"
+    )
+    checkpoint = f.cr["status"]["runtime"]["checkpoint"]
+    checkpoint["artifactDigest"] = "a" * 64
+    observed = f.client().get(v1.BASE + "/pause-state", headers=v1.HEADERS).json()
+    assert (
+        observed["released"] is True
+        and observed["checkpointIdentity"] == payload["checkpointIdentity"]
+    )
+    result = update(f, payload)
+    assert result.status_code == 200
+    assert result.json()["checkpointIdentity"] == payload["checkpointIdentity"]
+    assert len(f.backend.updates) == 1 and not f.backend.resumes
+
+
+@pytest.mark.parametrize(
+    "digest", ["A" * 64, "0" * 63, "0" * 65, "sha512:" + "a" * 64, "a" * 64 + "\n", None, 123]
+)
+def test_invalid_native_checkpoint_digest_is_unavailable(f2, digest):
+    f = f2
+    payload = body(f, "Paused")
+    f.cr["status"]["runtime"]["checkpoint"]["artifactDigest"] = digest
+    observed = f.client().get(v1.BASE + "/pause-state", headers=v1.HEADERS).json()
+    assert observed["released"] is False and observed["checkpointIdentity"] is None
+    assert update(f, payload).status_code == 412
+    assert not f.backend.updates and not f.backend.resumes
+
+
 def test_paused_fixed_attempt_deadline_preserves_actual_checkpoint(f2):
     f = f2
     payload = body(f, "Paused")

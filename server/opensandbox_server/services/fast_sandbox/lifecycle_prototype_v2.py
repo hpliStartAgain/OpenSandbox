@@ -18,8 +18,6 @@
 """Conditional expiration; no claimed restoration without native source evidence."""
 
 from datetime import datetime, timezone
-import hashlib
-import json
 import re
 from typing import Literal, Optional
 
@@ -28,7 +26,7 @@ from pydantic import Field, model_validator
 from opensandbox_server.services.fast_sandbox.lifecycle_prototype import (
     LifecyclePrototype,
     PausePrecondition,
-    PROTOCOL,
+    checkpoint_identity,
     failure,
 )
 
@@ -69,24 +67,6 @@ class ResumePrecondition(PausePrecondition):
     def validate_fields(self):
         timestamp(self.expiresAt)
         return self
-
-
-def checkpoint_identity(cr: dict) -> Optional[str]:
-    """Fingerprint actual native tuple; never derive a native task ID or echo input."""
-    meta = cr["metadata"]
-    checkpoint = (cr.get("status") or {}).get("runtime", {}).get("checkpoint") or {}
-    fields = [checkpoint.get(k) for k in ("checkpointID", "manifestRef", "artifactDigest")]
-    if not all(isinstance(v, str) and v for v in fields):
-        return None
-    digest = checkpoint.get("artifactDigest")
-    if not isinstance(digest, str) or re.fullmatch(CHECKPOINT, digest) is None:
-        return None
-    raw = json.dumps(
-        [PROTOCOL, meta["namespace"], meta["uid"], *fields],
-        ensure_ascii=True,
-        separators=(",", ":"),
-    ).encode()
-    return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
 def release_fence(cr: dict, generations: tuple[int, ...]) -> bool:
