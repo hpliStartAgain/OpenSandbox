@@ -1,0 +1,230 @@
+{
+  "date_utc": "2026-12-03",
+  "scope": "Private single-node Linux/amd64 KVM. Split-process observations and a separately versioned single-replica comparison.",
+  "retries": {
+    "sdk": 0,
+    "sdk_connection": 0
+  },
+  "hot_committed": {
+    "status": "PASS",
+    "create_s": 1.37,
+    "command": {
+      "step": "command",
+      "result": "PASS",
+      "stdout": "ubuntu\nsdk-hot",
+      "stderr": "",
+      "exit_code": 0
+    },
+    "file": {
+      "step": "file-write-read",
+      "result": "PASS",
+      "bytes": 47
+    },
+    "user": {
+      "step": "private-directory",
+      "result": "PASS",
+      "owner": "ubuntu",
+      "mode": "0700"
+    },
+    "native_cleanup": {
+      "step": "native-api-and-cr-cleanup",
+      "result": "PASS",
+      "native_http": 404,
+      "cr_absent": true,
+      "elapsed_s": 1.578
+    },
+    "vm_state_and_jail_cleanup": "PASS"
+  },
+  "cold": {
+    "status": "FAIL",
+    "shim_base": "4836651260884c2ee364fcdeffe8d8bd223dcffb",
+    "patch_sha256": "4f50c47683af79106acfa577c713350415f8015b061b3e236507b5538044b4f9",
+    "binary_sha256": "02ce3b9a7820096e7d67ae4706900fcbf8b10be8cb33c0a7bc2ed09ee5904867",
+    "elapsed_s": 30.165,
+    "SDK_error": "ServiceBusyException",
+    "cold_dart_blocks_checked_absent": 1409,
+    "native_and_runtime_cleanup": "PASS"
+  },
+  "binary_sha256": "1617dcd322e8c084d6c6473b579d2d253c15fc043aad62b77aef8d7bd4ed4d9c",
+  "gate_1a": "FAIL",
+  "first_suite_failure": {
+    "operation": "SDK delete with active command stream",
+    "marker_observed_s": 0.06,
+    "sdk_kill_returned": true,
+    "stream_still_open_after_s": 10
+  },
+  "authorization_statuses": [
+    401,
+    401,
+    401,
+    401,
+    401,
+    401
+  ],
+  "other_observations": {
+    "finite_lifetime_default_seconds": 300,
+    "positive_create_min_seconds": 60,
+    "repeated_kill_returned": false,
+    "adapter_only_restart": "PASS",
+    "native_observer_outage_status": 503,
+    "native_create_response_lost": {
+      "submissions": 1,
+      "native_status": 202,
+      "sdk_error": "ServiceBusyException",
+      "finite_ttl_release": "PASS"
+    },
+    "native_delete_response_lost": {
+      "submissions": 1,
+      "native_status": 204,
+      "sdk_error": "ServiceBusyException",
+      "api_404_cr_absent": "PASS"
+    },
+    "split_native_delete_active_stream": {
+      "result": "FAIL",
+      "stream_still_open_after_s": 10,
+      "source": "E10/field/independent-lifecycle-03.jsonl"
+    }
+  },
+  "not_run": [
+    "guest or backend bypass scenarios",
+    "public wildcard DNS and TLS deployment",
+    "SDK pause/connect continuity",
+    "hosted manual CI",
+    "signed direct-file URLs",
+    "file size limit boundary",
+    "single-replica concurrent capacity"
+  ],
+  "source_receipt_sha256": {
+    "E10/field/adapter-restart-02.jsonl": "3933d1065c6598b6080f6c689e1f3377afe521fed058b9043522bf21e4a084af",
+    "E10/field/independent-lifecycle-03.jsonl": "0714a9ac3e9c972c021ff01a91e90f84bcababe6e29951e0642d7ea20374204a",
+    "E10/field/native-reply-loss-01.jsonl": "279dbaeb74dae14f0ae487d127442cf2f01fa167806777497a8c9e2ddde60d20",
+    "E10/field/serve-commit-01.jsonl": "eeeb6ca377684aaeef97fc32fd6d81c7841153f4c1420e361cbf977b6cf1772b",
+    "E10/field/serve-expiry-01.jsonl": "34cc29ad660a8d476ecaa26def826ab28c5bc065460d2c43fc09212ab23485ba",
+    "E10/field/serve-log-audit-01.jsonl": "8ab766915135ffeacee2cefc888f7611d2b29400d90d32fe1de8b0508160def8",
+    "E10/field/t2-committed-01.jsonl": "8f603aa822ec8bf658122574c670f3356f797644e3d1bb55c8f2aa064a0c4b9b",
+    "E10/field/tls-sdk-01.jsonl": "1c06cbf04289b62fc7d3e65988bdfa176bde5d5767170ef16fbcaf8ac8203b17",
+    "E10/live/hot-01.json": "86da0c2e39ba12f7371ad4effcca8177dd11793e4c9d3d669d76795ddcf0f2cd",
+    "E10/live/hot-02-diagnostic.log": "38c60851a04b506b8426d9c7893641f2301e9a9f47aba8b4924ad26e0b594780",
+    "admission/commit.json": "fc5afe8d110bcec791f78966a8b663c87a196372d3aa2e521f0886ad2d820bbb",
+    "cold/post-sdk-fix-01.json": "f9a4d2ff9285465cab5fbf4be068175884208d04ec5a99015f20509ca5930134",
+    "cold/pre-sdk-fix-01.json": "59a21f010e282dfa937b0635e61228c96b79cc7f9f21fbe999693e0504dc0eaf",
+    "native-stack/original-image-inventory.json": "d802d2b86b6758cc3be88b7b9a768d83bc79f1e48bf7841a546e0b6ab2688747",
+    "native-stack/runtime-identities.json": "8b6d3cc2927e1fd79e59b1cab6e2076968feeede8ea368b09b98427861f3adb0",
+    "receipts/e9-built-template.json": "1b248309c3b7374f2205d21c2cfc9a8f696e0bb0b5eba76bd8a513655746223d",
+    "receipts/e9-hot-commit-91c7b25-01.jsonl": "234a4557d83a9b1f1d97cd64264d1c8c7de79c8b0e660521e1bab50d427bd655",
+    "receipts/e9-recipe-live-01.json": "76ee1fa47bfac56ac261a38a121219b6b5f08fe46872752d7866a3b466eed44a",
+    "receipts/e9-recipe-live-02.json": "b0b8cb5818625c13ecf24f3dbc70bbd0cf6cb7c1bbd42d8e64242a6674d4ecae",
+    "receipts/e9-sdk-cold-fix-01.jsonl": "e3a36f4b545e41f4bbd58de03a767d38ce0ea10485b3c4f50f0aff4785d06c35",
+    "receipts/first-milestone.json": "2b09a5c8a12cffec3fcbcc4f00da5e30fe9ef187f3a384ae0462ef091ea0042b",
+    "receipts/guest-source-oci.json": "6a1fa388c5f423dd28049bb96cd7137f7a031ce33356a62e9af2802d160a9beb",
+    "receipts/hotfix-commit.json": "358889f02487d850801ed4e10efe4a4768aae18c4ed1a2d267223bb1cf4ff23e",
+    "receipts/native-running-versions.txt": "0ccf18b72ad561165c6debe088935f8e353cb8fcb8d52267928ee1d3f11dfdca"
+  },
+  "version_evidence": {
+    "operator_supplied_run_tuple": {
+      "opensandbox_commit": "91c7b25c344f1cf4f8f346437a393eb81854746c",
+      "native_server_commit": "48b0ead2a0d2648ba22c877383e95a00c0b3648a",
+      "fast_sandbox_commit": "96e41031cb091d099ab6f15d4da5528835d065b0",
+      "envd_commit": "f32ee8a2a50052f32e3632ceb451111a98dd5104",
+      "envd_version": "0.8.0",
+      "envd_sha256": "101e86ad3841eb289c4332c58f8d756b6f3bd0e166a98554cb687b7290bf7347",
+      "template_digest": "fbe462d9d7f9e21b12459346c57bb498a136a82175a8a588a95d0e1c315c7d06",
+      "host_kernel": "6.8.0-147-generic",
+      "firecracker_version": "1.17.0"
+    },
+    "community_envd_source": "community reported revision; no embedded VCS revision in observed binary",
+    "gateway_fix": "445177cb73ea17a9182cb0f2870a11a3c5df2a30",
+    "chart_checkout": "4836651260884c2ee364fcdeffe8d8bd223dcffb",
+    "observed_sandbox_kernel": "6.18.36+",
+    "sources_for_binary_image_and_runtime_identity": [
+      "receipts/hotfix-commit.json",
+      "receipts/native-running-versions.txt",
+      "native-stack/runtime-identities.json",
+      "native-stack/original-image-inventory.json",
+      "receipts/e9-recipe-live-02.json"
+    ]
+  },
+  "sdk_wheel_sha256": "67f43430ae8ba323e3196a46a53a332dec08172ecd2c12d6dd4b64700dfc77df",
+  "configuration_by_sample": [
+    {
+      "receipts": [
+        "receipts/e9-hot-commit-91c7b25-01.jsonl",
+        "receipts/e9-sdk-cold-fix-01.jsonl",
+        "E10/field/t2-committed-01.jsonl",
+        "E10/field/adapter-restart-02.jsonl"
+      ],
+      "adapter_id": "osep0027-lab",
+      "revision": "e9-probe-p01",
+      "domain": "osep0027.invalid",
+      "default_timeout_seconds": 300,
+      "min_seconds": 60,
+      "max_seconds": 3600
+    },
+    {
+      "receipts": [
+        "E10/live/hot-01.json",
+        "E10/live/hot-02-diagnostic.log",
+        "E10/field/independent-lifecycle-03.jsonl",
+        "E10/field/native-reply-loss-01.jsonl",
+        "E10/field/tls-sdk-01.jsonl",
+        "E10/field/serve-commit-01.jsonl",
+        "E10/field/serve-expiry-01.jsonl",
+        "E10/field/serve-log-audit-01.jsonl"
+      ],
+      "adapter_id": "unique per run",
+      "revision": "e10",
+      "domain": "osep0027.invalid",
+      "default_timeout_seconds": 120,
+      "min_seconds": 60,
+      "max_seconds": 300
+    }
+  ],
+  "disabled_lifecycle_routes": {
+    "result": "PASS",
+    "http": 501,
+    "operations": [
+      "pause",
+      "connect",
+      "info",
+      "list",
+      "set-timeout"
+    ]
+  },
+  "verified_private_tls": {
+    "result_by_case": {
+      "tls-peer-verified": "PASS",
+      "root-v2": "PASS",
+      "reject-idempotency-header": "PASS",
+      "reject-unsupported-option": "PASS",
+      "tls-trailing-slash-sdk-create": "PASS",
+      "nonzero-command": "PASS",
+      "command-timeout": "PASS",
+      "binary-1MiB": "PASS",
+      "overwrite-text": "PASS",
+      "missing-file": "PASS",
+      "private-file-permission-denied": "FAIL",
+      "tls-sdk-kill": "PASS",
+      "native-cleanup": "PASS",
+      "operator-cleanup": "PASS"
+    },
+    "tls": "TLSv1.3",
+    "application_transport": "HTTP/1.1",
+    "verified_address": "loopback IPv4 IP SAN",
+    "source": "E10/field/tls-sdk-01.jsonl"
+  },
+  "single_replica": {
+    "commit": "a89203caee32cd42ad519f16e6b0d9482ba85627",
+    "binary_sha256": "1243a5eaacc843a1a079a748a172617a7f803606591f4fb90a9fbe4535824975",
+    "sdk_kill_active_stream": "PASS",
+    "native_delete_active_stream": "PASS",
+    "natural_expiry_active_stream": "PASS",
+    "full_process_restart_existing_sandbox": "FAIL",
+    "status_after_restart": 503,
+    "concurrent_capacity": "NOT_RUN",
+    "sources": [
+      "E10/field/serve-commit-01.jsonl",
+      "E10/field/serve-expiry-01.jsonl",
+      "E10/field/serve-log-audit-01.jsonl"
+    ]
+  }
+}

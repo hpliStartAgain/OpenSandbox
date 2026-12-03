@@ -229,6 +229,7 @@ export default withMermaid(defineConfig({
             { text: "In-Sandbox Privilege Reduction", link: "/guides/privilege-reduction" },
             { text: "Pause & Resume", link: "/guides/pause-resume" },
             { text: "OCI Templates", link: "/guides/oci-templates" },
+            { text: "Experimental E2B Compatibility", link: "/guides/e2b-compatibility" },
             {
               text: "Auto-Pause & Wake-on-Access",
               link: "/guides/auto-pause-wake",
