@@ -40,6 +40,9 @@ const (
 	OpDeleteSandbox         = "delete_sandbox"
 	OpGetEndpoint           = "get_endpoint"
 	OpPatchMetadata         = "patch_metadata"
+	OpPauseSandbox          = "pause_sandbox"
+	OpResumeSandbox         = "resume_sandbox"
+	OpRenewExpiration       = "renew_expiration"
 )
 
 var (
