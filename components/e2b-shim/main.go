@@ -28,6 +28,7 @@ import (
 	"syscall"
 
 	"github.com/alibaba/opensandbox/e2b-shim/pkg/adapter"
+	"github.com/alibaba/opensandbox/e2b-shim/pkg/admissionipc"
 	"github.com/alibaba/opensandbox/e2b-shim/pkg/config"
 	"github.com/alibaba/opensandbox/e2b-shim/pkg/envdinit"
 	"github.com/alibaba/opensandbox/e2b-shim/pkg/native"
@@ -58,6 +59,7 @@ Flags for adapter, router and serve:
   --config string   JSON configuration file (optional)
   --listen string   control/role listen address; overrides environment/file
   --router-listen string  data listen address (required for serve only)
+  --admission-dir string  private instance directory (opt-in split adapter/router)
 
 See components/e2b-shim/README.md for configuration.
 `
@@ -96,6 +98,10 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "JSON configuration file")
 	listen := fs.String("listen", "", "listen address")
+	var admissionDir string
+	if role == "adapter" || role == "router" {
+		fs.StringVar(&admissionDir, "admission-dir", "", "private split instance directory")
+	}
 	var routerListen string
 	if role == "serve" {
 		fs.StringVar(&routerListen, "router-listen", "", "data listen address")
@@ -129,6 +135,16 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 			src.Listen = listen
 		}
 	})
+	emptyIPC := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "admission-dir" && admissionDir == "" {
+			emptyIPC = true
+		}
+	})
+	if emptyIPC {
+		_, _ = fmt.Fprintln(stderr, "e2b-shim: --admission-dir must not be empty")
+		return exitUsage
+	}
 	if configSet && src.Path == "" {
 		_, _ = fmt.Fprintf(stderr, "e2b-shim %s: --config must not be empty\n", role)
 		return exitUsage
@@ -158,18 +174,37 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 		return exitError
 	}
 	var routerHandler *router.Handler
+	var ipcServer *admissionipc.Server
+	var ipcClient *admissionipc.Client
+	if admissionDir != "" && role == "adapter" {
+		ipcClient, err = admissionipc.NewClient(ctx, admissionDir, admissionipc.Scope(cfg))
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "e2b-shim adapter: admission IPC unavailable")
+			return exitError
+		}
+	}
 	if role == "router" || role == "serve" {
-		routerHandler, err = router.New(router.Options{Config: cfg, Native: nativeClient, Logger: logger, RequireOpen: role == "serve"})
+		routerHandler, err = router.New(router.Options{Config: cfg, Native: nativeClient, Logger: logger, RequireOpen: role == "serve" || admissionDir != ""})
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "e2b-shim %s: invalid router configuration:\n%v\n", role, err)
 			return exitError
 		}
 		handler = routerHandler
+		if admissionDir != "" {
+			ipcServer, err = admissionipc.Listen(admissionDir, admissionipc.Scope(cfg), routerHandler)
+			if err != nil {
+				_, _ = fmt.Fprintln(stderr, "e2b-shim router: admission IPC unavailable")
+				return exitError
+			}
+			defer ipcServer.Close()
+		}
 	}
 	if role == "adapter" || role == "serve" {
 		var admission adapter.AdmissionController = adapter.NewMemoryAdmissionController()
 		if role == "serve" {
 			admission = routerHandler
+		} else if ipcClient != nil {
+			admission = ipcClient
 		}
 		adapterHandler, err := adapter.New(adapter.Options{
 			Config:      cfg,
@@ -208,6 +243,9 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 		logger.Info("listening", "role", "adapter", "addr", ln.Addr().String(), "health_path", config.HealthPath)
 		logger.Info("listening", "role", "router", "addr", dataLn.Addr().String(), "health_path", config.HealthPath)
 		err = service.ServeCoLocated(ctx, ln, dataLn, handler, routerHandler, service.ShutdownTimeout)
+	} else if ipcServer != nil {
+		logger.Info("listening", "role", role, "addr", ln.Addr().String(), "health_path", config.HealthPath)
+		err = serveSplitRouter(ctx, ln, routerHandler, ipcServer)
 	} else {
 		logger.Info("listening", "role", role, "addr", ln.Addr().String(), "health_path", config.HealthPath)
 		serveHTTP := service.Serve
@@ -225,4 +263,27 @@ func serve(ctx context.Context, role string, args []string, stdout, stderr io.Wr
 	}
 	logger.Info("stopped", "role", role)
 	return exitOK
+}
+
+// A failed private control listener makes the data owner unavailable too.
+func serveSplitRouter(ctx context.Context, ln net.Listener, h *router.Handler, ipc *admissionipc.Server) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan error, 2)
+	go func() { results <- service.ServeRouter(ctx, ln, h, service.ShutdownTimeout) }()
+	go func() { results <- ipc.Serve(ctx) }()
+	var first error
+	count := 0
+	select {
+	case first = <-results:
+		count++
+	case <-ctx.Done():
+	}
+	cancel()
+	err := errors.Join(first, h.Shutdown(context.Background()))
+	for count < 2 {
+		err = errors.Join(err, <-results)
+		count++
+	}
+	return err
 }
