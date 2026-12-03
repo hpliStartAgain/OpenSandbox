@@ -18,11 +18,14 @@ import json
 import os
 from pathlib import Path
 import platform
+import pwd
 import re
 import secrets
+import shutil
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import tempfile
 from threading import Event, Thread
@@ -310,6 +313,23 @@ class Native:
         require(code in {200, 404}, "native observation failed")
         return code == 404 and not self.cr_uid(ident)
 
+    def existence(self, ident, uid):
+        code, item = self.call("GET", "/sandboxes/" + identifier(ident))
+        cr = self.cr_observation(ident)
+        if cr:
+            require(cr["metadata"]["uid"] == uid, "native CR identity changed")
+        state = "UNKNOWN"
+        if code == 404 and cr is None:
+            state = "ABSENT"
+        elif code == 200:
+            require(item["id"] == ident, "native identity changed")
+            self.own(item)
+            if item["status"]["state"] == "Terminated" and cr and cr["status"]["runtime"]["state"] == "Stopped":
+                state = "TERMINATED"
+            elif item["status"]["state"] == "Running" and cr:
+                state = "PRESENT"
+        return {"native_http": code, "native_state": state}
+
     def wait_absent(self, ident, seconds):
         started = time.monotonic()
         while True:
@@ -328,10 +348,52 @@ class Native:
         require(code in {204, 404}, "native delete failed")
 
 
+def process_identity(spec):
+    """An operator assertion of an existing dedicated identity, never a UID allocator."""
+    identity = spec.get("process_identity", {})
+    require(set(identity) == {"uid", "gid", "trust"} and identity["trust"] == "dedicated", "dedicated identity required")
+    uid, gid = identity["uid"], identity["gid"]
+    minimum = 501 if platform.system() == "Darwin" else 1000
+    require(type(uid) is int and minimum <= uid < 2**31 and uid != 65534 and
+            type(gid) is int and 0 < gid < 2**31, "ordinary non-root identity required")
+    require(pwd.getpwuid(uid).pw_gid == gid, "identity primary group mismatch")
+    require(os.geteuid() in {0, uid} and (os.geteuid() == 0 or os.getegid() == gid), "cannot assume process identity")
+    if os.geteuid() != 0:
+        require(set(os.getgroups()) <= {gid}, "unprivileged launcher has supplementary groups")
+    return uid, gid
+
+
+def private_directory(path, uid):
+    """Match the shim's ancestor rules; do not chmod, resolve or repair unsafe input."""
+    require(path.is_absolute() and str(path) == os.path.normpath(str(path)), "canonical process directory")
+    for current in (path, *path.parents):
+        st = current.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid in {0, uid}, "unsafe process directory owner/type")
+        require(not st.st_mode & 0o022 or st.st_uid == 0 and st.st_mode & stat.S_ISVTX, "unsafe writable ancestor")
+        if current == path:
+            require(st.st_uid == uid and stat.S_IMODE(st.st_mode) == 0o700, "private directory must be owned 0700")
+
+
 class Pair:
     def __init__(self, spec, run, temp):
         self.processes, self.urls = {}, {}
         self.spec, self.run = spec, run
+        require(type(spec.get("admission_ipc", False)) is bool and
+                spec.get("process_mode", "separate") in {"separate", "serve"} and
+                not (spec.get("admission_ipc") and spec.get("process_mode") == "serve"), "IPC topology")
+        self.uid, self.gid = process_identity(spec)
+        require(temp.lstat().st_uid in {os.geteuid(), self.uid} and
+                stat.S_IMODE(temp.lstat().st_mode) == 0o700 and not any(temp.iterdir()), "fresh private process directory")
+        if os.geteuid() == 0:
+            os.chown(temp, self.uid, self.gid)
+        private_directory(temp, self.uid)
+        self.admission_dir = temp / "ipc"
+        if spec.get("admission_ipc"):
+            require(len(os.fsencode(self.admission_dir / "admission.sock")) < 104, "short IPC socket path required")
+        self.binary = temp / "shim"
+        shutil.copyfile(spec["shim_binary"], self.binary)
+        require(digest(self.binary) == spec["shim_sha256"], "staged shim digest mismatch")
+        self.binary.chmod(0o500)
         self.env = {"PATH": os.environ["PATH"], "HOME": str(temp), "NO_PROXY": "*",
                     "E10_NATIVE_API_KEY": os.environ["E10_NATIVE_API_KEY"],
                     "E10_ADAPTER_KEY": secrets.token_urlsafe(32), "E10_HMAC_KEY": secrets.token_urlsafe(48)}
@@ -346,10 +408,17 @@ class Pair:
         }
         self.path = temp / "shim.json"
         self.path.write_text(json.dumps(config))
+        self.path.chmod(0o400)
+        if os.geteuid() == 0:
+            for path in (self.path, self.binary):
+                os.chown(path, self.uid, self.gid)
         for role, port in spec.get("listen_ports", {}).items():
             self.urls[role] = "http://127.0.0.1:" + str(port)
 
     def start(self, role):
+        require(role in {"adapter", "router"}, "shim role")
+        require(process_identity(self.spec) == (self.uid, self.gid), "process identity changed")
+        private_directory(self.path.parent, self.uid)
         if role not in self.urls:
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
@@ -357,23 +426,44 @@ class Pair:
         mode = self.spec.get("process_mode", "separate")
         if role == "router" and mode == "serve":
             return
-        args = [self.spec["shim_binary"], "serve" if mode == "serve" else role, "--config", str(self.path),
+        args = [str(self.binary), "serve" if mode == "serve" else role, "--config", str(self.path),
                 "--listen", self.urls[role].removeprefix("http://")]
         if mode == "serve":
             args += ["--router-listen", self.urls["router"].removeprefix("http://")]
+        if self.spec.get("admission_ipc", False):
+            require(mode == "separate", "IPC requires separate processes")
+            if role == "adapter":
+                require("router" in self.processes and self.processes["router"].poll() is None, "start router first")
+                self.check_socket()
+            args += ["--admission-dir", str(self.admission_dir)]
+        identity = {"user": self.uid, "group": self.gid, "extra_groups": []} if os.geteuid() == 0 else {}
         process = subprocess.Popen(args,
-                                   env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                   env=self.env, cwd=str(self.path.parent), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **identity)
         self.processes[role] = process
         deadline = time.monotonic() + 8
         while process.poll() is None and time.monotonic() < deadline:
             try:
                 code, _ = http("GET", self.urls[role] + "/healthz", timeout=.5)
                 if code == 200:
+                    if self.spec.get("admission_ipc") and role == "router":
+                        self.check_socket()
                     return
             except OSError:
                 pass
             time.sleep(.05)
         raise AssertionError("owned shim process not ready")
+
+    def check_socket(self):
+        private_directory(self.admission_dir, self.uid)
+        st = (self.admission_dir / "admission.sock").lstat()
+        require(stat.S_ISSOCK(st.st_mode) and st.st_uid == self.uid and stat.S_IMODE(st.st_mode) == 0o600,
+                "private owned 0600 IPC socket required")
+
+    def start_all(self):
+        roles = ("router", "adapter") if self.spec.get("admission_ipc") else ("adapter", "router")
+        for role in roles:
+            self.start(role)
 
     def restart_adapter(self):
         old = self.processes["adapter"]
@@ -382,8 +472,9 @@ class Pair:
         require(self.processes["adapter"].pid != old.pid, "adapter was not replaced")
 
     def close(self):
-        for process in self.processes.values():
-            stop(process)
+        for role in ("adapter", "router"):
+            if role in self.processes:
+                stop(self.processes[role])
 
 
 @contextmanager
@@ -438,6 +529,9 @@ def preflight(spec, results):
     spec["native_url"] = loopback_url(spec["native_url"])
     require(spec.get("compat_prefix", "/compat/e2b") in {"/compat/e2b", "/compat/e2b/"}, "fixed scoped prefix")
     require(spec.get("process_mode", "separate") in {"separate", "serve"}, "process mode")
+    uid, gid = process_identity(spec)
+    require(type(spec.get("admission_ipc", False)) is bool and
+            not (spec.get("admission_ipc") and spec.get("process_mode") == "serve"), "IPC topology")
     ports = spec.get("listen_ports", {})
     require(isinstance(ports, dict) and set(ports) <= {"adapter", "router"}, "listener map")
     require(all(type(port) is int and 1024 <= port <= 65535 for port in ports.values()) and
@@ -505,6 +599,9 @@ def preflight(spec, results):
     results.data.update(process_mode=spec.get("process_mode", "separate"), tls_supplied=bool(tls),
                         tls_ca_sha256=digest(tls["ca_file"]) if tls else None,
                         python_version=platform.python_version())
+    results.data.update(process_identity={"uid": uid, "gid": gid, "trust": "operator_declared_dedicated"},
+                        admission_transport="unix-ipc" if spec.get("admission_ipc") else
+                        "shared-memory" if spec.get("process_mode") == "serve" else "independent-memory")
 
 
 def public_file(sandbox, path, token="own"):
@@ -516,16 +613,38 @@ def public_file(sandbox, path, token="own"):
     return http("GET", sandbox.envd_api_url.rstrip("/") + "/files?" + urlencode({"path": path}), headers)
 
 
-def route_absent(sandbox, path, expected=404, trigger=None):
+def route_absent(sandbox, path, expected=404, trigger=None, *, native_observer=None, admission_closed=False, details=None):
+    require(expected in {404, 503} and type(admission_closed) is bool, "route observation policy")
     started = time.monotonic()
     observations = []
+    detail = details if details is not None else {}
+    detail.update(observations=observations, access_revocation="UNKNOWN", route_absence="UNKNOWN", native_state="UNKNOWN")
     while True:
         code, _ = public_file(sandbox, path)
-        observations.append({"http": code, "elapsed_s": round(time.monotonic() - started, 3)})
+        observation = {"http": code, "elapsed_s": round(time.monotonic() - started, 3)}
+        if native_observer is not None:
+            try:
+                native = native_observer()
+                require(set(native) == {"native_http", "native_state"} and type(native["native_http"]) is int and
+                        native["native_state"] in {"UNKNOWN", "PRESENT", "ABSENT", "TERMINATED"}, "native observation shape")
+                require(native["native_state"] == "UNKNOWN" or native["native_http"] ==
+                        (404 if native["native_state"] == "ABSENT" else 200), "native observation consistency")
+                observation.update(native)
+            except RunInterrupted:
+                raise
+            except Exception as exc:
+                observation.update(native_state="UNKNOWN", observer_error_type=type(exc).__name__)
+        observations.append(observation)
+        detail.update(final_http=code, native_state=observation.get("native_state", "UNKNOWN"),
+                      native_http=observation.get("native_http"))
         if trigger is not None:
             observations[-1]["after_trigger_s"] = round(time.monotonic() - trigger, 3)
-        if code == expected:
-            return {"observations": observations, "final_http": code}
+        if code == 404:
+            detail.update(access_revocation="CONFIRMED", route_absence="CONFIRMED", denial_basis="public_404")
+            return detail
+        if code == 503 and (admission_closed or detail["native_state"] in {"ABSENT", "TERMINATED"}):
+            detail.update(access_revocation="CONFIRMED", denial_basis="confirmed_admission_close" if admission_closed else "authoritative_native_state")
+            return detail
         require(code in {200, 503} and time.monotonic() - started < 5, "old public route not revoked")
         time.sleep(.25)
 
@@ -862,8 +981,10 @@ def functional(spec, results, pair, native, Sandbox, *, cleanup_alarm=False):
                 continue
             # A stream failure cannot suppress route observation or resource checks.
             with results.case(mode + "-route") as detail:
-                code, _ = native.call("GET", "/sandboxes/" + identifier(sandbox.sandbox_id))
-                detail.update(route_absent(sandbox, path, 503 if mode == "expiry" and code == 200 else 404, trigger))
+                shared = spec.get("process_mode") == "serve" or spec.get("admission_ipc", False)
+                confirmed = mode == "sdk-delete" and shared and results.data["cases"]["sdk-delete"]["result"] == "PASS" and results.data["cases"]["sdk-delete-synchronous-close"]["result"] == "PASS"
+                route_absent(sandbox, path, trigger=trigger, native_observer=lambda: native.existence(sandbox.sandbox_id, uid),
+                             admission_closed=confirmed, details=detail)
             if stream is not None:
                 with results.case(mode + "-stream-close") as detail:
                     detail.update(stream.closed(trigger))
@@ -972,11 +1093,10 @@ def main(argv=None):
             os.environ.pop(name, None)
         # Import only after explicit opt-in and preflight; never monkeypatch SDK.
         from e2b import Sandbox
-        with tempfile.TemporaryDirectory(prefix="e10-shim-") as temp:
+        with tempfile.TemporaryDirectory(prefix="e10-", dir=Path("/tmp").resolve()) as temp:
             pair = Pair(spec, results.data["run"], Path(temp))
             try:
-                pair.start("adapter")
-                pair.start("router")
+                pair.start_all()
                 native = Native(spec, results.data["run"])
                 functional(spec, results, pair, native, Sandbox, cleanup_alarm=True)
             finally:

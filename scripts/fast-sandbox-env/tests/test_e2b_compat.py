@@ -203,7 +203,8 @@ class VerifierTests(unittest.TestCase):
                     cache_state="hot", cache_receipt=str(receipt), version_receipt=str(receipt), versions=versions,
                     runtime_nodes=["lab-control-plane"], timeout_max_seconds=3600, native_timeout_receipt=str(policy))
         with patch.object(e10.platform, "system", return_value="Linux"), patch.object(e10.platform, "machine", return_value="x86_64"), \
-                patch.object(e10.os, "access", return_value=True), patch.object(e10, "version", return_value=e10.SDK_VERSION):
+                patch.object(e10.os, "access", return_value=True), patch.object(e10, "version", return_value=e10.SDK_VERSION), \
+                patch.object(e10, "process_identity", return_value=(12345, 12345)):
             e10.preflight(spec, e10.Results(self.root))
             write_limit(3600)
             result = e10.Results(self.root)
@@ -300,13 +301,20 @@ class VerifierTests(unittest.TestCase):
         spec = dict(native_url="http://127.0.0.1:1/v1", timeout_max_seconds=3600, native_template_id="tpl-a",
                     default_user="ubuntu", shim_binary="/fixture/shim", process_mode="serve",
                     listen_ports={"adapter": 18084, "router": 18085})
-        pair = e10.Pair(spec, "fixture", self.root)
+        # Launch is mocked; real identity validation has dedicated R4 fixtures.
+        with tempfile.TemporaryDirectory() as source:
+            binary = Path(source) / "shim"
+            binary.write_text("fixture-not-executed")
+            spec.update(shim_binary=str(binary), shim_sha256=e10.digest(binary))
+            with patch.object(e10, "process_identity", return_value=(os.geteuid(), os.getegid())):
+                pair = e10.Pair(spec, "fixture", self.root.resolve())
         config = json.loads(pair.path.read_text())
         self.assertNotIn("timeout_default_seconds", config)
         self.assertNotIn("timeout_min_seconds", config)
         process = SimpleNamespace(poll=lambda: None, pid=42)
         with patch.object(e10.subprocess, "Popen", return_value=process) as start, \
-                patch.object(e10, "http", return_value=(200, b"")):
+                patch.object(e10, "http", return_value=(200, b"")), \
+                patch.object(e10, "process_identity", return_value=(os.geteuid(), os.getegid())):
             pair.start("adapter")
             pair.start("router")
         self.assertEqual(start.call_count, 1)
