@@ -62,6 +62,7 @@ type Options struct {
 	Config                                                  *config.Config
 	Native                                                  native.Lifecycle
 	Initializer                                             EnvdInitializer
+	Info                                                    *InfoVerifier
 	Admission                                               AdmissionController
 	Logger                                                  *slog.Logger
 	ReadinessTimeout, ReadinessPollInterval, CleanupTimeout time.Duration
@@ -78,6 +79,7 @@ type Handler struct {
 	tokenDeriver                                            *rules.TokenDeriver
 	native                                                  native.Lifecycle
 	initializer                                             EnvdInitializer
+	info                                                    *InfoVerifier
 	admission                                               AdmissionController
 	logger                                                  *slog.Logger
 	readinessTimeout, readinessPollInterval, cleanupTimeout time.Duration
@@ -150,11 +152,19 @@ func New(opts Options) (*Handler, error) {
 	if clk == nil {
 		clk = time.Now
 	}
+	info := opts.Info
+	if info == nil && cfg.InfoProfilePath != "" {
+		info, err = LoadInfoVerifier(cfg)
+		if err != nil {
+			return nil, ErrInfoEvidence
+		}
+	}
+
 	h := &Handler{
 		prefix: prefix, adapterID: cfg.AdapterID, domain: cfg.Domain, hmacKeyVersion: cfg.HMACKeyVersion,
 		apiKeyHash: sha256.Sum256([]byte(rawAPIKey)),
 		catalog:    catalog, tokenDeriver: deriver, native: opts.Native,
-		initializer: opts.Initializer, admission: opts.Admission, logger: logger,
+		info: info, initializer: opts.Initializer, admission: opts.Admission, logger: logger,
 		readinessTimeout:      positiveOr(opts.ReadinessTimeout, DefaultReadinessTimeout),
 		readinessPollInterval: positiveOr(opts.ReadinessPollInterval, DefaultReadinessPollInterval),
 		cleanupTimeout:        positiveOr(opts.CleanupTimeout, DefaultCleanupTimeout),
@@ -209,7 +219,7 @@ func (h *Handler) registerRoutes() {
 	h.mux.HandleFunc(v2Connect, h.handleMethodNotAllowed("POST"))
 
 	h.mux.HandleFunc("DELETE "+v1Sandbox, h.wrapAuth(opDelete, http.MethodDelete, "", h.handleDelete))
-	h.mux.HandleFunc("GET "+v1Sandbox, h.wrapAuth(opGetInfo, http.MethodGet, "DELETE, GET", h.handleUnsupported(opGetInfo)))
+	h.mux.HandleFunc("GET "+v1Sandbox, h.wrapAuth(opGetInfo, http.MethodGet, "DELETE, GET", h.handleInfo))
 	h.mux.HandleFunc(v1Sandbox, h.handleMethodNotAllowed("DELETE, GET"))
 
 	h.mux.HandleFunc("POST "+v1Pause, h.wrapAuth(opPause, http.MethodPost, "", h.handleUnsupported(opPause)))

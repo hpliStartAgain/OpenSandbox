@@ -66,6 +66,7 @@ The file must contain a JSON object. The loader rejects unknown fields, trailing
 
 | Field | Required | Default | Rules |
 |---|---|---|---|
+| `info_profile_path` | No | empty | Experimental signed instance info profile; omitted/empty keeps info `501`. Requires separately reviewed, per-instance evidence; see [development limitations](DEVELOPMENT.md#experimental-signed-instance-info-candidate). |
 | `listen` | No | `127.0.0.1:8080` | `host:port` with a decimal port `0`–`65535`. The host may contain letters, digits, and `.-_:[]`. An empty host listens on all interfaces. |
 | `compat_prefix` | No | `/compat/e2b` | Absolute path below `/`. One trailing `/` is removed. Disallows queries, fragments, `%`, `\`, whitespace, control characters, and empty, `.` or `..` segments. Must not be `/healthz` or start with `/healthz/`. |
 | `native_api_url` | Yes | — | Hierarchical `http` or `https` URL with a host. A base path such as `/v1` is allowed. An explicit port must be `1`–`65535`. No user info, query, or fragment. Both service roles use it for native lifecycle and endpoint queries. |
