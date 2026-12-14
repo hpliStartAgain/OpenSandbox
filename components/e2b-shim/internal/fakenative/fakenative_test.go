@@ -310,8 +310,11 @@ func TestFullLifecycleEndpointsMetadataAndRetainModes(t *testing.T) {
 	if err := cli.DeleteSandbox(ctx, created.ID); !native.IsNotFound(err) {
 		t.Fatalf("second DeleteSandbox: err=%v, want 404", err)
 	}
-	if _, err := cli.PatchMetadata(ctx, created.ID, native.MetadataPatch{"env": strPtr("x")}); !native.IsNotFound(err) {
-		t.Fatalf("PatchMetadata after delete: err=%v, want 404", err)
+	// A PATCH 404 can also come from a read after the server applied the write.
+	_, patchErr := cli.PatchMetadata(ctx, created.ID, native.MetadataPatch{"env": strPtr("x")})
+	var ce *native.CallError
+	if !errors.As(patchErr, &ce) || ce.HTTPStatus != http.StatusNotFound || !native.IsAmbiguous(patchErr) || native.IsNotFound(patchErr) {
+		t.Fatalf("PatchMetadata after delete: err=%v, want an ambiguous 404", patchErr)
 	}
 	if termSbx := ok(cli.GetSandbox(ctx, created.ID)).must(t); termSbx.Status.State != native.StateTerminated || termSbx.Status.Reason != "user_delete" {
 		t.Fatalf("GetSandbox after delete (RetainTerminated=true): got=%+v", termSbx)
