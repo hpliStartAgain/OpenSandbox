@@ -21,6 +21,7 @@ import re
 import secrets
 import ssl
 import sys
+import tempfile
 import time
 from urllib.parse import urlsplit
 
@@ -152,6 +153,34 @@ def identifier(value):
     return value
 
 
+def snapshot_details(details):
+    """Detach nested producer data and reject lossy or unbounded JSON conversions."""
+    remaining = LIMIT
+
+    def snapshot(value, depth=0):
+        nonlocal remaining
+        require(depth <= 16, "invalid case details")
+        # Charge each occurrence, even when multiple fields share the same object.
+        remaining -= 2
+        require(remaining >= 0, "invalid case details")
+        if type(value) is dict:
+            require(all(type(key) is str for key in value), "invalid case details")
+            return {snapshot(key, depth + 1): snapshot(item, depth + 1) for key, item in value.items()}
+        if type(value) is list:
+            return [snapshot(item, depth + 1) for item in value]
+        require(value is None or type(value) in (str, int, bool, float), "invalid case details")
+        if type(value) is str:
+            require(len(value) <= remaining, "invalid case details")
+        remaining -= len(json.dumps(value, allow_nan=False))
+        require(remaining >= 0, "invalid case details")
+        return value
+
+    try:
+        return snapshot(details)
+    except ValueError:
+        raise CheckFailed("invalid case details") from None
+
+
 class Results:
     STATUSES = ("PASS", "FAIL", "NOT_RUN")
     RESERVED = {"result", "error_type", "reason", "elapsed_s", "later_attempts"}
@@ -189,7 +218,13 @@ class Results:
         finally:
             # Only the recorder owns the verdict, diagnostics, duration and retry history.
             outcome["elapsed_s"] = round(time.monotonic() - started, 3)
-            outcome.update((key, value) for key, value in details.items() if key not in self.RESERVED)
+            try:
+                outcome.update(snapshot_details({k: v for k, v in details.items() if k not in self.RESERVED}))
+            except CheckFailed:
+                # Invalid observations cannot turn a failure or interrupt into a different fault.
+                if outcome["result"] == "PASS":
+                    outcome.update(result="FAIL", error_type="CheckFailed", reason="invalid case details")
+                    self.data.setdefault("first_failure", {"case": name, "error_type": "CheckFailed"})
             previous = self.data["cases"][name]
             if previous["result"] == "FAIL":
                 previous.setdefault("later_attempts", []).append(outcome)
@@ -212,7 +247,7 @@ class Results:
                 status: sum(self.data["cases"][name]["result"] == status for name in names)
                 for status in self.STATUSES}
         temp = self.output / "results.tmp"
-        temp.write_text(json.dumps(self.data, indent=2) + "\n")
+        temp.write_text(json.dumps(self.data, indent=2, allow_nan=False) + "\n")
         temp.replace(self.output / "results.json")
 
 
@@ -317,6 +352,32 @@ def external_paths(inputs):
             and Path(path).is_absolute() for case, path in inputs.items()), "external case/path not authorized")
 
 
+def pin_tls_ca(tls, output):
+    """Use one bounded copy of the public bundle for preflight and later SDK calls."""
+    snapshot = None
+    try:
+        with Path(tls["ca_file"]).open("rb") as source:
+            raw = source.read(LIMIT + 1)
+        require(0 < len(raw) <= LIMIT and b"PRIVATE KEY-----" not in raw, "invalid TLS ca_file")
+        checksum = hashlib.sha256(raw).hexdigest()
+        with tempfile.NamedTemporaryFile(dir=output, prefix="ca-", suffix=".pem", delete=False) as bundle:
+            snapshot = Path(bundle.name)
+            bundle.write(raw)
+        ssl.create_default_context(cafile=str(snapshot))
+        require(digest(snapshot) == checksum, "invalid TLS ca_file")
+        os.environ["SSL_CERT_FILE"] = str(snapshot)
+        tls["ca_file"] = str(snapshot)
+        snapshot = None
+        return checksum
+    except RunInterrupted:
+        raise
+    except (OSError, ValueError):
+        raise CheckFailed("invalid TLS ca_file") from None
+    finally:
+        if snapshot is not None:
+            snapshot.unlink(missing_ok=True)
+
+
 def preflight(spec, results):
     fields(spec, "run spec", REQUIRED_SPEC, optional=OPTIONAL_SPEC, closed=True)
     require(1 <= len(spec["audit_files"]) <= 10 and all(isinstance(path, str) and Path(path).is_absolute()
@@ -344,13 +405,6 @@ def preflight(spec, results):
             path = "/compat/e2b" if key == "api_url" else ""
             require(parsed.path in {path, path + "/"}, "TLS endpoint path")
         require(Path(tls["ca_file"]).is_absolute(), "absolute public CA bundle")
-        try:
-            ssl.create_default_context(cafile=tls["ca_file"])
-        except RunInterrupted:
-            raise
-        except (OSError, ValueError):
-            raise CheckFailed("invalid TLS ca_file") from None
-        os.environ["SSL_CERT_FILE"] = tls["ca_file"]
     identifier(spec["native_template_id"])
     identifier(spec["namespace"])
     require(re.fullmatch(r"kind-[a-z0-9-]{1,60}", spec["context"]), "dedicated kind context required")
@@ -400,12 +454,13 @@ def preflight(spec, results):
         path = Path(spec[key])
         require(path.is_absolute() and path.is_file(), f"invalid {key}")
         evidence[key + "_sha256"] = digest(path, nonempty=key)
+    tls_ca_sha256 = pin_tls_ca(tls, results.output) if tls else None
     results.data.update(versions={"operator_supplied": versions, "evidence": evidence},
                         first_create_cache_state={"operator_supplied": spec["cache_state"], "case": "first-sdk-loop"},
                         native_template_id=spec["native_template_id"],
                         measured_shim_sha256=spec["shim_sha256"])
     results.data.update(process_mode=spec.get("process_mode", "separate"), tls_supplied=bool(tls),
-                        tls_ca_sha256=digest(tls["ca_file"]) if tls else None,
+                        tls_ca_sha256=tls_ca_sha256,
                         python_version=platform.python_version())
 
 

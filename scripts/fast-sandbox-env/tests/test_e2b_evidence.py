@@ -120,6 +120,122 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(data["counts"], {"PASS": 1, "FAIL": 1, "NOT_RUN": 93})
         self.assertEqual(data["coverage"]["T5"]["FAIL"], 1)
 
+    def test_non_json_details_fail_without_corrupting_the_report(self):
+        cycle = []
+        cycle.append(cycle)
+        deep = 1
+        for _ in range(40):
+            deep = [deep]
+        invalid = [float("nan"), float("inf"), float("-inf"), object(), cycle, deep,
+                   {1: "key"}, {"value": [{"nested": {None: False}}]}, 10**5000,
+                   ["x" * (e10.LIMIT // 2)] * 2]
+        for index, value in enumerate(invalid):
+            with self.subTest(index=index):
+                results = e10.Results(self.root)
+                with results.case("expiry") as details:
+                    details.update(private="discard-me", measurement=value)
+                with results.case("expiry") as details:
+                    details["samples"] = [{"elapsed_s": 0.25, "ready": True, "error": None}]
+                body = (self.root / "results.json").read_text()
+                self.assertNotIn("discard-me", body)
+                data = json.loads(body, parse_constant=self.fail)
+                case = data["cases"]["expiry"]
+                self.assertEqual(case["result"], "FAIL")
+                self.assertEqual(case["reason"], "invalid case details")
+                self.assertEqual(case["later_attempts"][0]["result"], "PASS")
+                self.assertEqual(data["first_failure"], {"case": "expiry", "error_type": "CheckFailed"})
+                self.assertEqual(data["counts"], {"PASS": 0, "FAIL": 1, "NOT_RUN": 94})
+                self.assertEqual(data["coverage"]["T5"]["FAIL"], 1)
+
+    def test_bad_details_preserve_the_primary_failure_and_interrupt(self):
+        results = e10.Results(self.root)
+        with results.case("expiry") as details:
+            details["opaque"] = object()
+            raise e10.CheckFailed("original failure")
+        with self.assertRaises(e10.RunInterrupted), results.case("expiry") as details:
+            details["bad"] = float("nan")
+            raise e10.RunInterrupted("discard-me")
+        data = json.loads((self.root / "results.json").read_text(), parse_constant=self.fail)
+        case = data["cases"]["expiry"]
+        self.assertEqual(case["reason"], "original failure")
+        retry, = case["later_attempts"]
+        self.assertEqual(retry["error_type"], "RunInterrupted")
+        self.assertNotIn("bad", retry)
+        self.assertNotIn("reason", retry)
+
+    def test_nested_details_are_snapshotted_before_later_mutation(self):
+        results = e10.Results(self.root)
+        samples = [{"code": 204}]
+        with results.case("expiry") as details:
+            details.update(samples=samples, reason=object())
+        samples[0]["code"] = object()
+        results.save()
+        row = json.loads((self.root / "results.json").read_text())["cases"]["expiry"]
+        self.assertEqual(row["samples"], [{"code": 204}])
+        self.assertEqual(row["result"], "PASS")
+        self.assertNotIn("reason", row)
+
+    def test_tls_validation_digest_and_sdk_use_one_private_snapshot(self):
+        spec, _ = self.lab()
+        source = self.root / "operator.pem"
+        original = b"public test CA\n"
+        source.write_bytes(original)
+        spec.update(listen_ports={"adapter": 18084, "router": 18085}, tls={
+            "api_url": "https://lab.test/compat/e2b", "sandbox_url": "https://lab.test",
+            "ca_file": str(source)})
+        results = e10.Results(self.root)
+
+        def replace_source(*, cafile):
+            self.assertEqual(Path(cafile).read_bytes(), original)
+            source.write_bytes(b"changed after validation")
+
+        with patch.object(e10.ssl, "create_default_context", side_effect=replace_source) as validate:
+            e10.preflight(spec, results)
+        validate.assert_called_once()
+        pinned = Path(os.environ["SSL_CERT_FILE"])
+        self.assertEqual(pinned, Path(spec["tls"]["ca_file"]))
+        self.assertEqual(pinned, Path(validate.call_args.kwargs["cafile"]))
+        self.assertEqual(pinned.parent, self.root)
+        self.assertNotEqual(pinned, source)
+        self.assertEqual(pinned.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(pinned.read_bytes(), original)
+        self.assertEqual(results.data["tls_ca_sha256"], hashlib.sha256(original).hexdigest())
+
+    def test_bad_ca_does_not_publish_a_snapshot_or_change_trust(self):
+        spec, _ = self.lab()
+        source = self.root / "operator.pem"
+        spec.update(listen_ports={"adapter": 18084, "router": 18085}, tls={
+            "api_url": "https://lab.test/compat/e2b", "sandbox_url": "https://lab.test",
+            "ca_file": str(source)})
+        os.environ["SSL_CERT_FILE"] = "unchanged"
+        for raw in (b"", b"invalid", b"x" * (e10.LIMIT + 1)):
+            with self.subTest(size=len(raw)):
+                source.write_bytes(raw)
+                before = set(self.root.iterdir())
+                with self.assertRaisesRegex(e10.CheckFailed, "TLS ca_file"):
+                    e10.preflight(spec, e10.Results(self.root))
+                self.assertEqual(os.environ["SSL_CERT_FILE"], "unchanged")
+                self.assertEqual(spec["tls"]["ca_file"], str(source))
+                self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_ca_copy_change_or_interrupt_aborts_before_installing_trust(self):
+        source = self.root / "operator.pem"
+        source.write_bytes(b"public test CA")
+        tls = {"ca_file": str(source)}
+        os.environ["SSL_CERT_FILE"] = "unchanged"
+
+        def change_copy(*, cafile):
+            Path(cafile).write_bytes(b"modified during validation")
+
+        for effect, error in ((change_copy, e10.CheckFailed), (e10.RunInterrupted(), e10.RunInterrupted)):
+            with self.subTest(error=error), patch.object(e10.ssl, "create_default_context", side_effect=effect):
+                with self.assertRaises(error):
+                    e10.pin_tls_ca(tls, self.root)
+                self.assertEqual(set(self.root.iterdir()), {source})
+                self.assertEqual(source.read_bytes(), b"public test CA")
+                self.assertEqual(os.environ["SSL_CERT_FILE"], "unchanged")
+                self.assertEqual(tls["ca_file"], str(source))
+
     def test_case_details_cannot_override_verdict_timing_or_attempts(self):
         results = e10.Results(self.root)
         injected = dict(result="PASS", error_type="untrusted", reason="untrusted", elapsed_s=-1,
