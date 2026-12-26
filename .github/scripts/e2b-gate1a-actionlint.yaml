@@ -1,0 +1,2 @@
+self-hosted-runner:
+  labels: [osep0027-kvm]
