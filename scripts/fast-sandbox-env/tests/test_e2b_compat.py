@@ -68,8 +68,16 @@ class VerifierTests(unittest.TestCase):
 
     def test_usage_and_runbook_match_the_entrypoint(self):
         script = (ROOT / "integration-env.sh").read_text()
-        synopsis = next(line for line in script.splitlines() if line.startswith("usage: integration-env.sh"))
-        self.assertIn("verify-e2b-compat", synopsis.split("{")[1].rstrip("}").split("|"))
+        usage = script.split("\nusage: ", 1)[1].split("\n\n", 1)[0].splitlines()
+        forms = [line.strip() for line in usage if "verify-e2b-compat" in line]
+        self.assertEqual(forms, ["integration-env.sh verify-e2b-compat --spec PATH --output DIR"])
+        self.assertIn("integration-env.sh up [--auto-clean]", usage)
+        result = subprocess.run(["bash", str(ROOT / "integration-env.sh"), "verify-e2b-compat", "--help"],
+                                env={"PATH": os.environ["PATH"], "E2B_COMPAT_VERIFY": "1", "E10_PYTHON": sys.executable},
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--spec", result.stdout)
+        self.assertIn("--output", result.stdout)
         guide = (ROOT / "verify/e2b-compat.md").read_text()
         example = json.loads(guide.split("```json", 1)[1].split("```", 1)[0])
         for name in ("wheelhouse_manifest", "install_receipt"):
