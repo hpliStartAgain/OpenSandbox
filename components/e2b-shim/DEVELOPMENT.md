@@ -44,6 +44,21 @@ The native lifecycle API runs in memory. The test verifies the simulated deletio
 
 Regular Go tests skip this loop. Once the manual workflow is on the default branch, select **E2B Shim Real envd** in GitHub Actions and run it on a reviewed ref that contains the workflow and test.
 
+## Build the Gate 1a lab binary
+
+The [loopback lab command](tests/gate1a) runs the adapter and router in a single process for a controlled Fast Sandbox test. Build it separately from the health-only CLI. From the module directory on the Linux/amd64 test host, use a new private output directory.
+
+```bash
+umask 077
+out="$(mktemp -d)"
+go build -trimpath -o "$out/e2b-lab" ./tests/gate1a
+sha256sum "$out/e2b-lab"
+```
+
+Supply the absolute path and digest as `shim_binary` and `shim_sha256` to the experimental Gate 1a verifier. Set `process_mode` to `serve` and give `listen_ports` distinct unprivileged `adapter` and `router` ports. Use a native API at `http://127.0.0.1:<port>/v1` or its HTTPS equivalent and a dedicated, trusted test host. The verifier supplies its temporary configuration, the three referenced environment values and both listener addresses. The command accepts only `serve --config FILE --listen 127.0.0.1:PORT --router-listen 127.0.0.1:PORT`. It has no public listener, built-in TLS or cluster provisioning.
+
+Both listeners share a router admission controller. Restarting the command restarts both roles and discards in-memory state. The health endpoint checks liveness only. Record server-side revocation and SDK stream completion separately. Even when the router closes a connection before native deletion, the SDK can finish processing the stream after `kill()` returns. Keep the native API and the gateway to envd isolated from untrusted clients, and use a separately verified TLS endpoint for TLS checks. A successful local test provides no evidence of VM readiness or physical reclamation.
+
 ## Dependencies
 
 The scaffold uses only the standard library because it serves a single liveness route. When the E2B routes land, prefer maintained community packages over hand-rolled equivalents, and justify each new dependency in its PR:

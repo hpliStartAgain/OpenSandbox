@@ -1,0 +1,144 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Command gate1a runs a single-replica shim for the isolated Gate 1a lab.
+// The normal CLI and its service subcommands remain independent of this test.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/alibaba/opensandbox/e2b-shim/pkg/adapter"
+	"github.com/alibaba/opensandbox/e2b-shim/pkg/config"
+	"github.com/alibaba/opensandbox/e2b-shim/pkg/envdinit"
+	"github.com/alibaba/opensandbox/e2b-shim/pkg/native"
+	"github.com/alibaba/opensandbox/e2b-shim/pkg/router"
+	"github.com/alibaba/opensandbox/e2b-shim/pkg/service"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := run(ctx, os.Args[1:])
+	stop()
+	if err != nil {
+		// Do not print arguments, config contents, addresses or wrapped errors.
+		fmt.Fprintln(os.Stderr, "Gate 1a lab failed to start or stop cleanly")
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string) error {
+	if len(args) == 0 || args[0] != "serve" {
+		return errors.New("single-process serve required")
+	}
+	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	path := flags.String("config", "", "verifier configuration")
+	control := flags.String("listen", "", "adapter address")
+	data := flags.String("router-listen", "", "router address")
+	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 || *path == "" {
+		return errors.New("invalid arguments")
+	}
+	for _, address := range []string{*control, *data} {
+		ap, err := netip.ParseAddrPort(address)
+		if err != nil || ap.Addr().String() != "127.0.0.1" || ap.Port() < 1024 || ap.String() != address {
+			return errors.New("unprivileged IPv4 loopback listener required")
+		}
+	}
+	if *control == *data {
+		return errors.New("distinct listeners required")
+	}
+	cfg, err := config.Load(config.Source{Path: *path, Listen: control, LookupEnv: labEnv})
+	if err != nil {
+		return err
+	}
+	endpoint, err := url.Parse(cfg.NativeAPIURL)
+	if err != nil || endpoint.Hostname() != "127.0.0.1" || endpoint.Port() == "" || endpoint.EscapedPath() != "/v1" {
+		return errors.New("loopback native API required")
+	}
+	// Bind both before serving either. A port collision must leave no partial lab.
+	api, err := net.Listen("tcp4", *control)
+	if err != nil {
+		return err
+	}
+	defer api.Close()
+	sandbox, err := net.Listen("tcp4", *data)
+	if err != nil {
+		return err
+	}
+	defer sandbox.Close()
+	return serve(ctx, cfg, api, sandbox)
+}
+
+// Only the verifier's references may use the environment. Ignore ambient
+// E2B_SHIM_* overrides that would change the reviewed configuration.
+func labEnv(name string) (string, bool) {
+	switch name {
+	case "E10_ADAPTER_KEY", "E10_NATIVE_API_KEY", "E10_HMAC_KEY":
+		return os.LookupEnv(name)
+	}
+	return "", false
+}
+
+func withHealth(next http.Handler) http.Handler {
+	health := service.NewHandler()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Do not pass the data plane through a mux that cleans paths.
+		if r.URL.EscapedPath() == config.HealthPath {
+			health.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func serve(ctx context.Context, cfg *config.Config, api, sandbox net.Listener) error {
+	client, err := native.NewClient(native.ClientConfig{BaseURL: cfg.NativeAPIURL, APIKey: cfg.NativeAPIKey})
+	if err != nil {
+		return err
+	}
+	routes, err := router.New(router.Options{Config: cfg, Native: client})
+	if err != nil {
+		return err
+	}
+	control, err := adapter.New(adapter.Options{
+		Config: cfg, Native: client, Initializer: envdinit.New(nil), Admission: routes,
+	})
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 2)
+	// Leave headroom within the verifier's five-second termination deadline.
+	const drain = 3 * time.Second
+	go func() { done <- service.Serve(ctx, api, withHealth(control), drain) }()
+	go func() { done <- service.Serve(ctx, sandbox, withHealth(routes), drain) }()
+	first := <-done
+	cancel()
+	return errors.Join(first, <-done)
+}
