@@ -334,6 +334,80 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn("sample", row)
         self.assertEqual(row["later_attempts"][0]["error_type"], "RunInterrupted")
 
+    def test_overflow_during_interrupt_preserves_control_flow_and_cleanup(self):
+        for interrupt in (e10.RunInterrupted, KeyboardInterrupt, SystemExit):
+            with self.subTest(interrupt=interrupt):
+                results = e10.Results(self.root)
+                results.save()
+                results.data["external_evidence"] = {"fixture": "x" * e10.LIMIT}
+                original = interrupt("discard-me")
+                with self.assertRaises(interrupt) as raised:
+                    try:
+                        with results.case("first-sdk-loop") as details:
+                            details.update(cache_state="cold", step="create")
+                            raise original
+                    finally:
+                        with results.case("operator-cleanup") as cleanup:
+                            cleanup["confirmed_absent_ids"] = ["sbx-1"]
+                        results.save()
+                self.assertIs(raised.exception, original)
+                raw = (self.root / "results.json").read_bytes()
+                self.assertLessEqual(len(raw), e10.LIMIT)
+                self.assertNotIn(b"discard-me", raw)
+                self.assertFalse((self.root / "results.tmp").exists())
+                data = json.loads(raw)
+                self.assertEqual(data["result"], "FAIL")
+                self.assertEqual(data["first_failure"], {"case": "first-sdk-loop", "error_type": interrupt.__name__})
+                self.assertEqual(data["cases"]["first-sdk-loop"]["cache_state"], "cold")
+                self.assertEqual(data["cases"]["first-sdk-loop"]["step"], "create")
+                self.assertEqual(data["cases"]["operator-cleanup"]["result"], "PASS")
+                self.assertEqual(data["cases"]["operator-cleanup"]["confirmed_absent_ids"], ["sbx-1"])
+                self.assertEqual(data["counts"], {"PASS": 1, "FAIL": 1, "NOT_RUN": 93})
+                self.assertNotIn("external_evidence", data)
+                self.assertIn("external_evidence", results.data)
+
+    def test_oversize_retry_records_interrupt_without_replacing_first_failure(self):
+        results = e10.Results(self.root)
+        with results.case("expiry"):
+            raise e10.CheckFailed("failed first")
+        row = results.data["cases"]["expiry"]
+        row["later_attempts"] = [{"result": "PASS", "sample": "x" * e10.LIMIT}]
+        with self.assertRaises(e10.RunInterrupted), results.case("expiry"):
+            raise e10.RunInterrupted("discard-me")
+        results.data["runner_failure"] = {"phase": "functional", "error_type": "RunInterrupted"}
+        results.save()
+        raw = (self.root / "results.json").read_bytes()
+        self.assertLessEqual(len(raw), e10.LIMIT)
+        data = json.loads(raw)
+        self.assertEqual(data["first_failure"], {"case": "expiry", "error_type": "CheckFailed"})
+        self.assertEqual(data["cases"]["expiry"]["reason"], "failed first")
+        self.assertEqual(data["runner_failure"], results.data["runner_failure"])
+        self.assertEqual(data["report_truncated"], {"case": "expiry", "error_type": "RunInterrupted",
+                                                   "reason": "evidence report size limit"})
+        self.assertNotIn("later_attempts", data["cases"]["expiry"])
+        self.assertEqual(row["later_attempts"][-1]["error_type"], "RunInterrupted")
+        self.assertNotIn(b"discard-me", raw)
+
+    def test_interrupted_inventory_keeps_receipts_and_full_report_can_recover(self):
+        results = e10.Results(self.root)
+        dependencies = {"assessment": "matched_operator_receipts", "manifest_sha256": "a" * 64,
+                        "install_sha256": "b" * 64}
+        inventory = {"extra": "x" * e10.LIMIT}
+        results.data["sdk_identity"] = {"dependencies": dependencies, "installed": inventory}
+        with self.assertRaises(e10.RunInterrupted), results.case("expiry"):
+            raise e10.RunInterrupted()
+        report = self.root / "results.json"
+        data = json.loads(report.read_bytes())
+        self.assertEqual(data["sdk_identity"], {"dependencies": dependencies})
+        self.assertEqual(data["report_truncated"]["error_type"], "RunInterrupted")
+        self.assertEqual(data["cases"]["expiry"]["result"], "FAIL")
+        inventory["extra"] = "1.0"
+        results.save()
+        recovered = json.loads(report.read_bytes())
+        self.assertNotIn("report_truncated", recovered)
+        self.assertEqual(recovered["sdk_identity"]["installed"], inventory)
+        self.assertEqual(recovered["result"], "FAIL")
+
     def test_save_checks_the_final_size_before_replacing_a_report(self):
         results = e10.Results(self.root)
         results.save()

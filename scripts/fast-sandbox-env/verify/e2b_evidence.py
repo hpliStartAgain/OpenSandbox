@@ -188,6 +188,7 @@ class Results:
 
     def __init__(self, output):
         self.output = output
+        self._interruption = None
         # Reserve a quarter of the CI input limit for the 95 verdicts, receipts and run metadata.
         self.details_left = LIMIT * 3 // 4
         self.data = {"schema": "osep0027-e10a-v2", "run": "e10-" + secrets.token_hex(12),
@@ -220,6 +221,9 @@ class Results:
                 outcome["reason"] = str(exc)
             self.data.setdefault("first_failure", {"case": name, "error_type": type(exc).__name__})
             if isinstance(exc, RunInterrupted) or not isinstance(exc, Exception):
+                # Cleanup and runner finalization can save again while unwinding.
+                if self._interruption is None:
+                    self._interruption = {"case": name, "error_type": type(exc).__name__}
                 raise
         else:
             outcome = {"result": "PASS"}
@@ -249,6 +253,23 @@ class Results:
                 self.data["cases"][name] = outcome
             self.save()
 
+    def _interrupted_report(self):
+        """Preserve verdicts on overflow without mutating the live cleanup record."""
+        # Keep the original, budgeted case details. Retry history, external event
+        # arrays and the installed package inventory can exceed the remaining space.
+        keys = ("schema", "run", "started_at", "sdk", "http_version", "request_retries", "connection_retries",
+                "denominator", "core_cases", "total_cases", "claim", "result", "counts", "coverage",
+                "first_failure", "runner_failure", "first_create_cache_state", "process_mode", "versions",
+                "timeout_policy", "tls_ca_sha256", "measured_shim_sha256", "spec_sha256")
+        report = {key: self.data[key] for key in keys if key in self.data}
+        report["report_truncated"] = dict(self._interruption, reason="evidence report size limit")
+        report["cases"] = {name: {k: v for k, v in row.items() if k != "later_attempts"}
+                           for name, row in self.data["cases"].items()}
+        if "sdk_identity" in self.data:
+            report["sdk_identity"] = {k: v for k, v in self.data["sdk_identity"].items()
+                                      if k in ("source_sha256", "record_sha256", "dependencies")}
+        return report
+
     def save(self):
         cases = self.data["cases"]
         require(isinstance(cases, dict) and cases.keys() == set(CASES), "invalid case set")
@@ -265,6 +286,8 @@ class Results:
                 for status in self.STATUSES}
         # Measure the exact wire bytes before touching the last complete report.
         payload = (json.dumps(self.data, allow_nan=False) + "\n").encode("ascii")
+        if len(payload) > LIMIT and self._interruption is not None:
+            payload = (json.dumps(self._interrupted_report(), allow_nan=False) + "\n").encode("ascii")
         require(len(payload) <= LIMIT, "evidence report size limit")
         temp = self.output / "results.tmp"
         temp.write_bytes(payload)
