@@ -236,6 +236,114 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(os.environ["SSL_CERT_FILE"], "unchanged")
                 self.assertEqual(tls["ca_file"], str(source))
 
+    def test_tls_snapshot_requires_a_private_output_directory(self):
+        source = self.root / "operator.pem"
+        source.write_text("public fixture CA")
+        public = self.root / "public"
+        public.mkdir()
+        public.chmod(0o755)
+        link = self.root / "alias"
+        link.symlink_to(self.root, target_is_directory=True)
+        for directory in (public, link):
+            with self.subTest(directory=directory), patch.object(e10.ssl, "create_default_context") as validate:
+                with self.assertRaisesRegex(e10.CheckFailed, "private TLS"):
+                    e10.pin_tls_ca({"ca_file": str(source)}, directory)
+                validate.assert_not_called()
+                self.assertFalse(list(directory.glob("ca-*.pem")))
+
+    def test_tls_observation_must_match_preflight_after_source_replacement(self):
+        spec, _ = self.lab()
+        source = self.root / "operator.pem"
+        source.write_text("public fixture CA")
+        spec.update(listen_ports={"adapter": 18084, "router": 18085}, tls={
+            "api_url": "https://lab.test/compat/e2b", "sandbox_url": "https://lab.test",
+            "ca_file": str(source)})
+        results = e10.Results(self.root)
+        with patch.object(e10.ssl, "create_default_context"):
+            e10.preflight(spec, results)
+        pinned = Path(spec["tls"]["ca_file"])
+        original = pinned.read_bytes()
+        source.write_text("operator input changed")
+        with results.case("tls-sdk") as details:
+            details["ca_sha256"] = e10.digest(pinned)
+        self.assertEqual(results.data["cases"]["tls-sdk"]["result"], "PASS")
+        pinned.write_bytes(original + b"\n")
+        with results.case("tls-sdk") as details:
+            details["ca_sha256"] = e10.digest(pinned)
+        pinned.write_bytes(original)
+        with results.case("tls-sdk") as details:
+            details["ca_sha256"] = e10.digest(pinned)
+        data = json.loads((self.root / "results.json").read_bytes())
+        row = data["cases"]["tls-sdk"]
+        self.assertEqual(row["result"], "FAIL")
+        self.assertEqual(row["reason"], "TLS CA differs from preflight")
+        self.assertNotEqual(row["ca_sha256"], data["tls_ca_sha256"])
+        self.assertEqual(row["later_attempts"][0]["result"], "PASS")
+        self.assertEqual(data["coverage"]["T3"]["FAIL"], 1)
+
+    def test_tls_observation_requires_both_measurements(self):
+        for expected, actual in ((None, None), ("a" * 64, None), (None, "b" * 64)):
+            with self.subTest(expected=expected, actual=actual):
+                results = e10.Results(self.root)
+                results.data["tls_ca_sha256"] = expected
+                with results.case("tls-sdk") as details:
+                    if actual:
+                        details["ca_sha256"] = actual
+                self.assertEqual(results.data["cases"]["tls-sdk"]["result"], "FAIL")
+
+    def test_serialized_report_budget_includes_other_cases_and_retries(self):
+        for values in (["x" * 1040000], ["x" * 400000, "α" * 110000]):
+            with self.subTest(cases=len(values)):
+                results = e10.Results(self.root)
+                if len(values) > 1:
+                    with results.case("expiry") as details:
+                        details["sample"] = values[0]
+                with results.case("first-sdk-loop") as details:
+                    details.update(cache_state="hot", sample=values[-1])
+                with results.case("first-sdk-loop") as details:
+                    details.update(cache_state="hot", step="retry")
+                with results.case("operator-cleanup"):
+                    pass
+                raw = (self.root / "results.json").read_bytes()
+                self.assertLessEqual(len(raw), e10.LIMIT)
+                data = json.loads(raw)
+                row = data["cases"]["first-sdk-loop"]
+                self.assertEqual(row["result"], "FAIL")
+                self.assertEqual(row["reason"], "case details exceed report budget")
+                self.assertNotIn("sample", row)
+                self.assertEqual(row["cache_state"], "hot")
+                self.assertEqual(row["later_attempts"][0]["result"], "PASS")
+                self.assertEqual(data["cases"]["operator-cleanup"]["result"], "PASS")
+                self.assertEqual(data["first_failure"]["case"], "first-sdk-loop")
+                self.assertEqual(data["counts"]["FAIL"], 1)
+                if len(values) > 1:
+                    self.assertEqual(data["cases"]["expiry"]["sample"], values[0])
+
+    def test_oversize_diagnostic_preserves_failure_and_interrupt(self):
+        results = e10.Results(self.root)
+        with results.case("expiry") as details:
+            details["sample"] = "x" * 1040000
+            raise e10.CheckFailed("expired early")
+        with self.assertRaises(e10.RunInterrupted), results.case("expiry") as details:
+            details["sample"] = "x" * 1040000
+            raise e10.RunInterrupted()
+        raw = (self.root / "results.json").read_bytes()
+        self.assertLessEqual(len(raw), e10.LIMIT)
+        row = json.loads(raw)["cases"]["expiry"]
+        self.assertEqual(row["reason"], "expired early")
+        self.assertNotIn("sample", row)
+        self.assertEqual(row["later_attempts"][0]["error_type"], "RunInterrupted")
+
+    def test_save_checks_the_final_size_before_replacing_a_report(self):
+        results = e10.Results(self.root)
+        results.save()
+        prior = (self.root / "results.json").read_bytes()
+        results.data["unexpected"] = "x" * e10.LIMIT
+        with self.assertRaisesRegex(e10.CheckFailed, "report size limit"):
+            results.save()
+        self.assertEqual((self.root / "results.json").read_bytes(), prior)
+        self.assertFalse((self.root / "results.tmp").exists())
+
     def test_case_details_cannot_override_verdict_timing_or_attempts(self):
         results = e10.Results(self.root)
         injected = dict(result="PASS", error_type="untrusted", reason="untrusted", elapsed_s=-1,

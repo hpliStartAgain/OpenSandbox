@@ -20,6 +20,7 @@ import platform
 import re
 import secrets
 import ssl
+import stat
 import sys
 import tempfile
 import time
@@ -187,6 +188,8 @@ class Results:
 
     def __init__(self, output):
         self.output = output
+        # Reserve a quarter of the CI input limit for the 95 verdicts, receipts and run metadata.
+        self.details_left = LIMIT * 3 // 4
         self.data = {"schema": "osep0027-e10a-v2", "run": "e10-" + secrets.token_hex(12),
                      "started_at": datetime.now(timezone.utc).isoformat(),
                      "sdk": SDK_VERSION, "http_version": "1.1", "request_retries": 0,
@@ -205,6 +208,11 @@ class Results:
         details = {}
         try:
             yield details
+            if name == "tls-sdk":
+                # The runner hashes the SDK's configured CA again after its HTTPS command.
+                expected = self.data.get("tls_ca_sha256")
+                require(isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected)
+                        and details.get("ca_sha256") == expected, "TLS CA differs from preflight")
         except BaseException as exc:
             # SDK, urllib and subprocess exceptions can embed credentials/URLs.
             outcome = {"result": "FAIL", "error_type": type(exc).__name__}
@@ -219,11 +227,20 @@ class Results:
             # Only the recorder owns the verdict, diagnostics, duration and retry history.
             outcome["elapsed_s"] = round(time.monotonic() - started, 3)
             try:
-                outcome.update(snapshot_details({k: v for k, v in details.items() if k not in self.RESERVED}))
-            except CheckFailed:
+                observed = snapshot_details({k: v for k, v in details.items() if k not in self.RESERVED})
+                if observed:
+                    size = len(json.dumps(observed, allow_nan=False))
+                    require(size <= self.details_left, "case details exceed report budget")
+                    self.details_left -= size
+                    outcome.update(observed)
+            except CheckFailed as error:
+                # CI needs the original hot/cold observation even when other details are discarded.
+                cache = details.get("cache_state")
+                if name == "first-sdk-loop" and type(cache) is str and cache in ("cold", "hot"):
+                    outcome["cache_state"] = cache
                 # Invalid observations cannot turn a failure or interrupt into a different fault.
                 if outcome["result"] == "PASS":
-                    outcome.update(result="FAIL", error_type="CheckFailed", reason="invalid case details")
+                    outcome.update(result="FAIL", error_type="CheckFailed", reason=str(error))
                     self.data.setdefault("first_failure", {"case": name, "error_type": "CheckFailed"})
             previous = self.data["cases"][name]
             if previous["result"] == "FAIL":
@@ -246,8 +263,11 @@ class Results:
             self.data.setdefault("coverage", {})[group] = {
                 status: sum(self.data["cases"][name]["result"] == status for name in names)
                 for status in self.STATUSES}
+        # Measure the exact wire bytes before touching the last complete report.
+        payload = (json.dumps(self.data, allow_nan=False) + "\n").encode("ascii")
+        require(len(payload) <= LIMIT, "evidence report size limit")
         temp = self.output / "results.tmp"
-        temp.write_text(json.dumps(self.data, indent=2, allow_nan=False) + "\n")
+        temp.write_bytes(payload)
         temp.replace(self.output / "results.json")
 
 
@@ -356,6 +376,9 @@ def pin_tls_ca(tls, output):
     """Use one bounded copy of the public bundle for preflight and later SDK calls."""
     snapshot = None
     try:
+        directory = output.lstat()
+        require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == os.geteuid()
+                and directory.st_mode & 0o777 == 0o700, "private TLS output directory required")
         with Path(tls["ca_file"]).open("rb") as source:
             raw = source.read(LIMIT + 1)
         require(0 < len(raw) <= LIMIT and b"PRIVATE KEY-----" not in raw, "invalid TLS ca_file")
