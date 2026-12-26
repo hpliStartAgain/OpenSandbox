@@ -134,6 +134,13 @@ ENV_PID=$BASHPID
 OSB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MANIFESTS_DIR="$SCRIPT_DIR/manifests"
+# E10 is independent of normal provisioning and E9 template preparation.
+# Dispatch before loading shared defaults or contacting the environment.
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == "verify-e2b-compat" ]]; then
+	shift
+	exec bash "$SCRIPT_DIR/verify/e2b-compat.sh" "$@"
+fi
+
 # Heavy run-state belongs on a data volume, not the repo/root disk.
 if [[ -d /data ]] && [[ -z "${WORK:-}" ]]; then
 	WORK="/data/fast-sandbox-env"
@@ -6092,7 +6099,7 @@ down() {
 
 usage() {
 	cat <<'EOF'
-usage: integration-env.sh [--auto-clean] {up|verify-native|verify-overlaybd|verify-resourceaware|verify-credential-bound|bench-credential-bound|down|status|pool|sdk-e2e|idle-e2e|volumes-e2e}
+usage: integration-env.sh [--auto-clean] {up|verify-e2b-compat|verify-native|verify-overlaybd|verify-resourceaware|verify-credential-bound|bench-credential-bound|down|status|pool|sdk-e2e|idle-e2e|volumes-e2e}
 
   up       initialize the environment: fast-sandbox@pinned-commit images,
            two-node kind cluster (KVM), RustFS, control plane, firecracker
@@ -6103,6 +6110,7 @@ usage: integration-env.sh [--auto-clean] {up|verify-native|verify-overlaybd|veri
            source-built OpenSandbox server + ingress gateway. With
            IDLE_PAUSE=1: Redis + server [automation.idle_pause] + gateway
            activity/wake flags.
+  verify-e2b-compat  opt-in E2B observations in an existing lab (see scripts/fast-sandbox-env/verify/e2b-compat.md)
   verify-native    run the verify matrix against the native template
                    (create -> gateway route -> execd /ping, pause/resume,
                    vault, idle-pause, snapshot); requires `up`

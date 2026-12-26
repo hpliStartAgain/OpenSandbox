@@ -35,6 +35,8 @@ EGRESS_INTERCEPTION_MODE=all ./scripts/fast-sandbox-env/integration-env.sh verif
 ./scripts/fast-sandbox-env/integration-env.sh down            # teardown, host left clean
 ```
 
+For the optional `verify-e2b-compat` command, follow the [experimental E2B verification procedure](verify/e2b-compat.md). It requires a separate shim binary, an existing isolated lab and explicit opt-in.
+
 ### Interception modes (OSEP-0023)
 
 An empty `EGRESS_INTERCEPTION_MODE` leaves the public env item out of the Pool manifest and exercises the runtime default: credential-bound. The credential-bound verifier runs once, on the overlaybd verify lane (on the native lane only when `OCI_STACK=0`); exchange runs in both modes. Explicit `all` retains the control, Vault, MITM CA, exchange and snapshot checks. `verify-egress-mode` drains sandboxes and recreates the Pool with the requested mode using the existing templates. `verify-credential-bound` remains a bound-only alias and accepts the default too.
