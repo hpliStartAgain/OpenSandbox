@@ -39,20 +39,48 @@ import (
 	"github.com/alibaba/opensandbox/e2b-shim/pkg/service"
 )
 
+const drain = 3 * time.Second // Within the verifier's five-second termination window.
+
+var (
+	errArguments     = errors.New("invalid arguments")
+	errConfiguration = errors.New("invalid configuration")
+	errSetup         = errors.New("handler setup failed")
+)
+
+// The verifier discards stderr but records the exit code on startup failure.
+// Keep the messages independent of all input values and wrapped errors.
+func failure(err error) (int, string) {
+	var op *net.OpError
+	switch {
+	case errors.Is(err, errArguments):
+		return 2, errArguments.Error()
+	case errors.Is(err, errConfiguration):
+		return 3, errConfiguration.Error()
+	case errors.As(err, &op) && op.Op == "listen":
+		return 4, "listener bind failed"
+	case errors.Is(err, errSetup):
+		return 5, errSetup.Error()
+	case errors.Is(err, context.DeadlineExceeded):
+		return 6, "shutdown incomplete"
+	default:
+		return 1, "serve failed"
+	}
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := run(ctx, os.Args[1:])
 	stop()
 	if err != nil {
-		// Do not print arguments, config contents, addresses or wrapped errors.
-		fmt.Fprintln(os.Stderr, "Gate 1a lab failed to start or stop cleanly")
-		os.Exit(1)
+		code, message := failure(err)
+		fmt.Fprintln(os.Stderr, "Gate 1a lab:", message)
+		os.Exit(code)
 	}
 }
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] != "serve" {
-		return errors.New("single-process serve required")
+		return errArguments
 	}
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -60,24 +88,24 @@ func run(ctx context.Context, args []string) error {
 	control := flags.String("listen", "", "adapter address")
 	data := flags.String("router-listen", "", "router address")
 	if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 || *path == "" {
-		return errors.New("invalid arguments")
+		return errArguments
 	}
 	for _, address := range []string{*control, *data} {
 		ap, err := netip.ParseAddrPort(address)
 		if err != nil || ap.Addr().String() != "127.0.0.1" || ap.Port() < 1024 || ap.String() != address {
-			return errors.New("unprivileged IPv4 loopback listener required")
+			return errArguments
 		}
 	}
 	if *control == *data {
-		return errors.New("distinct listeners required")
+		return errArguments
 	}
 	cfg, err := config.Load(config.Source{Path: *path, Listen: control, LookupEnv: labEnv})
 	if err != nil {
-		return err
+		return errConfiguration
 	}
 	endpoint, err := url.Parse(cfg.NativeAPIURL)
 	if err != nil || endpoint.Hostname() != "127.0.0.1" || endpoint.Port() == "" || endpoint.EscapedPath() != "/v1" {
-		return errors.New("loopback native API required")
+		return errConfiguration
 	}
 	// Bind both before serving either. A port collision must leave no partial lab.
 	api, err := net.Listen("tcp4", *control)
@@ -118,24 +146,22 @@ func withHealth(next http.Handler) http.Handler {
 func serve(ctx context.Context, cfg *config.Config, api, sandbox net.Listener) error {
 	client, err := native.NewClient(native.ClientConfig{BaseURL: cfg.NativeAPIURL, APIKey: cfg.NativeAPIKey})
 	if err != nil {
-		return err
+		return errSetup
 	}
 	routes, err := router.New(router.Options{Config: cfg, Native: client})
 	if err != nil {
-		return err
+		return errSetup
 	}
 	control, err := adapter.New(adapter.Options{
 		Config: cfg, Native: client, Initializer: envdinit.New(nil), Admission: routes,
 	})
 	if err != nil {
-		return err
+		return errSetup
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 2)
-	// Leave headroom within the verifier's five-second termination deadline.
-	const drain = 3 * time.Second
 	go func() { done <- service.Serve(ctx, api, withHealth(control), drain) }()
 	go func() { done <- service.Serve(ctx, sandbox, withHealth(routes), drain) }()
 	first := <-done

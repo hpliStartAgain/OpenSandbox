@@ -40,7 +40,7 @@ func settings(t *testing.T, base string) string {
 	t.Setenv("E10_NATIVE_API_KEY", "test-native-key")
 	t.Setenv("E10_ADAPTER_KEY", "test-adapter-key")
 	t.Setenv("E10_HMAC_KEY", "test-hmac-key")
-	t.Setenv("E2B_SHIM_NATIVE_API_URL", "http://example.invalid")
+	t.Setenv("E2B_SHIM_NATIVE_API_URL", "invalid-ambient-override")
 	t.Setenv("E2B_SHIM_ADAPTER_API_KEY", "unrelated")
 	body := fmt.Sprintf(`{
         "native_api_url":%q, "compat_prefix":"/compat/e2b/",
@@ -66,6 +66,26 @@ func listener(t *testing.T) net.Listener {
 	}
 	t.Cleanup(func() { ln.Close() })
 	return ln
+}
+
+func TestFailureReportsOnlyTheStage(t *testing.T) {
+	for _, tc := range []struct {
+		err     error
+		code    int
+		message string
+	}{
+		{errors.New("private"), 1, "serve failed"},
+		{errArguments, 2, "invalid arguments"},
+		{errConfiguration, 3, "invalid configuration"},
+		{&net.OpError{Op: "listen", Err: errors.New("private address")}, 4, "listener bind failed"},
+		{errSetup, 5, "handler setup failed"},
+		{errors.Join(context.DeadlineExceeded, errors.New("private")), 6, "shutdown incomplete"},
+	} {
+		code, message := failure(tc.err)
+		if code != tc.code || message != tc.message {
+			t.Errorf("unexpected diagnostic for exit code %d", tc.code)
+		}
+	}
 }
 
 func TestOnlyServeOnDistinctLoopbackPorts(t *testing.T) {
@@ -136,7 +156,77 @@ func TestHealthDoesNotCleanOrRedirectOtherPaths(t *testing.T) {
 	}
 }
 
+func startLab(t *testing.T, nativeURL string) (client *http.Client, control, router string, stop func() error) {
+	t.Helper()
+	// Reserve two distinct addresses, then give the verifier's actual
+	// command-line entrypoint both ports to bind.
+	file := settings(t, nativeURL)
+	api, data := listener(t), listener(t)
+	control = "http://" + api.Addr().String()
+	router = "http://" + data.Addr().String()
+	args := []string{"serve", "--config", file, "--listen", api.Addr().String(), "--router-listen", data.Addr().String()}
+	api.Close()
+	data.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	var runErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runErr = run(ctx, args)
+	}()
+	stop = func() error {
+		t.Helper()
+		cancel()
+		select {
+		case <-done:
+			return runErr
+		case <-time.After(5 * time.Second):
+			t.Fatal("listeners exceeded the verifier's stop deadline")
+			return nil
+		}
+	}
+	t.Cleanup(func() { _ = stop() })
+
+	// The client must outlive server cancellation. A shared request
+	// context would hide a listener that never closes its active stream.
+	client = &http.Client{Timeout: 8 * time.Second}
+	ready, release := context.WithTimeout(t.Context(), 5*time.Second)
+	defer release()
+	for {
+		probe, err := http.NewRequestWithContext(ready, "GET", control+"/healthz", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp, err := client.Do(probe); err == nil {
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatal("adapter liveness failed")
+			}
+			break
+		}
+		select {
+		case <-done:
+			t.Fatal("lab exited during startup")
+		case <-ready.Done():
+			t.Fatal("adapter listener did not start")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return client, control, router, stop
+}
+
 func TestCreateStreamAndDeleteShareAdmission(t *testing.T) {
+	exerciseLab(t, false)
+}
+
+func TestShutdownWithActiveStream(t *testing.T) {
+	exerciseLab(t, true)
+}
+
+func exerciseLab(t *testing.T, shutdown bool) {
+	t.Helper()
 	daemon := fakeenvd.New(fakeenvd.Config{})
 	streamClosed := make(chan struct{})
 	guest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -149,7 +239,7 @@ func TestCreateStreamAndDeleteShareAdmission(t *testing.T) {
 		}
 		daemon.ServeHTTP(w, r)
 	}))
-	defer guest.Close()
+	t.Cleanup(guest.Close)
 	backend := fakenative.New(fakenative.Config{APIKey: "test-native-key", BasePath: "/v1",
 		DefaultTemplates: []fakenative.TemplateSpec{{ID: "native-base", Ready: true, InitialState: native.StateRunning}}})
 	backend.SetEndpoint("sbx-1", adapter.EnvdPort, native.Endpoint{URL: guest.URL})
@@ -165,36 +255,11 @@ func TestCreateStreamAndDeleteShareAdmission(t *testing.T) {
 		}
 		backend.Handler().ServeHTTP(w, r)
 	}))
-	defer server.Close()
-	cfg, err := config.Load(config.Source{Path: settings(t, server.URL+"/v1"), LookupEnv: labEnv})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.NativeAPIURL != server.URL+"/v1" {
-		t.Fatal("ambient override changed native URL")
-	}
-	api, data := listener(t), listener(t)
-	control := "http://" + api.Addr().String()
-	router := "http://" + data.Addr().String()
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { done <- serve(ctx, cfg, api, data) }()
-	defer func() {
-		cancel()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Error(err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Error("listeners did not stop")
-		}
-	}()
-
-	client := http.Client{Timeout: 5 * time.Second}
+	t.Cleanup(server.Close)
+	client, control, router, stop := startLab(t, server.URL+"/v1")
 	request := func(method, target, body string, headers http.Header, status int) *http.Response {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, method, target, strings.NewReader(body))
+		req, err := http.NewRequestWithContext(t.Context(), method, target, strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -225,7 +290,7 @@ func TestCreateStreamAndDeleteShareAdmission(t *testing.T) {
 	}
 	resp := request("POST", url, payload, key, 201)
 	var created struct{ SandboxID, EnvdAccessToken string }
-	err = json.NewDecoder(resp.Body).Decode(&created)
+	err := json.NewDecoder(resp.Body).Decode(&created)
 	resp.Body.Close()
 	if err != nil || created.SandboxID != "sbx-1" || created.EnvdAccessToken == "" || daemon.EnvVars()["MARK"] != "lab" {
 		t.Fatal("create did not initialize the expected daemon")
@@ -236,9 +301,35 @@ func TestCreateStreamAndDeleteShareAdmission(t *testing.T) {
 	request("GET", router+"/metrics", "", headers, 200).Body.Close()
 	stream := request("GET", router+"/stream", "", headers, 200)
 	defer stream.Body.Close()
+	if shutdown {
+		started := time.Now()
+		err := stop()
+		elapsed := time.Since(started)
+		if !errors.Is(err, context.DeadlineExceeded) || elapsed < 3*time.Second || elapsed >= 5*time.Second {
+			t.Fatalf("expected forced shutdown after the drain interval, elapsed %v", elapsed)
+		}
+		var timeout net.Error
+		if _, err := stream.Body.Read(make([]byte, 1)); err == nil || errors.Is(err, context.Canceled) ||
+			(errors.As(err, &timeout) && timeout.Timeout()) {
+			t.Fatal("stream did not close independently of client cancellation or timeout")
+		}
+		select {
+		case <-streamClosed:
+		case <-time.After(time.Second):
+			t.Fatal("envd request remained active")
+		}
+		if backend.Stats().Delete != 0 {
+			t.Fatal("stopping the lab deleted a sandbox")
+		}
+		t.Logf("active stream interrupted in %v", elapsed)
+		return
+	}
 	request("DELETE", control+"/compat/e2b/sandboxes/"+created.SandboxID, "", key, 204).Body.Close()
 	request("GET", router+"/metrics", "", headers, 502).Body.Close()
 	if s := backend.Stats(); s.Create != 1 || s.Delete != 1 || s.ActiveSandboxes != 0 {
 		t.Fatal("wrong lifecycle counts")
+	}
+	if err := stop(); err != nil {
+		t.Fatal("idle lab did not stop cleanly")
 	}
 }
