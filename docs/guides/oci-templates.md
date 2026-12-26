@@ -104,6 +104,8 @@ sandbox, err := opensandbox.CreateSandboxFromTemplate(ctx, config, tpl.TemplateI
 For S3-compatible object storage, pass an `s3://` destination and select `--format native` (`format="native"`), for example: `osb template create --image python:3.12 --publish s3://bucket/templates --format native`.
 :::
 
+For an isolated test with the experimental server that supports `injectExecd: false`, see [Build and verify an envd-only template](/guides/envd-only-templates).
+
 Deleting a template (`osb template delete <template-id>`) removes its catalog record and Kubernetes build resource; clean up pushed OCI blobs using your registry's retention policy.
 
 ### Track a build after a 503 response

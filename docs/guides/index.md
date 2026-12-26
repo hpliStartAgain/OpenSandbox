@@ -17,6 +17,7 @@ Manage sandbox startup, expiration, snapshots, and client-side warm pools:
 - [Rootfs-Only Snapshots](/guides/rootfs-only-snapshots) — Capture near-zero-downtime, CPU-portable disk snapshots on Fast Sandbox.
 - [QEMU VMState Snapshots](/guides/qemu-vmstate-snapshots) — Experimental process-level memory and device snapshots for QEMU workloads in `runc` containers.
 - [OCI Templates](/guides/oci-templates) — Build and publish Golden Image templates to an OCI registry with `osb template create`.
+- [Experimental envd-only Templates](/guides/envd-only-templates) — Verify two independent restores on an isolated Fast Sandbox test stack.
 - [Fast Sandbox Volumes](/guides/fast-sandbox-volumes) — Attach persistent `ext4` `virtio-blk` workspaces and shared read-only datasets to Fast Sandbox microVMs.
 - [Lifecycle Hooks](/guides/lifecycle-hooks) — Run declarative `preStart` setup commands and `periodic` background jobs.
 - [Client Pool](/guides/client-pool) — Maintain a client-side buffer of pre-created sandboxes for low-latency acquisition.

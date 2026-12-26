@@ -20,6 +20,8 @@ Requires a bare-metal Linux host with KVM (`/dev/kvm`), Docker, Go ≥ 1.25, cgr
 
 ## Usage
 
+The optional [`envd-only` action](../../docs/guides/envd-only-templates.md) runs on a separately provisioned test stack with the experimental server and a dedicated pool. It runs independently of `up` and the standard verification stages and leaves the default environment's CA configuration unchanged.
+
 ```bash
 ./scripts/fast-sandbox-env/integration-env.sh up              # environment: stack + pool + server/ingress + native template
 ./scripts/fast-sandbox-env/integration-env.sh verify-native   # native boot-path + egress-rules + rootfs-only snapshot verify (needs up)

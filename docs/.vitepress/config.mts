@@ -228,6 +228,7 @@ export default withMermaid(defineConfig({
               link: "/guides/qemu-vmstate-snapshots",
             },
             { text: "OCI Templates", link: "/guides/oci-templates" },
+            { text: "Experimental envd-only Templates", link: "/guides/envd-only-templates" },
             {
               text: "Fast Sandbox Volumes",
               link: "/guides/fast-sandbox-volumes",
