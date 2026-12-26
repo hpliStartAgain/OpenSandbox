@@ -1,0 +1,27 @@
+name: E2B Shim Real envd
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sdk-loop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Run the isolated SDK loop
+        working-directory: components/e2b-shim
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(docker info --format '{{.Architecture}}')" = x86_64
+          ./tests/real-envd/run.sh
