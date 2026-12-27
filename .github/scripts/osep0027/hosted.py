@@ -9,6 +9,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Run the fork's reviewed checks on a disposable GitHub-hosted x64 runner."""
+import fcntl
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import platform
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -48,7 +50,7 @@ SERVER = "http://127.0.0.1:18080"
 STATE = "/var/lib/fast-sandbox"
 STORE = "osep0027-rustfs"
 STEPS = ("host", "sources", "image", "stack", "node", "template", "prewarm",
-         "restores", "install", "cache", "sdk", "summary", "post_cache", "cleanup")
+         "restores", "install", "cache", "kvm_recheck", "sdk", "summary", "post_cache", "cleanup")
 
 
 def require(ok):
@@ -239,25 +241,76 @@ class Lab:
                                   ("free_gib", "cpus", "kvm_present", "tun_present")}), flush=True)
         require(space >= 20 and Path("/dev/net/tun").is_char_device() and Path("/dev/kvm").is_char_device())
         require(not Path(STATE).exists())
-        # The verifier runs as the runner account. An ioctl under sudo would
-        # give a false positive on hosts where that account cannot open KVM.
         packages = [pkg for tool, pkg in (("mkfs.xfs", "xfsprogs"), ("setfacl", "acl")) if not shutil.which(tool)]
         if packages:
             self.execute("sudo", "-n", "apt-get", "-qq", "update", seconds=180)
             self.execute("sudo", "-n", "apt-get", "-qq", "install", "-y", *packages, seconds=180)
-        if not os.access("/dev/kvm", os.R_OK | os.W_OK):
-            self.execute("sudo", "-n", "setfacl", "-m", f"u:{os.getuid()}:rw", "/dev/kvm")
-        self.execute(sys.executable, "-IS", "-c",
-                     "import fcntl, os\nfd = os.open('/dev/kvm', os.O_RDWR)\n"
-                     "if fcntl.ioctl(fd, 0xAE00, 0) != 12: raise SystemExit(1)\n"
-                     "os.close(fcntl.ioctl(fd, 0xAE01, 0))\nos.close(fd)")
-        self.report["kvm_create_vm"] = True
-        print("KVM_CREATE_VM PASS", flush=True)
+        self.probe_kvm()
         require(self.execute("docker", "info", "--format", "{{.CgroupVersion}}", read=True).strip() == b"2")
         require(not self.execute("docker", "ps", "-aq", read=True).strip())
         if "xfs" not in Path("/proc/filesystems").read_text().split():
             self.execute("sudo", "-n", "modprobe", "xfs")
         self.finish()
+
+    def settle_devices(self):
+        # A non-root settle is a diagnostic, not a barrier for future events.
+        try:
+            return self.execute("udevadm", "settle", "--timeout=10", seconds=15, check=False) == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def probe_kvm(self, *, before_sdk=False):
+        prefix = "sdk_" if before_sdk else ""
+        if before_sdk:
+            self.report["sdk_kvm_settled"] = self.settle_devices()
+        self.report["kvm_failure_step"] = "identity"
+        device = os.lstat("/dev/kvm")
+        require(stat.S_ISCHR(device.st_mode))
+        if before_sdk:
+            require(device.st_rdev == self.kvm_device)
+        else:
+            self.kvm_device = device.st_rdev
+        mode = device.st_mode & 0o777
+        self.report[prefix + "kvm_mode"] = format(mode, "03o")
+        accessible = os.access("/dev/kvm", os.R_OK | os.W_OK)
+        self.report[prefix + "kvm_access_before_acl"] = accessible
+        if not accessible:
+            self.report["kvm_failure_step"] = "grant"
+            self.execute("sudo", "-n", "setfacl", "--no-mask", "-m", f"u:{os.getuid()}:rw", "/dev/kvm")
+            self.report["kvm_failure_step"] = "identity"
+            current = os.lstat("/dev/kvm")
+            require(stat.S_ISCHR(current.st_mode) and current.st_rdev == self.kvm_device
+                    and os.path.samestat(device, current))
+            self.report["kvm_failure_step"] = "mode-changed"
+            require(current.st_mode & 0o777 == mode)
+            self.report["kvm_failure_step"] = "grant-ineffective"
+            require(os.access("/dev/kvm", os.R_OK | os.W_OK))
+
+        # Only the initial host probe creates a VM. Creating one immediately
+        # before verification could trigger a new device change event.
+        self.report["kvm_failure_step"] = "open"
+        fd = os.open("/dev/kvm", os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            self.report["kvm_failure_step"] = "identity"
+            require(os.path.samestat(device, os.fstat(fd)))
+            self.report["kvm_failure_step"] = "api-version"
+            require(fcntl.ioctl(fd, 0xAE00, 0) == 12)
+            if not before_sdk:
+                self.report["kvm_failure_step"] = "create-vm"
+                os.close(fcntl.ioctl(fd, 0xAE01, 0))
+        finally:
+            os.close(fd)
+        if before_sdk:
+            self.report["kvm_failure_step"] = "recheck"
+            require(os.access("/dev/kvm", os.R_OK | os.W_OK))
+            self.report["sdk_kvm_open"] = True
+        else:
+            self.report["kvm_create_vm"] = True
+            print("KVM_CREATE_VM PASS", flush=True)
+            self.report["kvm_settled"] = self.settle_devices()
+            time.sleep(1)
+            self.report["kvm_access_after_vm"] = os.access("/dev/kvm", os.R_OK | os.W_OK)
+        del self.report["kvm_failure_step"]
 
     def stack_env(self):
         return {
@@ -464,6 +517,9 @@ class Lab:
         require(self.cache() == self.cache_proof)
         self.report["cache_observed"] = self.cache_proof
         self.finish()
+        self.begin("kvm_recheck")
+        self.probe_kvm(before_sdk=True)
+        self.finish()
         self.begin("sdk")
         output = self.root / "results"
         rc = self.execute("bash", self.checks / "verify/e2b-compat.sh", "--spec", self.venv / "run.json",
@@ -476,11 +532,13 @@ class Lab:
         self.begin("summary")
         source = output / "results.json"
         target = self.public / "gate/summary.json"
+        self.report["verifier_diagnostics"] = "unavailable"
+        data, checksum = read_results(source)
+        self.report["verifier_diagnostics"] = verifier_diagnostics(data)
         self.execute(sys.executable, "-IS", self.install, "summary", "--source", source, "--target", target,
                      "--install-report", self.venv / "install.json", "--cache-state", self.mode)
         summary = json.loads(target.read_bytes())
-        require(sha(source) == summary["results_sha256"])
-        data = json.loads(source.read_bytes())
+        require(checksum == summary["results_sha256"] == sha(source))
         self.report["first_sdk_loop"] = first_details(data["cases"]["first-sdk-loop"])
         self.report["truncated"] = "report_truncated" in data
         self.report["counts"] = summary["counts"]
@@ -529,6 +587,104 @@ class Lab:
                 and self.report["inotify_restored"])
         self.finish()
         return 0
+
+
+def read_results(source):
+    # Read one bounded snapshot. Only the validated export can grant verdicts.
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs))
+        return result
+
+    require(source.is_file() and not source.is_symlink())
+    with source.open("rb") as stream:
+        raw = stream.read((1 << 20) + 1)
+    require(len(raw) <= 1 << 20)
+    data = json.loads(raw, object_pairs_hook=unique)
+    require(isinstance(data, dict) and isinstance(data.get("cases"), dict))
+    return data, hashlib.sha256(raw).hexdigest()
+
+
+def failure_label(row):
+    reason = row.get("reason")
+    if not isinstance(reason, str):
+        return "other"
+    return {
+        "Linux/amd64 required": "platform",
+        "accessible KVM required": "kvm-access",
+        "pinned SDK required": "sdk-version",
+        "native credential required": "native-credential",
+        "resource ID": "resource-id",
+        "CI cache state mismatch": "cache-state",
+        "shim binary required": "shim-binary",
+        "shim digest mismatch": "shim-digest",
+        "pinned envd required": "envd-version",
+        "profile maximum exceeds native limit": "native-timeout",
+        "shadowed SDK": "sdk-origin",
+        "SDK source mismatch": "sdk-source",
+        "unexpected SDK version": "sdk-version",
+        "duplicate installed distribution": "duplicate-package",
+        "dependency runtime": "dependency-runtime",
+        "pip report version": "pip-version",
+        "pinned SDK wheel required": "sdk-wheel",
+        "pip report differs from wheel lock": "install-receipt",
+        "installed set differs from wheel lock": "installed-packages",
+        "shim exited": "shim-exit",
+        "listener readiness timeout": "listener-timeout",
+        "first command result": "first-command",
+        "HTTP body limit": "http-body-limit",
+        "native allocation missing": "native-missing",
+        "native ownership mismatch": "native-owner",
+        "native case mismatch": "native-case",
+        "native allocation not Running": "native-state",
+        "CR UID format": "cr-uid",
+        "native CR missing": "cr-missing",
+        "native interval observation": "native-interval",
+        "unclamped native interval": "native-ttl",
+        "runtime UID required": "runtime-uid",
+        "unconfigured runtime node": "runtime-node",
+        "exactly one node must contain both running UID paths": "runtime-location",
+        "VMM identity": "vmm-identity",
+        "native observation failed": "native-observation",
+        "runtime observer failed": "runtime-observer",
+        "running VMM positive control": "running-vmm",
+        "private directory required": "private-directory",
+        "first file roundtrip": "file-roundtrip",
+        "first SDK kill acceptance": "kill",
+        "late resource release": "release-late",
+        "resource release observation budget": "release-timeout",
+    }.get(reason, "other")
+
+
+def verifier_diagnostics(data):
+    # Keep only known SDK and observer exception names. Messages, paths,
+    # payloads and credentials stay in the private results file.
+    allowed = (
+        "SandboxException", "TimeoutException", "InvalidArgumentException", "NotEnoughSpaceException",
+        "NotFoundException", "FileNotFoundException", "SandboxNotFoundException", "SandboxNotRunningException",
+        "SandboxUnreachableException", "AuthenticationException", "RateLimitException", "ServiceBusyException",
+        "CommandExitException", "TemplateException", "Exception",
+        "ConnectError", "ConnectTimeout", "ReadTimeout", "ReadError", "WriteError",
+        "RemoteProtocolError", "LocalProtocolError",
+        "CalledProcessError", "TimeoutExpired", "URLError", "JSONDecodeError", "KeyError",
+        "PackageNotFoundError", "RunInterrupted", "CheckFailed", "ConnectionError", "TimeoutError",
+        "FileNotFoundError", "PermissionError", "OSError", "ImportError", "ModuleNotFoundError",
+    )
+    result = {}
+    for name in ("preflight", "first-sdk-loop", "runner_failure"):
+        row = data.get(name) if name == "runner_failure" else data["cases"].get(name)
+        if not isinstance(row, dict) or (name != "runner_failure" and row.get("result") != "FAIL"):
+            continue
+        error = row.get("error_type")
+        entry = {"error_type": error if error in allowed else "other", "check": failure_label(row)}
+        if name == "runner_failure":
+            phase = row.get("phase")
+            phases = ("preflight", "sdk-import", "shim-setup", "functional", "shim-stop")
+            entry["phase"] = phase if phase in phases else "other"
+        if name == "first-sdk-loop":
+            entry["step"] = first_details(row).get("step", "other")
+        result[name] = entry
+    return result
 
 
 def safe_step(name):

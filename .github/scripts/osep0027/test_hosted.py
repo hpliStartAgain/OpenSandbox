@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import stat
 import tarfile
 import tempfile
 import unittest
@@ -276,6 +277,192 @@ class HostedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.lab.verify()
         self.lab.execute.assert_not_called()
+
+    def setup_probe(self):
+        self.lab.kvm_device = 12
+        self.lab.cache_proof = {"generation": 1}
+        self.lab.cache = Mock(return_value=self.lab.cache_proof)
+        self.lab.execute = Mock(return_value=0)
+        self.device = Mock(st_mode=stat.S_IFCHR | 0o660, st_rdev=12, st_dev=1, st_ino=42)
+        def replace(target, **kwargs):
+            context = patch(target, **kwargs)
+            self.addCleanup(context.stop)
+            return context.start()
+        replace("time.sleep")
+        self.access = replace("os.access", return_value=True)
+        self.lstat = replace("os.lstat", return_value=self.device)
+        self.open = replace("os.open", return_value=23)
+        self.close = replace("os.close")
+        self.fstat = replace("os.fstat", return_value=self.device)
+        self.ioctl = replace("fcntl.ioctl", return_value=12)
+
+    def test_vm_event_can_drop_access_before_the_sdk(self):
+        self.setup_probe()
+        self.access.side_effect = [True, False, False, True, True]
+        self.ioctl.side_effect = [12, 24, 12]
+        self.lab.probe_kvm()
+        self.lab.probe_kvm(before_sdk=True)
+        self.assertEqual([c.args[1] for c in self.ioctl.call_args_list], [0xAE00, 0xAE01, 0xAE00])
+        self.assertEqual([c.args[0] for c in self.close.call_args_list], [24, 23, 23])
+        self.assertEqual([c.args for c in self.lab.execute.call_args_list], [
+            ("udevadm", "settle", "--timeout=10"),
+            ("udevadm", "settle", "--timeout=10"),
+            ("sudo", "-n", "setfacl", "--no-mask", "-m", f"u:{os.getuid()}:rw", "/dev/kvm"),
+        ])
+        report = self.lab.report
+        self.assertTrue(report["kvm_create_vm"])
+        self.assertFalse(report["kvm_access_after_vm"])
+        self.assertFalse(report["sdk_kvm_access_before_acl"])
+        self.assertTrue(report["sdk_kvm_open"])
+        self.assertNotIn("sdk_kvm_create_vm", report)
+        self.assertNotIn("kvm_failure_step", report)
+
+    def test_settle_is_only_an_observation(self):
+        self.setup_probe()
+        self.lab.execute.return_value = 1
+        self.lab.probe_kvm(before_sdk=True)
+        self.assertFalse(self.lab.report["sdk_kvm_settled"])
+        self.lab.execute.assert_called_once_with("udevadm", "settle", "--timeout=10", seconds=15, check=False)
+        self.ioctl.assert_called_once_with(23, 0xAE00, 0)
+
+    def assert_probe_stops(self, step):
+        with self.assertRaises((ValueError, OSError)):
+            self.lab.verify()
+        self.assertEqual(self.lab.report["kvm_failure_step"], step)
+        self.assertEqual(self.lab.report["steps"]["kvm_recheck"], "FAIL")
+        self.assertEqual(self.lab.report["steps"]["sdk"], "NOT_RUN")
+        self.assertNotIn("verifier_exit", self.lab.report)
+
+    def test_sdk_probe_rejects_device_changes_before_grant(self):
+        self.setup_probe()
+        self.access.return_value = False
+        for kind, number in ((stat.S_IFCHR, 13), (stat.S_IFLNK, 12), (stat.S_IFREG, 12)):
+            self.lstat.return_value = Mock(st_mode=kind, st_rdev=number)
+            self.assert_probe_stops("identity")
+        self.assertTrue(all(c.args[0] == "udevadm" for c in self.lab.execute.call_args_list))
+        self.open.assert_not_called()
+
+    def test_sdk_probe_rejects_ineffective_or_expanded_access(self):
+        self.setup_probe()
+        self.access.return_value = False
+        self.lab.execute.side_effect = [0, OSError("private")]
+        self.assert_probe_stops("grant")
+        self.lab.execute.side_effect = None
+        self.assert_probe_stops("grant-ineffective")
+        self.access.side_effect = [False, True]
+        self.lstat.side_effect = [self.device, Mock(st_mode=stat.S_IFCHR | 0o666, st_rdev=12, st_dev=1, st_ino=42)]
+        self.assert_probe_stops("mode-changed")
+        self.open.assert_not_called()
+
+    def test_sdk_probe_stops_on_open_or_version_failure(self):
+        self.setup_probe()
+        self.open.side_effect = PermissionError("private")
+        self.assert_probe_stops("open")
+        self.open.side_effect = None
+        self.ioctl.return_value = 11
+        self.assert_probe_stops("api-version")
+        self.close.assert_called_once_with(23)
+        self.ioctl.return_value = 12
+        self.access.side_effect = [True, False]
+        self.assert_probe_stops("recheck")
+        self.assertNotIn("private", json.dumps(self.lab.report))
+
+    def test_failure_labels_are_allowlisted(self):
+        label = h["failure_label"]
+        self.assertEqual(label({"reason": "accessible KVM required"}), "kvm-access")
+        self.assertEqual(label({"reason": "pinned SDK required"}), "sdk-version")
+        self.assertEqual(label({"reason": "SDK source mismatch"}), "sdk-source")
+        self.assertEqual(label({"reason": "listener readiness timeout"}), "listener-timeout")
+        self.assertEqual(label({"reason": "shim exited"}), "shim-exit")
+        for value in ("accessible KVM required: private", None, [], {"private": 1}):
+            self.assertEqual(label({"reason": value}), "other")
+
+    def test_native_observer_failure_labels(self):
+        for reason, expected in [
+            ("HTTP body limit", "http-body-limit"),
+            ("native allocation missing", "native-missing"),
+            ("native ownership mismatch", "native-owner"),
+            ("native case mismatch", "native-case"),
+            ("native allocation not Running", "native-state"),
+            ("CR UID format", "cr-uid"),
+            ("native CR missing", "cr-missing"),
+            ("native interval observation", "native-interval"),
+            ("unclamped native interval", "native-ttl"),
+            ("runtime UID required", "runtime-uid"),
+            ("unconfigured runtime node", "runtime-node"),
+            ("exactly one node must contain both running UID paths", "runtime-location"),
+            ("VMM identity", "vmm-identity"),
+            ("native observation failed", "native-observation"),
+        ]:
+            with self.subTest(reason=reason):
+                self.assertEqual(h["failure_label"]({"reason": reason}), expected)
+                self.assertEqual(h["failure_label"]({"reason": reason + " private"}), "other")
+
+    def prepare_rejected_export(self):
+        self.lab.cache_proof = {}
+        self.lab.cache = Mock(return_value={})
+        self.lab.probe_kvm = Mock()
+        self.lab.venv = self.lab.root / "sdk"
+        (self.lab.root / "api").write_text("private")
+        results = self.lab.root / "results"
+        results.mkdir()
+        return results
+
+    def test_first_loop_sdk_and_transport_exceptions_are_public_by_name_only(self):
+        results = self.prepare_rejected_export()
+        for step, error in [
+            ("command", "CommandExitException"), ("directory", "Exception"),
+            ("create", "TemplateException"), ("create", "ConnectTimeout"),
+            ("command", "ConnectError"), ("read", "ReadTimeout"),
+            ("read", "ReadError"), ("write", "WriteError"),
+            ("kill", "RemoteProtocolError"), ("create", "LocalProtocolError"),
+        ]:
+            with self.subTest(step=step, error=error):
+                row = {"result": "FAIL", "step": step, "error_type": error, "reason": "private", "stderr": "private"}
+                h["write"](results / "results.json", {"cases": {"first-sdk-loop": row}})
+                self.lab.execute = Mock(side_effect=[1, OSError("private")])
+                with self.assertRaises(OSError):
+                    self.lab.verify()
+                self.lab.finish("FAIL")
+                report = json.loads(self.lab.output.read_bytes())
+                self.assertEqual(report["verifier_diagnostics"], {
+                    "first-sdk-loop": {"step": step, "error_type": error, "check": "other"},
+                })
+                self.assertNotIn("private", json.dumps(report))
+
+    def test_diagnostics_survive_a_rejected_export_without_publishing_raw_errors(self):
+        results = self.prepare_rejected_export()
+        for key, row, expected in [
+            ("preflight", {"error_type": "CheckFailed", "reason": "accessible KVM required"}, "kvm-access"),
+            ("runner_failure", {"phase": "sdk-import", "error_type": "CheckFailed", "reason": "SDK source mismatch"}, "sdk-source"),
+            ("runner_failure", {"phase": "shim-setup", "error_type": "CheckFailed", "reason": "shim exited"}, "shim-exit"),
+            ("first-sdk-loop", {"step": "create", "error_type": "ServiceBusyException"}, "ServiceBusyException"),
+            ("first-sdk-loop", {"step": "native", "error_type": "CalledProcessError"}, "CalledProcessError"),
+            ("runner_failure", {"phase": "private", "error_type": "private", "reason": "private"}, "other"),
+        ]:
+            with self.subTest(key=key, expected=expected):
+                data = {"cases": {}}
+                if key == "runner_failure":
+                    data[key] = row
+                else:
+                    data["cases"][key] = {**row, "result": "FAIL", "stdout": "private"}
+                h["write"](results / "results.json", data)
+                self.lab.execute = Mock(side_effect=[1, OSError("private")])
+                with self.assertRaises(OSError):
+                    self.lab.verify()
+                self.assertEqual(self.lab.report["steps"]["summary"], "FAIL")
+                self.assertNotIn("gate", self.lab.report)
+                diagnostics = self.lab.report["verifier_diagnostics"]
+                self.assertEqual(set(diagnostics), {key})
+                self.assertIn(expected, diagnostics[key].values())
+                self.assertNotIn("private", json.dumps(self.lab.report))
+
+    def test_rejects_oversized_or_invalid_diagnostics(self):
+        path = self.lab.root / "results.json"
+        for contents in (b"{}", b"not json", b'{"cases":{},"cases":{}}', b" " * (1 << 20) + b"{}"):
+            path.write_bytes(contents)
+            with self.assertRaises((ValueError, KeyError)):
+                h["read_results"](path)
 
     def test_partial_or_invalid_cleanup(self):
         self.assertEqual(self.lab.cleanup(), 0)
