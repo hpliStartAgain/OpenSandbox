@@ -18,12 +18,16 @@ The job verifies the saved tar's image configuration against the pinned source b
 
 Both jobs use a fresh single-node Kind cluster, local RustFS, the signed ingress gateway and the reviewed single-process Go [test entry point](https://github.com/hpliStartAgain/OpenSandbox/tree/7ab2ee694ce272b2d8761e66e156f5d691d5bcdd/components/e2b-shim/tests/gate1a). The control and data listeners use loopback HTTP. The installer downloads only the 27 hash-locked wheels and installs them offline in a new CPython 3.12.16 virtual environment. The SDK is unmodified e2b 2.62.1. Both SDK retry layers are off. The native FastPath wait and the shim readiness poll each have a 30-second budget. Check `create_elapsed_s` separately for the SDK call duration.
 
+The disposable pool uses four slots on one Fastlet so the restart sandbox, both authorization sandboxes and a lifecycle probe can coexist. The Fastlet container requests one CPU to leave scheduling room for the control plane and the one-CPU template builder on a four-core runner. Each sandbox keeps its one-vCPU, 512 MiB profile. The controller still calculates aggregate limits. The jobs share CPU within each runner, so timings include contention.
+
 - Hot checks require a current pool cache receipt, two E9 restores with independent authentication and the node manifest. The node manifest must match the native template digest before the first SDK create.
 - Cold checks build the template without a restore or a warm-image setting. The job verifies that the pool is at generation one and no sandbox or cached template directory exists before the SDK creates its first sandbox. Subsequent operations are unclassified.
 
 E9 checks that the template ID equals the index key. The lab hashes that ID to locate the cache on the node. It compares the manifest against the digest of the template built in that job. The runtime checks individual artifact files. A second observation after the verifier requires the same manifest for hot jobs and for successful cold first loops. This later observation cannot establish which request populated the cache.
 
 ## Reading a run
+
+If pool setup fails, check `pool_observation` in `lab.json`. It counts the pool's Fastlet Pods, ready Pods and unschedulable Pods, including those reporting insufficient CPU. Counts describe the last observation before teardown. A missing observation means the check was unavailable. Raw scheduler messages stay on the runner.
 
 The job publishes only `lab.json` and, when available, the validated E10b `gate/summary.json` for seven days. Inspect the first failing stage, requested and observed cache state, first SDK step, per-case results, verifier exit code and cleanup separately. An unavailable stage has no downstream result. A step interrupted after starting remains marked as failed. Raw logs, request data, credentials and private reports stay on the temporary machine. The teardown step runs independently and checks container removal, XFS unmount and restoration of the inotify limit. It does not verify every host process, device ACL or network after teardown. A forced cancellation can prevent cleanup evidence from being collected.
 

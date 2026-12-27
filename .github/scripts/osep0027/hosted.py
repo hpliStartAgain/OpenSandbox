@@ -35,6 +35,7 @@ REVISIONS = {
     "INSTALLER": "4cdd4fdd3da612acb27de9d674116723753abd2b",
 }
 HARNESS = "94c91f589ea6d12779f91b76cfecb1e09ea9280ce17c775f8447c29289b16fcf"
+POOL_SOURCE = "95998787a1d9bcd0b75042c1c61cd3d8593cc8b50740626b78fabf583c0ecdcd"
 IMAGE = ("crpi-m4ebzf3qn4yixelo.cn-hangzhou.personal.cr.aliyuncs.com/jianpingpei/envd-only"
          "@sha256:8b462814d1f3a867404540f765ab29b10b7e79d335319cf25d827ca525e6ac06")
 ENVD = "101e86ad3841eb289c4332c58f8d756b6f3bd0e166a98554cb687b7290bf7347"
@@ -113,6 +114,16 @@ stateroot_xfs_down() {
     fi
     rm -f "$XFS_LOOP_FILE"
 """ + text[stop:]
+
+
+def configure_pool(path):
+    # LegacySlot otherwise reserves one CPU per slot plus Fastlet overhead.
+    # The builder must also fit while the pool is running on this single node.
+    require(sha(path) == POOL_SOURCE)
+    source = path.read_text()
+    anchor = '      - name: fastlet\n        image: "@FASTLET_IMAGE@"\n'
+    require(source.count(anchor) == 1)
+    path.write_text(source.replace(anchor, anchor + '        resources:\n          requests:\n            cpu: "1"\n'))
 
 
 def warm(pool, template):
@@ -196,6 +207,25 @@ class Lab:
         require(obj["metadata"]["uid"] == self.uid)
         return obj
 
+    def observe_pool_failure(self):
+        # Best effort before teardown. Only counts may leave the runner.
+        try:
+            selector = f"app=sandbox-fastlet,fast-sandbox.io/pool={POOL}"
+            pods = json.loads(self.kube("-n", NS, "get", "pods", "-l", selector, "-o", "json"))["items"]
+            counts = {"pods": len(pods), "ready": 0, "unschedulable": 0, "insufficient_cpu": 0}
+            for pod in pods:
+                conditions = {c["type"]: c for c in pod["status"].get("conditions", [])}
+                if conditions.get("Ready", {}).get("status") == "True":
+                    counts["ready"] += 1
+                scheduled = conditions.get("PodScheduled", {})
+                if scheduled.get("status") == "False" and scheduled.get("reason") == "Unschedulable":
+                    counts["unschedulable"] += 1
+                    if "Insufficient cpu" in scheduled.get("message", ""):
+                        counts["insufficient_cpu"] += 1
+            self.report["pool_observation"] = counts
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+
     def host(self):
         self.begin("host")
         gib = 1024**3
@@ -233,7 +263,8 @@ class Lab:
             "KIND_CLUSTER": CLUSTER, "KIND_SINGLE": "1", "KIND_RETAIN": "0",
             "FSB_DIR": str(self.work / "fast-sandbox"), "FSB_GOPROXY": "https://proxy.golang.org,direct",
             "RUSTFS_CONTAINER": STORE, "EGRESS_IMAGE": "opensandbox/egress:osep0027",
-            "OCI_STACK": "0", "WARM_IMAGES": "0", "MAX_SANDBOXES_PER_POD": "3",
+            # Restart, auth-a and auth-b can all still exist at the next create.
+            "OCI_STACK": "0", "WARM_IMAGES": "0", "MAX_SANDBOXES_PER_POD": "4",
             "MITM_ECHO_CONTAINER": "osep0027-echo",
         }
 
@@ -241,6 +272,9 @@ class Lab:
         self.begin("sources")
         self.execute("bash", HERE / "sources.sh", extra={**REVISIONS, "LAB_ROOT": str(self.root)}, seconds=480)
         self.start.write_text(lab_script(self.start.read_text()))
+        pool_path = self.start.parent / "manifests/pool" / (POOL + ".yaml")
+        configure_pool(pool_path)
+        self.report["pool_source_sha256"] = sha(pool_path)
         self.execute("bash", "-n", self.start)
         self.report["rendered_script_sha256"] = sha(self.start)
         self.finish()
@@ -531,6 +565,8 @@ def main():
                 lab.report["command_exit"] = error.returncode
             if "stack_stage" in lab.report:
                 print("Last integration stage", lab.report["stack_stage"])
+                if lab.stage == "stack" and lab.report["stack_stage"] == 21:  # pool_up in the pinned harness
+                    lab.observe_pool_failure()
             if "e9_failure_step" in lab.report:
                 print("Template check failed at", lab.report["e9_failure_step"])
             lab.finish("FAIL")

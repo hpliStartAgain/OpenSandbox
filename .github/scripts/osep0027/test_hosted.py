@@ -112,6 +112,42 @@ class HostedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             h["lab_script"]("anything except the reviewed harness")
 
+    def test_only_fastlet_requests_one_cpu(self):
+        path = self.lab.root / "pool.yaml"
+        fastlet = '      - name: fastlet\n        image: "@FASTLET_IMAGE@"\n'
+        rest = '      - name: egress\n        image: "@EGRESS_IMAGE@"\n  sandboxResources:\n    cpu: "1"\n'
+        path.write_text(fastlet + rest)
+        with self.assertRaises(ValueError):
+            h["configure_pool"](path)
+        with patch.dict(h["configure_pool"].__globals__, POOL_SOURCE=h["sha"](path)):
+            h["configure_pool"](path)
+            self.assertEqual(path.read_text(), fastlet + '        resources:\n          requests:\n            cpu: "1"\n' + rest)
+            with self.assertRaises(ValueError):
+                h["configure_pool"](path)
+        (self.lab.root / "api").write_text("fixture")
+        self.assertEqual(self.lab.stack_env()["MAX_SANDBOXES_PER_POD"], "4")
+
+    def test_pool_failure_counts_only(self):
+        def pod(reason):
+            return {"status": {"conditions": [{"type": "PodScheduled", "status": "False",
+                                               "reason": "Unschedulable", "message": reason}]}}
+
+        pods = [pod("private: Insufficient cpu"), pod("Insufficient memory"),
+                {"status": {"conditions": [{"type": "Ready", "status": "True"}]}}]
+        self.lab.kube = Mock(return_value=json.dumps({"items": pods}))
+        self.lab.observe_pool_failure()
+        self.assertEqual(self.lab.report["pool_observation"],
+                         {"pods": 3, "ready": 1, "unschedulable": 2, "insufficient_cpu": 1})
+        self.assertNotIn("private", json.dumps(self.lab.report))
+
+    def test_missing_pool_evidence_preserves_failure(self):
+        self.lab.report.update(failure="stack", stack_stage=21)
+        before = self.lab.report.copy()
+        for reply in (OSError("private"), b"{}", b"invalid"):
+            self.lab.kube = Mock(side_effect=[reply])
+            self.lab.observe_pool_failure()
+            self.assertEqual(self.lab.report, before)
+
     def test_generation_and_exact_preheat_count(self):
         self.assertTrue(h["warm"](pool(), "tpl-x"))
         for example in [pool("tpl-y"), pool(cachedFastlets=0), pool(desiredFastlets=2),
