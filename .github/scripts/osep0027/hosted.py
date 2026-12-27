@@ -202,8 +202,11 @@ class Lab:
     def kube(self, *args):
         return self.execute("kubectl", "--context", CONTEXT, "--request-timeout=15s", *args, read=True)
 
+    def pool_request(self, verb, *args):
+        return self.kube("-n", NS, verb, "sandboxpools.sandbox.fast.io", POOL, *args)
+
     def pool(self):
-        obj = json.loads(self.kube("get", "sandboxpools.sandbox.fast.io", POOL, "-o", "json"))
+        obj = json.loads(self.pool_request("get", "-o", "json"))
         require(obj["metadata"]["uid"] == self.uid)
         return obj
 
@@ -319,13 +322,16 @@ class Lab:
             require(re.fullmatch("sha256:[0-9a-f]{64}", image))
             images[name] = image
         self.report["runtime_images"] = images
-        self.uid = self.kube("get", "sandboxpools.sandbox.fast.io", POOL, "-o", "jsonpath={.metadata.uid}").decode()
+        self.report["node_failure_step"] = "pool-uid"
+        self.uid = self.pool_request("get", "-o", "jsonpath={.metadata.uid}").decode()
         require(re.fullmatch(r"[0-9a-f-]{36}", self.uid))
+        self.report["node_failure_step"] = "server-config"
         self.config.write_bytes(self.kube("-n", "opensandbox-system", "exec", "deploy/opensandbox-server",
                                           "--", "cat", "/etc/opensandbox/config.toml"))
         config = tomllib.loads(self.config.read_text())
         require(config["server"]["api_key"] == (self.root / "api").read_text())
         require(config["kubernetes"]["fastpath_wait_ready_seconds"] == 30)
+        del self.report["node_failure_step"]
         self.finish()
 
     def recipe(self, *options):
@@ -361,7 +367,7 @@ class Lab:
             require(not pool["spec"].get("warmImages"))
             patch = [{"op": "test", "path": "/metadata/resourceVersion", "value": pool["metadata"]["resourceVersion"]},
                      {"op": "add", "path": "/spec/warmImages", "value": [self.template_id]}]
-            self.kube("patch", "sandboxpools.sandbox.fast.io", POOL, "--type=json", "-p", json.dumps(patch))
+            self.pool_request("patch", "--type=json", "-p", json.dumps(patch))
             until = time.monotonic() + 300
             while not warm(self.pool(), self.template_id):
                 require(time.monotonic() < until)

@@ -173,6 +173,43 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(proof["key_sha256"], self.key)
         self.assertEqual(proof["manifest"], self.lab.digest)
 
+    def test_node_pool_lookup_and_server_read_use_separate_namespaces(self):
+        labels = {"sandbox.fast.io/kvm": "true", "fast-sandbox.io/firecracker-node": "true"}
+        nodes = {"items": [{"metadata": {"name": h["NODE"], "labels": labels}}]}
+        image = b"sha256:" + b"a" * 64
+        for step in ("pool-uid", "server-config"):
+            with self.subTest(step=step):
+                self.lab.execute = Mock(side_effect=[0, b"xfs", b"Firecracker v1.16.1", image, image])
+                replies = [json.dumps(nodes)]
+                if step == "server-config":
+                    replies.append(b"11111111-1111-4111-8111-111111111111")
+                self.lab.kube = Mock(side_effect=[*replies, OSError("private")])
+                with self.assertRaises(OSError):
+                    self.lab.node()
+                self.assertEqual(self.lab.report["node_failure_step"], step)
+                self.lab.kube.assert_any_call("-n", "opensandbox-dataplane", "get", "sandboxpools.sandbox.fast.io",
+                                              h["POOL"], "-o", "jsonpath={.metadata.uid}")
+                if step == "server-config":
+                    self.lab.kube.assert_called_with("-n", "opensandbox-system", "exec", "deploy/opensandbox-server",
+                                                     "--", "cat", "/etc/opensandbox/config.toml")
+
+    def test_prewarm_reads_and_patches_the_same_dataplane_pool(self):
+        self.lab.uid = "original"
+        before = {"metadata": {"uid": self.lab.uid, "resourceVersion": "42"}, "spec": {}}
+        after = pool()
+        after["metadata"]["uid"] = self.lab.uid
+        self.lab.kube = Mock(side_effect=[json.dumps(before), b"", json.dumps(after)])
+        self.lab.recipe = Mock(return_value={"template_id": "tpl-x", "artifact_digest": self.lab.digest,
+                                             "restores": "PASS"})
+        self.lab.template()
+        calls = [c.args[:5] for c in self.lab.kube.call_args_list]
+        self.assertEqual(calls, [("-n", "opensandbox-dataplane", verb, "sandboxpools.sandbox.fast.io", h["POOL"])
+                                 for verb in ("get", "patch", "get")])
+        self.lab.uid = "different"
+        self.lab.kube = Mock(return_value=json.dumps(after))
+        with self.assertRaises(ValueError):
+            self.lab.pool()
+
     def test_cold_needs_empty_fresh_pool_and_absent_cache(self):
         self.lab.mode = "cold"
         self.lab.pool = Mock(return_value=pool())
