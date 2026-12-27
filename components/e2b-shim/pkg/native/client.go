@@ -39,10 +39,12 @@ import (
 const (
 	// Allow the default Fast Sandbox readiness wait (30s) and RPC margin (5s).
 	DefaultCreateRequestTimeout = 45 * time.Second
-	DefaultRequestTimeout       = 15 * time.Second
-	DefaultReadMaxAttempts      = 2
-	MaxReadMaxAttempts          = 5
-	DefaultReadRetryBackoff     = 50 * time.Millisecond
+	// Allow the default Fast Sandbox checkpoint RPC (120s) and five seconds of overhead.
+	DefaultPauseRequestTimeout = 125 * time.Second
+	DefaultRequestTimeout      = 15 * time.Second
+	DefaultReadMaxAttempts     = 2
+	MaxReadMaxAttempts         = 5
+	DefaultReadRetryBackoff    = 50 * time.Millisecond
 
 	maxResponseBodyBytes = 1 << 20
 	drainBodyBytes       = 4 << 10
@@ -54,8 +56,8 @@ const (
 // ClientConfig uses the configured native API root, including its /v1 prefix.
 // A positive RequestTimeout overrides the supplied HTTP client's timeout.
 // An earlier context deadline always wins. With no explicit timeout and no
-// context deadline, each attempt uses DefaultCreateRequestTimeout for create
-// and DefaultRequestTimeout for all other operations.
+// context deadline, each attempt uses DefaultCreateRequestTimeout for create,
+// DefaultPauseRequestTimeout for pause and DefaultRequestTimeout otherwise.
 type ClientConfig struct {
 	BaseURL          string
 	APIKey           config.Secret
@@ -344,8 +346,11 @@ func (c *Client) sendRequest(ctx context.Context, op, method, path string, paylo
 	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline && c.httpClient.Timeout <= 0 {
 		timeout := DefaultRequestTimeout
-		if op == OpCreateTemplateSandbox {
+		switch op {
+		case OpCreateTemplateSandbox:
 			timeout = DefaultCreateRequestTimeout
+		case OpPauseSandbox:
+			timeout = DefaultPauseRequestTimeout
 		}
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
@@ -473,10 +478,15 @@ func responseError(op string, resp *rawResponse) *CallError {
 }
 
 func failureOutcome(op string, status int) OutcomeClass {
-	// Fast Sandbox can persist the create intent before recovery returns 429,
-	// or apply a metadata patch before the follow-up read returns 404.
-	if (op == OpCreateTemplateSandbox && status == http.StatusTooManyRequests) ||
-		(op == OpPatchMetadata && status == http.StatusNotFound) {
+	// FastPath can report resource exhaustion after accepting a mutation.
+	if status == http.StatusTooManyRequests {
+		switch op {
+		case OpCreateTemplateSandbox, OpPauseSandbox, OpResumeSandbox, OpRenewExpiration:
+			return OutcomeAmbiguous
+		}
+	}
+	// A metadata patch can succeed before the follow-up read returns 404.
+	if op == OpPatchMetadata && status == http.StatusNotFound {
 		return OutcomeAmbiguous
 	}
 	if status >= 400 && status < 500 && status != http.StatusRequestTimeout {

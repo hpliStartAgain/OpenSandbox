@@ -441,6 +441,12 @@ func TestRequestTimeoutPrecedence(t *testing.T) {
 		{"explicit HTTP timeout", native.OpCreateTemplateSandbox, 60 * time.Second, 10 * time.Second, 0, 12 * time.Second, 10 * time.Second},
 		{"explicit timeout without deadline", native.OpCreateTemplateSandbox, 0, 60 * time.Second, 0, 50 * time.Second, 60 * time.Second},
 		{"request timeout overrides HTTP", native.OpCreateTemplateSandbox, 60 * time.Second, 10 * time.Second, 40 * time.Second, 36 * time.Second, 40 * time.Second},
+		{"pause checkpoint fallback", native.OpPauseSandbox, 0, 0, 0, 120 * time.Second, 125 * time.Second},
+		{"pause fallback expires", native.OpPauseSandbox, 0, 0, 0, 126 * time.Second, 125 * time.Second},
+		{"pause caller deadline", native.OpPauseSandbox, 20 * time.Second, 0, 0, 21 * time.Second, 20 * time.Second},
+		{"pause extended deadline", native.OpPauseSandbox, 150 * time.Second, 0, 0, 130 * time.Second, 150 * time.Second},
+		{"pause explicit HTTP timeout", native.OpPauseSandbox, 0, 30 * time.Second, 0, 31 * time.Second, 30 * time.Second},
+		{"resume fallback", native.OpResumeSandbox, 0, 0, 0, 16 * time.Second, 15 * time.Second},
 		{"read fallback", native.OpGetSandbox, 0, 0, 0, 16 * time.Second, 15 * time.Second},
 		{"read with caller deadline", native.OpGetSandbox, 30 * time.Second, 0, 0, 20 * time.Second, 30 * time.Second},
 	} {
@@ -520,6 +526,10 @@ func callLifecycle(ctx context.Context, c *native.Client, op string) error {
 		return err
 	case native.OpDeleteSandbox:
 		return c.DeleteSandbox(ctx, "sbx")
+	case native.OpPauseSandbox:
+		return c.PauseSandbox(ctx, "sbx")
+	case native.OpResumeSandbox:
+		return c.ResumeSandbox(ctx, "sbx")
 	case native.OpGetSandbox:
 		_, err := c.GetSandbox(ctx, "sbx")
 		return err
