@@ -1,6 +1,7 @@
 name: E2B hosted KVM
 # Keep the entry point usable without installing anything on the default branch.
 on:
+  workflow_call:
   push:
     branches: [ci/osep0027-e10d-hosted-kvm]
 
@@ -13,7 +14,11 @@ concurrency:
 
 jobs:
   verify:
-    if: github.repository == 'hpliStartAgain/OpenSandbox' && github.ref == 'refs/heads/ci/osep0027-e10d-hosted-kvm'
+    if: >-
+      github.repository == 'hpliStartAgain/OpenSandbox' &&
+      github.ref == 'refs/heads/ci/osep0027-e10d-hosted-kvm' &&
+      github.actor == 'hpliStartAgain' && github.triggering_actor == 'hpliStartAgain' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     name: Firecracker / ${{ matrix.cache }}
     strategy:
       fail-fast: false

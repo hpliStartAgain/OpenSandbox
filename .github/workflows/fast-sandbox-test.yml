@@ -39,7 +39,23 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr != '') }}
 
 jobs:
+  # Only a manual run on the dedicated fork branch selects the hosted lab.
+  # Keep the original job chain (including self-hosted KVM) out of that run.
+  hosted-e2b:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'hpliStartAgain/OpenSandbox' &&
+      github.ref == 'refs/heads/ci/osep0027-e10d-hosted-kvm' &&
+      github.actor == 'hpliStartAgain' && github.triggering_actor == 'hpliStartAgain'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/e2b-hosted-kvm.yml
+
   changes:
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      github.repository != 'hpliStartAgain/OpenSandbox' ||
+      github.ref != 'refs/heads/ci/osep0027-e10d-hosted-kvm'
     uses: ./.github/workflows/detect-changes.yml
     with:
       area: fast-sandbox

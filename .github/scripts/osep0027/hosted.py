@@ -19,6 +19,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 import tomllib
 
@@ -46,7 +47,7 @@ SERVER = "http://127.0.0.1:18080"
 STATE = "/var/lib/fast-sandbox"
 STORE = "osep0027-rustfs"
 STEPS = ("host", "sources", "image", "stack", "node", "template", "prewarm",
-         "restores", "install", "cache", "sdk", "summary", "cleanup")
+         "restores", "install", "cache", "sdk", "summary", "post_cache", "cleanup")
 
 
 def require(ok):
@@ -64,6 +65,21 @@ def write(path, data):
     tmp.write_text(json.dumps(data, sort_keys=True, allow_nan=False) + "\n")
     tmp.replace(path)
     return path
+
+
+def verify_guest_tar(path, expected):
+    # Read the Docker save index in place. Never unpack guest paths on the runner.
+    with tarfile.open(path, "r:") as archive:
+        def read(name):
+            member = archive.getmember(name)
+            require(member.isfile() and 0 < member.size <= 1 << 20)
+            return archive.extractfile(member).read()
+
+        entry, = json.loads(read("manifest.json"))
+        require("osep0027-guest:verified" in entry["RepoTags"])
+        digest = "sha256:" + hashlib.sha256(read(entry["Config"])).hexdigest()
+        require(digest == expected)
+        return digest
 
 
 def lab_script(original):
@@ -186,6 +202,8 @@ class Lab:
         space = shutil.disk_usage(self.root).free // gib
         self.report.update(free_gib=space, cpus=os.cpu_count(), host_kernel=platform.release(),
                            kvm_present=Path("/dev/kvm").is_char_device(), tun_present=Path("/dev/net/tun").is_char_device())
+        print("Host", json.dumps({key: self.report[key] for key in
+                                  ("free_gib", "cpus", "kvm_present", "tun_present")}), flush=True)
         require(space >= 20 and Path("/dev/net/tun").is_char_device() and Path("/dev/kvm").is_char_device())
         require(not Path(STATE).exists())
         # The verifier runs as the runner account. An ioctl under sudo would
@@ -201,6 +219,7 @@ class Lab:
                      "if fcntl.ioctl(fd, 0xAE00, 0) != 12: raise SystemExit(1)\n"
                      "os.close(fcntl.ioctl(fd, 0xAE01, 0))\nos.close(fd)")
         self.report["kvm_create_vm"] = True
+        print("KVM_CREATE_VM PASS", flush=True)
         require(self.execute("docker", "info", "--format", "{{.CgroupVersion}}", read=True).strip() == b"2")
         require(not self.execute("docker", "ps", "-aq", read=True).strip())
         if "xfs" not in Path("/proc/filesystems").read_text().split():
@@ -227,17 +246,22 @@ class Lab:
         self.finish()
         self.begin("image")
         # Reuse E9's stopped-container check before giving the image to the builder.
-        self.execute(sys.executable, "-IB", "-c",
-                     "import runpy,sys; runpy.run_path(sys.argv[1])['check_image'](sys.argv[2])",
-                     self.checks / "envd-only.py", IMAGE, seconds=400)
+        checked = json.loads(self.execute(
+            sys.executable, "-IB", "-c",
+            "import json,runpy,sys; print(json.dumps(runpy.run_path(sys.argv[1])['check_image'](sys.argv[2])))",
+            self.checks / "envd-only.py", IMAGE, seconds=400, read=True))
+        require(checked["manifest"] == IMAGE.split("@")[1] and checked["envd_sha256"] == ENVD)
         self.execute("docker", "tag", IMAGE, "osep0027-guest:verified")
         self.execute("docker", "save", "-o", "guest.tar", "osep0027-guest:verified", seconds=120)
         self.report["image_manifest"] = IMAGE.split("@")[1]
+        self.report["guest_config"] = verify_guest_tar(self.root / "guest.tar", checked["config"])
         self.report["guest_tar_sha256"] = sha(self.root / "guest.tar")
         self.finish()
         self.begin("stack")
         (self.root / "api").write_text(secrets.token_hex(32))
         (self.root / "started").touch(exist_ok=False)
+        inotify = Path("/proc/sys/fs/inotify/max_user_instances")
+        (self.root / "inotify").write_bytes(inotify.read_bytes())
         self.execute("bash", self.start, "up", extra=self.stack_env(), seconds=2100)
         self.finish()
 
@@ -253,6 +277,14 @@ class Lab:
         line = self.execute("docker", "exec", NODE, binary, "--version", read=True).decode().splitlines()[0]
         require(re.fullmatch(r"Firecracker v[0-9]+[.][0-9]+[.][0-9]+", line))
         self.report["firecracker"] = line
+        # Record actual image identities even when the integration harness uses tags.
+        images = {}
+        for name, obj in (("node", NODE), ("store", STORE)):
+            image = self.execute("docker", "inspect", "--type", "container", "--format",
+                                 "{{.Image}}", obj, read=True).decode().strip()
+            require(re.fullmatch("sha256:[0-9a-f]{64}", image))
+            images[name] = image
+        self.report["runtime_images"] = images
         self.uid = self.kube("get", "sandboxpools.sandbox.fast.io", POOL, "-o", "jsonpath={.metadata.uid}").decode()
         require(re.fullmatch(r"[0-9a-f-]{36}", self.uid))
         self.config.write_bytes(self.kube("-n", "opensandbox-system", "exec", "deploy/opensandbox-server",
@@ -315,6 +347,16 @@ class Lab:
         else:
             require(not pool["spec"].get("warmImages") and not pool["status"].get("warmImages"))
             require(not json.loads(self.kube("-n", NS, "get", "sandboxes.sandbox.fast.io", "-o", "json"))["items"])
+        generation = pool["metadata"]["generation"]
+        require(type(generation) is int and generation >= 1)
+        if not hot:
+            require(generation == 1)
+        proof = self.observe_cache()
+        require(proof["manifest"] == (self.digest if hot else "absent"))
+        return {**proof, "state": self.mode, "generation": generation, "prewarmed": hot}
+
+    def observe_cache(self):
+        # E9 has checked spec.indexKey == template ID and the pinned spec.image.
         # The pinned runtime keys images by SHA-256 of the template ID.
         # A failed docker exec or missing state root is never a cold hit.
         key = hashlib.sha256(self.template_id.encode()).hexdigest()
@@ -332,12 +374,20 @@ class Lab:
         echo absent
         '''
         observed = self.execute("docker", "exec", NODE, "sh", "-ec", script, "cache", key, read=True)
-        value = observed.decode().split()[0]
-        require(re.fullmatch("[a-f0-9]{64}", value) if hot else value == "absent")
-        generation = pool["metadata"]["generation"]
-        require(type(generation) is int and generation >= 1)
-        return {"state": self.mode, "manifest": value, "generation": generation,
-                "template_digest": self.digest, "prewarmed": hot}
+        value = observed.decode().strip()
+        if value != "absent":
+            require(value == f"{self.digest}  images/{key}/manifest.json")
+            value = self.digest
+        return {"key_sha256": key, "manifest": value, "template_digest": self.digest}
+
+    def post_cache(self):
+        self.begin("post_cache")
+        proof = self.observe_cache()
+        self.report["cache_after_verifier"] = proof
+        require(proof["key_sha256"] == self.cache_proof["key_sha256"])
+        if self.mode == "hot" or self.report["first-sdk-loop"] == "PASS":
+            require(proof["manifest"] == self.digest)
+        self.finish()
 
     def prepare(self):
         self.begin("install")
@@ -404,6 +454,7 @@ class Lab:
         require({"PASS": 0, "FAIL": 1, "NOT_RUN": 2}[summary["result"]] == rc)
         self.report["steps"]["sdk"] = summary["result"]
         self.finish()
+        self.post_cache()
         # A partial matrix, unavailable receipt or cleanup error is never green.
         return rc
 
@@ -431,7 +482,11 @@ class Lab:
         containers = self.execute("docker", "ps", "-a", "--format", "{{.Names}}", read=True).decode().splitlines()
         self.report["lab_containers_absent"] = not containers
         self.report["xfs_unmounted"] = not os.path.ismount(STATE)
-        require(rc == 0 and self.report["lab_containers_absent"] and self.report["xfs_unmounted"])
+        backup = self.root / "inotify"
+        current = Path("/proc/sys/fs/inotify/max_user_instances")
+        self.report["inotify_restored"] = backup.is_file() and backup.read_bytes() == current.read_bytes()
+        require(rc == 0 and self.report["lab_containers_absent"] and self.report["xfs_unmounted"]
+                and self.report["inotify_restored"])
         self.finish()
         return 0
 
@@ -446,7 +501,9 @@ def safe_step(name):
 
 def check_hosted(env):
     require(env.get("GITHUB_ACTIONS") == "true" and env.get("HOSTED_RUNNER") == "github-hosted")
-    require(env.get("GITHUB_EVENT_NAME") == "push" and env.get("GITHUB_REPOSITORY") == "hpliStartAgain/OpenSandbox")
+    require(env.get("GITHUB_EVENT_NAME") in ("push", "workflow_dispatch"))
+    require(env.get("GITHUB_REPOSITORY") == "hpliStartAgain/OpenSandbox")
+    require(env.get("GITHUB_ACTOR") == env.get("GITHUB_TRIGGERING_ACTOR") == "hpliStartAgain")
     require(env.get("GITHUB_REF") == "refs/heads/ci/osep0027-e10d-hosted-kvm")
     require(re.fullmatch("[0-9a-f]{40}", env["GITHUB_SHA"]) and Path(env["RUNNER_TEMP"]).is_absolute())
     require(platform.system() == "Linux" and platform.machine() == "x86_64" and platform.python_version() == "3.12.16")

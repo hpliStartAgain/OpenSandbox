@@ -9,10 +9,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Offline checks only. No VM, Docker daemon, SDK or cluster required."""
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import runpy
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -35,19 +38,26 @@ class HostedTests(unittest.TestCase):
         self.lab.public.mkdir()
         self.lab.template_id = "tpl-x"
         self.lab.digest = "a" * 64
+        self.key = hashlib.sha256(self.lab.template_id.encode()).hexdigest()
+        self.manifest = f"{self.lab.digest}  images/{self.key}/manifest.json\n".encode()
 
-    def test_exact_push_scope(self):
-        env = dict(GITHUB_ACTIONS="true", HOSTED_RUNNER="github-hosted", GITHUB_EVENT_NAME="push",
+    def test_exact_event_scope(self):
+        env = dict(GITHUB_ACTIONS="true", GITHUB_ACTOR="hpliStartAgain", GITHUB_TRIGGERING_ACTOR="hpliStartAgain",
+                   HOSTED_RUNNER="github-hosted", GITHUB_EVENT_NAME="push",
                    GITHUB_REPOSITORY="hpliStartAgain/OpenSandbox", GITHUB_SHA="f" * 40, RUNNER_TEMP="/tmp",
                    GITHUB_REF="refs/heads/ci/osep0027-e10d-hosted-kvm")
         with patch("platform.system", return_value="Linux"), patch("platform.machine", return_value="x86_64"), \
                 patch("platform.python_version", return_value="3.12.16"):
-            h["check_hosted"](env)
-            for key, value in (("HOSTED_RUNNER", "self-hosted"), ("GITHUB_EVENT_NAME", "pull_request"),
-                               ("GITHUB_REF", "refs/heads/main"), ("GITHUB_REPOSITORY", "opensandbox-group/OpenSandbox"),
-                               ("GITHUB_SHA", "main"), ("RUNNER_TEMP", ".")):
-                with self.subTest(key=key), self.assertRaises(ValueError):
-                    h["check_hosted"]({**env, key: value})
+            for event in ("push", "workflow_dispatch"):
+                env["GITHUB_EVENT_NAME"] = event
+                h["check_hosted"](env)
+                for key, value in (("HOSTED_RUNNER", "self-hosted"), ("GITHUB_EVENT_NAME", "pull_request"),
+                                   ("GITHUB_ACTOR", "other"), ("GITHUB_TRIGGERING_ACTOR", "other"),
+                                   ("GITHUB_REF", "refs/heads/main"), ("GITHUB_EVENT_NAME", "pull_request_target"),
+                                   ("GITHUB_REPOSITORY", "opensandbox-group/OpenSandbox"),
+                                   ("GITHUB_SHA", "main"), ("RUNNER_TEMP", ".")):
+                    with self.subTest(event=event, key=key, value=value), self.assertRaises(ValueError):
+                        h["check_hosted"]({**env, key: value})
 
     def test_workflow_has_no_public_pr_or_secret_input(self):
         path = Path(__file__).resolve().parents[2] / "workflows/e2b-hosted-kvm.yml"
@@ -62,6 +72,41 @@ class HostedTests(unittest.TestCase):
         for line in text.splitlines():
             if "uses: " in line:
                 self.assertRegex(line, r"@[0-9a-f]{40} ")
+
+    def test_manual_entry_is_isolated(self):
+        workflows = Path(__file__).resolve().parents[2] / "workflows"
+        child = (workflows / "e2b-hosted-kvm.yml").read_text()
+        self.assertIn("  workflow_call:\n  push:", child)
+        parent = (workflows / "fast-sandbox-test.yml").read_text()
+        caller, rest = parent.split("  hosted-e2b:\n")[1].split("  changes:\n")
+        self.assertIn("uses: ./.github/workflows/e2b-hosted-kvm.yml", caller)
+        self.assertIn("permissions:\n      contents: read", caller)
+        self.assertNotRegex(caller, r"secrets|inputs|with:|: write")
+        for key, value in (("event_name", "workflow_dispatch"), ("repository", "hpliStartAgain/OpenSandbox"),
+                           ("ref", "refs/heads/ci/osep0027-e10d-hosted-kvm")):
+            self.assertIn(f"github.{key} == '{value}'", caller)
+            self.assertIn(f"github.{key} != '{value}'", rest.split("    uses:", 1)[0])
+        self.assertEqual(rest.count("needs: changes"), 2)
+        for workflow in (caller, child):
+            for key in ("actor", "triggering_actor"):
+                self.assertIn(f"github.{key} == 'hpliStartAgain'", workflow)
+
+    def test_guest_save_requires_verified_config_and_tag(self):
+        path = self.lab.root / "guest.tar"
+        digest = "sha256:" + hashlib.sha256(b"fixture").hexdigest()
+        for tag, config in (("osep0027-guest:verified", b"fixture"), ("wrong", b"fixture"),
+                            ("osep0027-guest:verified", b"changed")):
+            index = json.dumps([{"RepoTags": [tag], "Config": "config"}]).encode()
+            with tarfile.open(path, "w") as archive:
+                for name, data in (("manifest.json", index), ("config", config)):
+                    entry = tarfile.TarInfo(name)
+                    entry.size = len(data)
+                    archive.addfile(entry, io.BytesIO(data))
+            if tag == "wrong" or config != b"fixture":
+                with self.assertRaises(ValueError):
+                    h["verify_guest_tar"](path, digest)
+            else:
+                self.assertEqual(h["verify_guest_tar"](path, digest), digest)
 
     def test_render_rejects_drift(self):
         with self.assertRaises(ValueError):
@@ -81,8 +126,16 @@ class HostedTests(unittest.TestCase):
         self.lab.execute = Mock(return_value=b"absent\n")
         with self.assertRaises(ValueError):
             self.lab.cache()
-        self.lab.execute.return_value = b"d" * 64 + b"  images/x/manifest.json"
-        self.assertTrue(self.lab.cache()["prewarmed"])
+        for output in (self.manifest.replace(b"a" * 64, b"d" * 64),
+                       self.manifest.replace(self.key.encode(), b"e" * 64)):
+            self.lab.execute.return_value = output
+            with self.assertRaises(ValueError):
+                self.lab.cache()
+        self.lab.execute.return_value = self.manifest
+        proof = self.lab.cache()
+        self.assertTrue(proof["prewarmed"])
+        self.assertEqual(proof["key_sha256"], self.key)
+        self.assertEqual(proof["manifest"], self.lab.digest)
 
     def test_cold_needs_empty_fresh_pool_and_absent_cache(self):
         self.lab.mode = "cold"
@@ -93,7 +146,11 @@ class HostedTests(unittest.TestCase):
             self.lab.cache()
         self.lab.pool.return_value = {"metadata": {"generation": 1}, "spec": {}, "status": {}}
         self.assertFalse(self.lab.cache()["prewarmed"])
-        self.lab.execute.return_value = b"a" * 64
+        self.lab.pool.return_value["metadata"]["generation"] = 2
+        with self.assertRaises(ValueError):
+            self.lab.cache()
+        self.lab.pool.return_value["metadata"]["generation"] = 1
+        self.lab.execute.return_value = self.manifest
         with self.assertRaises(ValueError):
             self.lab.cache()
         self.lab.execute.side_effect = OSError()
@@ -102,6 +159,25 @@ class HostedTests(unittest.TestCase):
         self.lab.kube.return_value = b'{"items":[{}]}'
         with self.assertRaises(ValueError):
             self.lab.cache()
+
+    def test_post_verifier_cache_must_match(self):
+        self.lab.cache_proof = {"key_sha256": self.key}
+        self.lab.report["first-sdk-loop"] = "PASS"
+        for mode in ("hot", "cold"):
+            self.lab.mode = mode
+            self.lab.execute = Mock(return_value=self.manifest)
+            self.lab.post_cache()
+            self.assertEqual(self.lab.report["steps"]["post_cache"], "PASS")
+            for output in (b"absent", self.manifest.replace(b"a" * 64, b"0" * 64)):
+                self.lab.execute.return_value = output
+                with self.assertRaises(ValueError):
+                    self.lab.post_cache()
+                self.assertEqual(self.lab.report["steps"]["post_cache"], "FAIL")
+        self.lab.report["first-sdk-loop"] = "FAIL"
+        self.lab.execute.return_value = b"absent"
+        self.lab.post_cache()
+        self.assertEqual(self.lab.report["cache_after_verifier"]["manifest"], "absent")
+        self.assertEqual(self.lab.report["first-sdk-loop"], "FAIL")
 
     def test_cold_never_starts_a_restore_before_sdk(self):
         self.lab.mode = "cold"
