@@ -1,0 +1,61 @@
+name: E2B hosted KVM
+# Keep the entry point usable without installing anything on the default branch.
+on:
+  push:
+    branches: [ci/osep0027-e10d-hosted-kvm]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: osep0027-hosted-kvm
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'hpliStartAgain/OpenSandbox' && github.ref == 'refs/heads/ci/osep0027-e10d-hosted-kvm'
+    name: Firecracker / ${{ matrix.cache }}
+    strategy:
+      fail-fast: false
+      matrix:
+        cache: [hot, cold]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash --noprofile --norc -euo pipefail {0}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/osep0027
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12.16'
+          architecture: x64
+      - name: Provision one disposable lab and run the pinned SDK
+        id: lab
+        timeout-minutes: 65
+        env:
+          HOSTED_RUNNER: ${{ runner.environment }}
+        run: python -IB .github/scripts/osep0027/hosted.py run "${{ matrix.cache }}"
+      - name: Tear down this job's cluster and check for leftovers
+        if: always() && steps.lab.outcome != 'skipped'
+        timeout-minutes: 6
+        env:
+          HOSTED_RUNNER: ${{ runner.environment }}
+        run: python -IB .github/scripts/osep0027/hosted.py clean "${{ matrix.cache }}"
+      - name: Publish only bounded public evidence
+        if: always() && steps.lab.outcome != 'skipped'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: e2b-hosted-${{ matrix.cache }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/osep0027-public/lab.json
+            ${{ runner.temp }}/osep0027-public/gate/summary.json
+          if-no-files-found: error
+          retention-days: 7
