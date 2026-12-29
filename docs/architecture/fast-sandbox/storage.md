@@ -26,7 +26,7 @@ Fast Sandbox separates runtime storage into two complementary planes: **immutabl
 
 To guarantee instant CoW provisioning and node stability, worker nodes hosting Fast Sandbox should mount a **dedicated XFS volume formatted with `reflink=1`** (and `noatime`) at `runtime.stateRoot` *before* starting the Firecracker runtime DaemonSet (a helper script for loopback XFS setup in test environments is available at [`scripts/fast-sandbox-state-root-setup.sh`](https://github.com/opensandbox-group/OpenSandbox/blob/main/scripts/fast-sandbox-state-root-setup.sh)).
 
-A loop device must use direct I/O (`losetup --direct-io=on`). With the default buffered I/O, checkpoint writes are cached twice inside the runtime's memory limit and can get it OOM-killed, which loses the sandbox being paused. `/etc/fstab` cannot set this, so repeat it after every mount.
+A loop device should use direct I/O (`losetup --direct-io=on`). With the default buffered I/O, checkpoint writes are cached twice, and back-to-back checkpoints can get the runtime OOM-killed, which loses the sandbox being paused. The helper script turns direct I/O on. `/etc/fstab` cannot set this, so repeat it after every mount.
 
 The node readiness probe continuously verifies XFS reflink capability and enforces a free-disk headroom floor (> 10 GiB free by default, budgeted across cached templates, guest RAM dumps, and active writable layers) before advertising the node as schedulable.
 

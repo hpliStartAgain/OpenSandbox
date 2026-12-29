@@ -116,15 +116,19 @@ class StateRootXFSTest(unittest.TestCase):
                 self.assertFalse((fc / sub).exists(), f"{node}/{sub} should be purged")
             self.assertTrue((fc / "keep-custom" / "marker").exists())
 
-    def stateroot_up(self, source, mounted=False, losetup_status=0):
+    def stateroot_up(self, source, mounted=False, losetup_status=0, backing=None):
         stubs = r'''
 findmnt() {
     case "$*" in
-        *"FSTYPE"*) [[ "$MOUNTED" == 1 ]] && printf 'xfs\n' ;;
+        *"FSTYPE"*) [[ "$MOUNTED" == 1 || -s "$CALLS" ]] && printf 'xfs\n' ;;
         *"SOURCE"*) printf '%s\n' "$SOURCE" ;;
     esac
 }
 losetup() {
+    case "$*" in
+        *"-j "*) return 1 ;;
+        *"BACK-FILE"*) printf '%s\n' "$BACKING"; return 0 ;;
+    esac
     printf 'losetup %s\n' "$*" >> "$CALLS"
     return "$LOSETUP_STATUS"
 }
@@ -136,10 +140,11 @@ stateroot_free_gib() { echo 40; }
 XFS_MIN_FREE_GIB=28
 '''
         return self.run_shell(
-            ["stateroot_loop_direct_io", "stateroot_xfs_up"],
+            ["stateroot_xfs_is_loop_mount", "stateroot_loop_direct_io", "stateroot_xfs_up"],
             "stateroot_xfs_up",
             definitions=stubs,
             SOURCE=source,
+            BACKING=backing or str(self.loop_file),
             MOUNTED="1" if mounted else "0",
             LOSETUP_STATUS=str(losetup_status),
         )
@@ -157,10 +162,12 @@ XFS_MIN_FREE_GIB=28
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.calls.read_text().splitlines(), [switch])
 
-    def test_stateroot_xfs_up_leaves_a_real_disk_alone(self):
-        proc = self.stateroot_up("/dev/nvme1n1", mounted=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self.calls.read_text(), "")
+    def test_stateroot_xfs_up_leaves_other_devices_alone(self):
+        for source, backing in (("/dev/nvme1n1", None), ("/dev/loop3", "/srv/other.img")):
+            with self.subTest(source=source):
+                proc = self.stateroot_up(source, mounted=True, backing=backing)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.calls.read_text(), "")
 
     def test_stateroot_xfs_up_continues_without_direct_io_support(self):
         proc = self.stateroot_up("/dev/loop3", losetup_status=1)

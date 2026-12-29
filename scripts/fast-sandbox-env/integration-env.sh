@@ -1107,14 +1107,14 @@ ensure_xfsprogs() {
 	fi
 }
 
-# A buffered loop device caches every StateRoot write a second time, in the
-# writer's memory cgroup but from the loop worker, whose NOIO allocations cannot
-# wait for writeback: checkpoints then get fastlet OOM-killed. Switching the
-# mounted device keeps its autoclear, so unmounting still releases it.
+# A buffered loop device caches StateRoot writes a second time. The loop worker
+# charges that copy to fastlet's cgroup with NOIO allocations, which cannot start
+# I/O to free memory, so back-to-back checkpoints can get fastlet OOM-killed.
+# Switching the mounted device keeps its autoclear: unmounting still releases it.
 stateroot_loop_direct_io() {
 	local src
-	src="$(findmnt -no SOURCE "$XFS_MOUNT_POINT" 2>/dev/null || true)"
-	[[ "$src" == /dev/loop* ]] || return 0
+	stateroot_xfs_is_loop_mount || return 0
+	src="$(findmnt -no SOURCE "$XFS_MOUNT_POINT")"
 	sudo_ losetup --direct-io=on "$src" \
 		|| log "WARN: $src stays on buffered I/O; checkpoints may get fastlet OOM-killed"
 }
