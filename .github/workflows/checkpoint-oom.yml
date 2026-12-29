@@ -3,11 +3,11 @@
 name: Checkpoint OOM
 on:
   push:
-    branches: [ci/checkpoint-oom-final]
+    branches: [ci/checkpoint-oom-pr4357]
 permissions:
   contents: read
 concurrency:
-  group: checkpoint-oom-final
+  group: checkpoint-oom-pr4357
   cancel-in-progress: true
 jobs:
   load:
@@ -35,8 +35,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           path: osb
-          repository: ${{ matrix.storage != 'main' && 'hpliStartAgain/OpenSandbox' || 'opensandbox-group/OpenSandbox' }}
-          ref: ${{ matrix.storage == 'vault' && '19d39d1299a892ffa35611477c9491b1ab90c12b' || matrix.storage == 'patched' && 'e70cd6850c65d5d8147097f44cfb5660efcd948b' || '7f8ccf05a99fd68af8df82a60d63b56bcb545a44' }}
+          repository: ${{ matrix.storage != 'main' && 'noxlys/OpenSandbox' || 'opensandbox-group/OpenSandbox' }}
+          ref: ${{ matrix.storage == 'vault' && '19d39d1299a892ffa35611477c9491b1ab90c12b' || matrix.storage == 'patched' && 'c1a41a9cee75e47d230f739c751a33b0f6704de3' || '7f8ccf05a99fd68af8df82a60d63b56bcb545a44' }}
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
@@ -81,6 +81,12 @@ jobs:
           sudo dmesg -T | grep -E -A140 'invoked oom-killer' > evidence/dmesg-oom.txt || true
           sudo -E env "PATH=$PATH" kubectl -n opensandbox-dataplane describe pods > evidence/pods.txt 2>&1 || true
           df -h /; free -g
+      - name: Tear down and check that no loop device is left
+        timeout-minutes: 10
+        working-directory: osb
+        run: |
+          sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/integration-env.sh down
+          losetup -l; ! findmnt /var/lib/fast-sandbox; ! losetup -l | grep fast-sandbox.img
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -94,17 +100,21 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: e70cd6850c65d5d8147097f44cfb5660efcd948b
+          repository: noxlys/OpenSandbox
+          ref: c1a41a9cee75e47d230f739c751a33b0f6704de3
           persist-credentials: false
       - run: sudo apt-get install -y xfsprogs >/dev/null
       - name: Unit tests as root
         run: sudo python3 -m unittest discover -v -s scripts/tests -p 'test_fast_sandbox_state_root_setup.py'
-      - name: Real mount, then the printed remount steps
+      - name: Real mount, then the printed boot setup
         run: |
+          dio() { test "$(losetup -nO DIO "$(findmnt -no SOURCE /srv/fsb)" | tr -d ' ')" = 1; }
           sudo ./scripts/fast-sandbox-state-root-setup.sh 11G /srv/fsb /srv/fsb.xfs | tee out.txt
-          losetup -l; test "$(losetup -nO DIO "$(findmnt -no SOURCE /srv/fsb)" | tr -d ' ')" = 1
-          sudo umount /srv/fsb; test -z "$(losetup -j /srv/fsb.xfs)"
-          grep ' xfs loop,noatime 0 0$' out.txt | sudo tee -a /etc/fstab
-          sudo mount /srv/fsb; losetup -l
-          grep '^losetup ' out.txt | sudo bash -e
-          losetup -l; test "$(losetup -nO DIO "$(findmnt -no SOURCE /srv/fsb)" | tr -d ' ')" = 1
+          losetup -l; dio
+          sudo losetup --detach "$(findmnt -no SOURCE /srv/fsb)"; sudo umount /srv/fsb
+          test -z "$(losetup -j /srv/fsb.xfs)"
+          sed -n '/^\[Unit\]/,/^WantedBy=/p' out.txt | sudo tee /etc/systemd/system/fast-sandbox-state-root-loop.service
+          grep ' xfs loop,noatime' out.txt | sudo tee -a /etc/fstab
+          sudo systemctl daemon-reload; sudo systemctl enable fast-sandbox-state-root-loop.service
+          sudo systemctl start srv-fsb.mount; systemctl status --no-pager fast-sandbox-state-root-loop.service srv-fsb.mount
+          losetup -l; dio; test "$(losetup -j /srv/fsb.xfs | wc -l)" = 1
