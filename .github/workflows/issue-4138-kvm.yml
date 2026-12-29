@@ -33,6 +33,8 @@ jobs:
       KIND_SINGLE: "1"
       OCI_STACK: "0"
       WORK: ${{ github.workspace }}/work
+      # Resume offsets in seconds; "seal" resumes once the export is logged.
+      TRIGGERS: 0.2 1 1 2 3 3.5 seal
       FSB_GOPROXY: https://proxy.golang.org,direct
     steps:
       - uses: actions/checkout@v6
@@ -83,20 +85,33 @@ jobs:
           cat evidence/summary.md >> "$GITHUB_STEP_SUMMARY" || true
           exit "$rc"
       - name: Existing pause/resume stage
-        if: ${{ !cancelled() && steps.race.outcome != 'skipped' && matrix.arm == 'fixed' }}
+        if: ${{ !cancelled() && steps.race.outcome != 'skipped' }}
         timeout-minutes: 15
         working-directory: osb
         run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/verify/pause-resume.sh
-      - name: Existing vault stage
-        if: ${{ !cancelled() && steps.race.outcome != 'skipped' && matrix.arm == 'fixed' }}
+      # Upstream runs this stage only on the overlaybd lane. On the native lane
+      # it reads the checkpoint once, right after Paused, while the upload may
+      # still be running. Run it unmodified on both arms to compare.
+      - name: Existing vault stage, unmodified
+        if: ${{ !cancelled() && steps.race.outcome != 'skipped' }}
+        continue-on-error: true
         timeout-minutes: 25
         working-directory: osb
         run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/verify/vault.sh
+      - name: Existing vault stage, waiting for the checkpoint upload
+        if: ${{ !cancelled() && steps.race.outcome != 'skipped' }}
+        timeout-minutes: 25
+        working-directory: osb
+        run: |
+          stage=scripts/fast-sandbox-env/verify/vault.sh
+          sed -i 's|^\t\tcheckpoint_bundle="$(vault_checkpoint_bundle "$VERIFY_ID")" .*|\t\twait_for "checkpoint vault.json uploaded" 60 vault_checkpoint_bundle "$VERIFY_ID"\n&|' "$stage"
+          git diff --exit-code "$stage" && { echo "wait was not added"; exit 1; }
+          sudo -E env "PATH=$PATH" "$stage"
       # Keys, certificates and rendered Secrets stay on the runner.
       - name: Collect evidence
         if: always()
         run: |
-          mkdir -p evidence
+          mkdir -p evidence; sudo chown -R "$(id -u):$(id -g)" evidence
           for c in fastlet egress; do
             sudo -E env "PATH=$PATH" kubectl -n opensandbox-dataplane logs -l app=sandbox-fastlet -c "$c" --timestamps --tail=20000 > "evidence/$c.log" 2>&1 || true
           done
