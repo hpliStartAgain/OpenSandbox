@@ -3,11 +3,11 @@
 name: Checkpoint OOM
 on:
   push:
-    branches: [ci/checkpoint-oom]
+    branches: [ci/checkpoint-oom-final]
 permissions:
   contents: read
 concurrency:
-  group: checkpoint-oom
+  group: checkpoint-oom-final
   cancel-in-progress: true
 jobs:
   load:
@@ -19,10 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {storage: main, copy: 1}
           - {storage: patched, copy: 1}
-          - {storage: patched, copy: 2}
-          - {storage: vault, copy: 1}
     env:
       KIND_SINGLE: "1"
       OCI_STACK: "0"
@@ -39,7 +36,7 @@ jobs:
         with:
           path: osb
           repository: ${{ matrix.storage != 'main' && 'hpliStartAgain/OpenSandbox' || 'opensandbox-group/OpenSandbox' }}
-          ref: ${{ matrix.storage == 'vault' && '19d39d1299a892ffa35611477c9491b1ab90c12b' || matrix.storage == 'patched' && '5d0a3bc472491c4ef04016b00e77ad4acf2442c7' || '7f8ccf05a99fd68af8df82a60d63b56bcb545a44' }}
+          ref: ${{ matrix.storage == 'vault' && '19d39d1299a892ffa35611477c9491b1ab90c12b' || matrix.storage == 'patched' && 'e70cd6850c65d5d8147097f44cfb5660efcd948b' || '7f8ccf05a99fd68af8df82a60d63b56bcb545a44' }}
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
@@ -97,7 +94,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 5d0a3bc472491c4ef04016b00e77ad4acf2442c7
+          ref: e70cd6850c65d5d8147097f44cfb5660efcd948b
           persist-credentials: false
       - run: sudo apt-get install -y xfsprogs >/dev/null
       - name: Unit tests as root
