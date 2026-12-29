@@ -1,0 +1,104 @@
+# Fork-only verification of OpenSandbox#4138 on hosted KVM runners.
+# control: upstream main of both repositories. fixed: the same plus both PRs.
+name: Issue 4138 KVM race
+on:
+  push:
+    branches: [ci/issue-4138-kvm]
+permissions:
+  contents: read
+concurrency:
+  group: issue-4138-kvm
+  cancel-in-progress: true
+jobs:
+  race:
+    if: github.repository == 'hpliStartAgain/OpenSandbox'
+    name: ${{ matrix.arm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: control
+            osb_repo: opensandbox-group/OpenSandbox
+            osb_ref: 816c77f9bdc630f0a41a07d9144ec4058d27e597
+            fsb_repo: https://github.com/opensandbox-group/fast-sandbox.git
+            fsb_commit: 4c574432be36a6e54ca966b3f50c1153b4fed04e
+          - arm: fixed
+            osb_repo: hpliStartAgain/OpenSandbox
+            osb_ref: 60e37e0527bafda01109e8c954d9d86936e21e0f
+            fsb_repo: https://github.com/hpliStartAgain/fast-sandbox.git
+            fsb_commit: a937e08c50ef198e752031fe1780c845d96d1f30
+    env:
+      KIND_SINGLE: "1"
+      OCI_STACK: "0"
+      WORK: ${{ github.workspace }}/work
+      FSB_GOPROXY: https://proxy.golang.org,direct
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: ci
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          path: osb
+          repository: ${{ matrix.osb_repo }}
+          ref: ${{ matrix.osb_ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - uses: astral-sh/setup-uv@v7
+      - name: Host facts
+        run: |
+          ls -l /dev/kvm; nproc; free -g; df -h / /mnt; uname -r
+      - name: Select the fast-sandbox commit
+        working-directory: osb
+        env:
+          FSB_REPO: ${{ matrix.fsb_repo }}
+          FSB_COMMIT: ${{ matrix.fsb_commit }}
+        run: |
+          sed -i "s|^repo:.*|repo: $FSB_REPO|; s|^commit:.*|commit: $FSB_COMMIT|" manifests/third-party/fast-sandbox.commit
+          manifests/release/build-fast-sandbox.sh --no-build --sync-crds
+          git rev-parse HEAD; git status --short; tail -2 manifests/third-party/fast-sandbox.commit
+      - name: Bring up the environment
+        timeout-minutes: 50
+        working-directory: osb
+        run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/integration-env.sh up
+      - name: Pause/resume race
+        id: race
+        timeout-minutes: 45
+        run: |
+          rc=0
+          sudo -E env "PATH=$PATH" ./ci/race/race.sh "${{ matrix.arm }}" "$PWD/osb" "$PWD/evidence" || rc=$?
+          cat evidence/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$rc"
+      - name: Existing pause/resume stage
+        if: ${{ !cancelled() && steps.race.outcome != 'skipped' && matrix.arm == 'fixed' }}
+        timeout-minutes: 15
+        working-directory: osb
+        run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/verify/pause-resume.sh
+      - name: Existing vault stage
+        if: ${{ !cancelled() && steps.race.outcome != 'skipped' && matrix.arm == 'fixed' }}
+        timeout-minutes: 25
+        working-directory: osb
+        run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/verify/vault.sh
+      # Keys, certificates and rendered Secrets stay on the runner.
+      - name: Collect evidence
+        if: always()
+        run: |
+          mkdir -p evidence
+          for c in fastlet egress; do
+            sudo -E env "PATH=$PATH" kubectl -n opensandbox-dataplane logs -l app=sandbox-fastlet -c "$c" --timestamps --tail=20000 > "evidence/$c.log" 2>&1 || true
+          done
+          sudo -E env "PATH=$PATH" kubectl -n opensandbox-system logs deploy/fast-sandbox-controller --all-containers --tail=5000 > evidence/controller.log 2>&1 || true
+          sudo cp -a work/logs work/run.log evidence/ 2>/dev/null || true
+          sudo chown -R "$(id -u):$(id -g)" evidence
+          df -h /; free -g
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: race-${{ matrix.arm }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 14
