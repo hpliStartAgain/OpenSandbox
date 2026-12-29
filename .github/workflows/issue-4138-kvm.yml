@@ -26,7 +26,7 @@ jobs:
             fsb_commit: 4c574432be36a6e54ca966b3f50c1153b4fed04e
           - arm: fixed
             osb_repo: hpliStartAgain/OpenSandbox
-            osb_ref: 60e37e0527bafda01109e8c954d9d86936e21e0f
+            osb_ref: 6586a3ad1bc603e8dcf5c97610f386590fa114bb
             fsb_repo: https://github.com/hpliStartAgain/fast-sandbox.git
             fsb_commit: a937e08c50ef198e752031fe1780c845d96d1f30
     env:
@@ -62,6 +62,14 @@ jobs:
           sed -i "s|^repo:.*|repo: $FSB_REPO|; s|^commit:.*|commit: $FSB_COMMIT|" manifests/third-party/fast-sandbox.commit
           manifests/release/build-fast-sandbox.sh --no-build --sync-crds
           git rev-parse HEAD; git status --short; tail -2 manifests/third-party/fast-sandbox.commit
+      # The default request is one CPU per slot, which a 4-CPU runner cannot
+      # schedule. Limits stay at the default.
+      - name: Fit the pool on this runner
+        working-directory: osb
+        run: |
+          pool=scripts/fast-sandbox-env/manifests/pool/firecracker-egress-pool.yaml
+          sed -i '/image: "@FASTLET_IMAGE@"/a\        resources:\n          requests:\n            cpu: 500m\n            memory: 1Gi' "$pool"
+          git diff "$pool"; grep -A4 'resources:' "$pool" | head -5
       - name: Bring up the environment
         timeout-minutes: 50
         working-directory: osb
@@ -93,6 +101,8 @@ jobs:
             sudo -E env "PATH=$PATH" kubectl -n opensandbox-dataplane logs -l app=sandbox-fastlet -c "$c" --timestamps --tail=20000 > "evidence/$c.log" 2>&1 || true
           done
           sudo -E env "PATH=$PATH" kubectl -n opensandbox-system logs deploy/fast-sandbox-controller --all-containers --tail=5000 > evidence/controller.log 2>&1 || true
+          sudo -E env "PATH=$PATH" kubectl describe nodes > evidence/nodes.txt 2>&1 || true
+          sudo -E env "PATH=$PATH" kubectl -n opensandbox-dataplane describe pods > evidence/pods.txt 2>&1 || true
           sudo cp -a work/logs work/run.log evidence/ 2>/dev/null || true
           sudo chown -R "$(id -u):$(id -g)" evidence
           df -h /; free -g
