@@ -4307,6 +4307,8 @@ vault_lifecycle_verify() {
 		vault_log_contains "subject s-$sandbox_uid: vault exported to snapshot bundle"
 	checkpoint_ref="$(kubectl -n "$RESOURCE_NS" get sandbox "$VERIFY_ID" -o jsonpath='{.status.runtime.checkpoint.manifestRef}' 2>/dev/null || true)"
 	if [[ "$checkpoint_ref" == "s3://$RUSTFS_BUCKET/"* ]]; then
+		# Paused only means resumable: the upload may still be in progress.
+		wait_for "checkpoint vault.json uploaded" 60 vault_checkpoint_bundle "$VERIFY_ID"
 		checkpoint_bundle="$(vault_checkpoint_bundle "$VERIFY_ID")" \
 			|| fail "vault verify: failed to read checkpoint vault.json from $checkpoint_ref"
 		vault_assert_sealed_envelope "$checkpoint_bundle" "checkpoint" "$initial_kid" "$vault_secret" \

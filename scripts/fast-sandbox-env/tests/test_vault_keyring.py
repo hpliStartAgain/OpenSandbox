@@ -131,6 +131,17 @@ class VaultKeyringManifestAndSyncTest(unittest.TestCase):
         vault_defs = _extract_functions(VAULT_SH, self.SYNC_HELPERS)
         self.assertEqual(env_defs, vault_defs)
 
+    def test_checkpoint_vault_read_waits_for_the_upload(self):
+        # Paused is reported before the checkpoint upload finishes.
+        wait = 'wait_for "checkpoint vault.json uploaded" 60 vault_checkpoint_bundle "$VERIFY_ID"'
+        read = 'checkpoint_bundle="$(vault_checkpoint_bundle "$VERIFY_ID")"'
+        for path in (ENV_SH, VAULT_SH):
+            with self.subTest(path=path):
+                with open(path, encoding="utf-8") as handle:
+                    text = handle.read()
+                self.assertEqual(text.count(read), 1)
+                self.assertIn(wait, text[: text.index(read)])
+
     def test_integration_env_wires_vault_keyring_up_and_cleanup(self):
         with open(ENV_SH, encoding="utf-8") as handle:
             text = handle.read()
