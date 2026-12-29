@@ -12,12 +12,16 @@ concurrency:
 jobs:
   race:
     if: github.repository == 'hpliStartAgain/OpenSandbox'
-    name: ${{ matrix.arm }}
+    name: ${{ matrix.mode }}-${{ matrix.arm }}
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     strategy:
       fail-fast: false
       matrix:
+        # race: enough memory that back-to-back checkpoints cannot OOM fastlet.
+        # soak: default memory limit and the same load on both arms.
+        mode: [race, soak]
+        arm: [control, fixed]
         include:
           - arm: control
             osb_repo: opensandbox-group/OpenSandbox
@@ -34,7 +38,8 @@ jobs:
       OCI_STACK: "0"
       WORK: ${{ github.workspace }}/work
       # Resume offsets in seconds; "seal" resumes once the export is logged.
-      TRIGGERS: 0.2 1 1 2 3 3.5 seal
+      MODE: ${{ matrix.mode }}
+      TRIGGERS: ${{ matrix.mode == 'race' && '0.2 0.5 1 1 1.5 2 2 2.5 3 3 3.5 seal none' || 'none none none none none none cancel cancel cancel cancel cancel cancel cancel cancel cancel cancel crash crash' }}
       FSB_GOPROXY: https://proxy.golang.org,direct
     steps:
       - uses: actions/checkout@v6
@@ -65,13 +70,14 @@ jobs:
           manifests/release/build-fast-sandbox.sh --no-build --sync-crds
           git rev-parse HEAD; git status --short; tail -2 manifests/third-party/fast-sandbox.commit
       # The default request is one CPU per slot, which a 4-CPU runner cannot
-      # schedule. Limits stay at the default.
+      # schedule. Limits stay at the default, except for memory in race mode.
       - name: Fit the pool on this runner
         working-directory: osb
         run: |
           pool=scripts/fast-sandbox-env/manifests/pool/firecracker-egress-pool.yaml
           sed -i '/image: "@FASTLET_IMAGE@"/a\        resources:\n          requests:\n            cpu: 500m\n            memory: 1Gi' "$pool"
-          git diff "$pool"; grep -A4 'resources:' "$pool" | head -5
+          [ "$MODE" = soak ] || sed -i '/^            memory: 1Gi$/a\          limits:\n            memory: 10Gi' "$pool"
+          git diff "$pool"; grep -A6 'resources:' "$pool" | head -7
       - name: Bring up the environment
         timeout-minutes: 50
         working-directory: osb
@@ -85,21 +91,15 @@ jobs:
           cat evidence/summary.md >> "$GITHUB_STEP_SUMMARY" || true
           exit "$rc"
       - name: Existing pause/resume stage
-        if: ${{ !cancelled() && steps.race.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.race.outcome != 'skipped' && matrix.mode == 'race' }}
         timeout-minutes: 15
         working-directory: osb
         run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/verify/pause-resume.sh
       # Upstream runs this stage only on the overlaybd lane. On the native lane
       # it reads the checkpoint once, right after Paused, while the upload may
-      # still be running. Run it unmodified on both arms to compare.
-      - name: Existing vault stage, unmodified
-        if: ${{ !cancelled() && steps.race.outcome != 'skipped' }}
-        continue-on-error: true
-        timeout-minutes: 25
-        working-directory: osb
-        run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/verify/vault.sh
+      # still be running; unmodified, it fails that way on both arms.
       - name: Existing vault stage, waiting for the checkpoint upload
-        if: ${{ !cancelled() && steps.race.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.race.outcome != 'skipped' && matrix.mode == 'race' }}
         timeout-minutes: 25
         working-directory: osb
         run: |
@@ -120,10 +120,11 @@ jobs:
           sudo -E env "PATH=$PATH" kubectl -n opensandbox-dataplane describe pods > evidence/pods.txt 2>&1 || true
           sudo cp -a work/logs work/run.log evidence/ 2>/dev/null || true
           sudo chown -R "$(id -u):$(id -g)" evidence
+          sudo dmesg -T | grep -iE -A40 'invoked oom-killer|oom-kill:' | tail -400 > evidence/dmesg-oom.txt || true
           df -h /; free -g
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: race-${{ matrix.arm }}-${{ github.run_attempt }}
+          name: ${{ matrix.mode }}-${{ matrix.arm }}-${{ github.run_attempt }}
           path: evidence/
           retention-days: 14
