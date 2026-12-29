@@ -22,6 +22,7 @@ jobs:
           - {storage: main, copy: 1}
           - {storage: patched, copy: 1}
           - {storage: patched, copy: 2}
+          - {storage: vault, copy: 1}
     env:
       KIND_SINGLE: "1"
       OCI_STACK: "0"
@@ -37,14 +38,17 @@ jobs:
       - uses: actions/checkout@v6
         with:
           path: osb
-          repository: ${{ matrix.storage == 'patched' && 'hpliStartAgain/OpenSandbox' || 'opensandbox-group/OpenSandbox' }}
-          ref: ${{ matrix.storage == 'patched' && '5d0a3bc472491c4ef04016b00e77ad4acf2442c7' || '7f8ccf05a99fd68af8df82a60d63b56bcb545a44' }}
+          repository: ${{ matrix.storage != 'main' && 'hpliStartAgain/OpenSandbox' || 'opensandbox-group/OpenSandbox' }}
+          ref: ${{ matrix.storage == 'vault' && '19d39d1299a892ffa35611477c9491b1ab90c12b' || matrix.storage == 'patched' && '5d0a3bc472491c4ef04016b00e77ad4acf2442c7' || '7f8ccf05a99fd68af8df82a60d63b56bcb545a44' }}
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           go-version: '1.26.11'
           cache: false
+      # The environment runs as root, so the runner cannot prune the cache.
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
       - name: Host facts
         run: |
           ls -l /dev/kvm; nproc; free -g; df -h / /mnt; uname -r
@@ -62,7 +66,13 @@ jobs:
         run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/integration-env.sh up
       - name: State root device
         run: findmnt /var/lib/fast-sandbox; losetup -l
+      - name: Vault stage
+        if: matrix.storage == 'vault'
+        timeout-minutes: 25
+        working-directory: osb
+        run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/verify/vault.sh
       - name: Checkpoint load
+        if: matrix.storage != 'vault'
         timeout-minutes: 60
         run: |
           sudo -E env "PATH=$PATH" ./ci/race/race.sh load "$PWD/osb" "$PWD/evidence"
