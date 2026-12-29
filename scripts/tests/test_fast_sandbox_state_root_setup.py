@@ -39,6 +39,8 @@ if name == 'df':
     print(os.environ.get('FREE_BYTES', str(200 * 1024**3)))
 elif name == 'mountpoint':
     sys.exit(0 if os.environ.get('MOUNTED') == '1' else 1)
+elif name == 'findmnt':
+    print('/dev/loop7')
 elif name == 'cp':
     shutil.copyfile(sys.argv[-2], sys.argv[-1])
 """
@@ -55,7 +57,7 @@ class StateRootSetupTest(unittest.TestCase):
         self.calls = self.root / "calls.jsonl"
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
-        for name in ("df", "mountpoint", "fallocate", "mkfs.xfs", "mount", "cp"):
+        for name in ("df", "mountpoint", "fallocate", "mkfs.xfs", "mount", "findmnt", "losetup", "cp"):
             stub = bin_dir / name
             stub.write_text(STUB)
             stub.chmod(0o755)
@@ -139,7 +141,10 @@ class StateRootSetupTest(unittest.TestCase):
         names = [op[0] for op in self.operations()]
         self.assertLess(names.index("fallocate"), names.index("mkfs.xfs"))
         self.assertLess(names.index("mkfs.xfs"), names.index("mount"))
-        self.assertLess(names.index("mount"), names.index("cp"))
+        self.assertLess(names.index("mount"), names.index("losetup"))
+        self.assertLess(names.index("losetup"), names.index("cp"))
+        self.assertIn(["losetup", "--direct-io=on", "/dev/loop7"], self.operations())
+        self.assertIn(f'losetup --direct-io=on "$(findmnt -no SOURCE {self.target})"', result.stdout)
         self.assertIn(["mkfs.xfs", "-m", "reflink=1", str(self.backing)], self.operations())
         self.assertEqual(list(self.target.iterdir()), [])
         result = self.run_setup(dry_run=False)
@@ -163,6 +168,13 @@ class StateRootSetupTest(unittest.TestCase):
         self.assertIn("retained", result.stderr)
         self.assertTrue(self.backing.exists())
         self.assertEqual(list(self.target.iterdir()), [])
+
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "requires root; disk operations are stubbed")
+    def test_buffered_loop_fallback_warns(self):
+        self.env["FAIL_COMMAND"] = "losetup"
+        result = self.run_setup(dry_run=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("buffered I/O", result.stderr)
 
     @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "requires root; disk operations are stubbed")
     def test_mount_failure_retains_image(self):

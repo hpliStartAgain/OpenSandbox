@@ -116,6 +116,57 @@ class StateRootXFSTest(unittest.TestCase):
                 self.assertFalse((fc / sub).exists(), f"{node}/{sub} should be purged")
             self.assertTrue((fc / "keep-custom" / "marker").exists())
 
+    def stateroot_up(self, source, mounted=False, losetup_status=0):
+        stubs = r'''
+findmnt() {
+    case "$*" in
+        *"FSTYPE"*) [[ "$MOUNTED" == 1 ]] && printf 'xfs\n' ;;
+        *"SOURCE"*) printf '%s\n' "$SOURCE" ;;
+    esac
+}
+losetup() {
+    printf 'losetup %s\n' "$*" >> "$CALLS"
+    return "$LOSETUP_STATUS"
+}
+mount() { printf 'mount %s\n' "$*" >> "$CALLS"; }
+cp() { :; }
+ensure_xfsprogs() { :; }
+stateroot_scrub() { :; }
+stateroot_free_gib() { echo 40; }
+XFS_MIN_FREE_GIB=28
+'''
+        return self.run_shell(
+            ["stateroot_loop_direct_io", "stateroot_xfs_up"],
+            "stateroot_xfs_up",
+            definitions=stubs,
+            SOURCE=source,
+            MOUNTED="1" if mounted else "0",
+            LOSETUP_STATUS=str(losetup_status),
+        )
+
+    def test_stateroot_xfs_up_switches_the_loop_device_to_direct_io(self):
+        switch = "losetup --direct-io=on /dev/loop3"
+        proc = self.stateroot_up("/dev/loop3")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = self.calls.read_text().splitlines()
+        self.assertEqual(calls, [f"mount -o noatime {self.loop_file} {self.mount_point}", switch])
+
+        # A mount left behind by a killed run may still be buffered.
+        self.calls.write_text("")
+        proc = self.stateroot_up("/dev/loop3", mounted=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), [switch])
+
+    def test_stateroot_xfs_up_leaves_a_real_disk_alone(self):
+        proc = self.stateroot_up("/dev/nvme1n1", mounted=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.calls.read_text(), "")
+
+    def test_stateroot_xfs_up_continues_without_direct_io_support(self):
+        proc = self.stateroot_up("/dev/loop3", losetup_status=1)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("buffered I/O", proc.stderr)
+
     def test_stateroot_xfs_down_unmounts_loop_device_matched_by_losetup_j(self):
         stubs = r'''
 findmnt() {

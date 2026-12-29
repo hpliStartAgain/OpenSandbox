@@ -1107,6 +1107,18 @@ ensure_xfsprogs() {
 	fi
 }
 
+# A buffered loop device caches every StateRoot write a second time, in the
+# writer's memory cgroup but from the loop worker, whose NOIO allocations cannot
+# wait for writeback: checkpoints then get fastlet OOM-killed. Switching the
+# mounted device keeps its autoclear, so unmounting still releases it.
+stateroot_loop_direct_io() {
+	local src
+	src="$(findmnt -no SOURCE "$XFS_MOUNT_POINT" 2>/dev/null || true)"
+	[[ "$src" == /dev/loop* ]] || return 0
+	sudo_ losetup --direct-io=on "$src" \
+		|| log "WARN: $src stays on buffered I/O; checkpoints may get fastlet OOM-killed"
+}
+
 stateroot_xfs_up() {
 	[[ "$XFS_STATEROOT" == 1 ]] || {
 		sudo_ mkdir -p "$XFS_MOUNT_POINT"
@@ -1119,6 +1131,7 @@ stateroot_xfs_up() {
 		# node label and template builds stop scheduling).
 		stateroot_scrub
 		if (( $(stateroot_free_gib) >= XFS_MIN_FREE_GIB )); then
+			stateroot_loop_direct_io
 			pass "XFS StateRoot ready (reflink CoW rootfs, scrubbed)"
 			return 0
 		fi
@@ -1135,6 +1148,7 @@ stateroot_xfs_up() {
 	sudo_ mkdir -p "$XFS_MOUNT_POINT"
 	sudo_ mount -o noatime "$XFS_LOOP_FILE" "$XFS_MOUNT_POINT" \
 		|| die "mount $XFS_LOOP_FILE at $XFS_MOUNT_POINT failed (loop support? try XFS_STATEROOT=0)"
+	stateroot_loop_direct_io
 	local a b
 	a="$XFS_MOUNT_POINT/.reflink-a"
 	b="$XFS_MOUNT_POINT/.reflink-b"

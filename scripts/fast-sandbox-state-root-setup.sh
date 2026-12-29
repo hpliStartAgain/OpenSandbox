@@ -73,7 +73,7 @@ available=$(df -B1 --output=avail -- "$ancestor" | awk 'NR==2 {print $1}')
 printf 'Plan: allocate %s at %s; mount XFS reflink at %s\n' "$size" "$backing" "$target"
 if (( dry_run )); then exit 0; fi
 (( EUID == 0 )) || die "run as root (or use --dry-run)"
-for tool in fallocate mkfs.xfs mount cp mktemp rmdir rm flock; do
+for tool in fallocate mkfs.xfs mount findmnt losetup cp mktemp rmdir rm flock; do
     command -v "$tool" >/dev/null || die "missing dependency: $tool"
 done
 umask 077
@@ -99,10 +99,16 @@ trap cleanup EXIT
 fallocate -l "$bytes" -- "$backing"
 mkfs.xfs -m reflink=1 "$backing"
 mount -o loop,noatime -- "$backing" "$target"
+# Buffered loop I/O caches checkpoints twice and can get the runtime OOM-killed.
+if ! losetup --direct-io=on "$(findmnt -no SOURCE -- "$target")"; then
+    echo 'WARNING: the loop device stays on buffered I/O; checkpoints may get the runtime OOM-killed.' >&2
+fi
 probe=$(mktemp -d "$target/.reflink-check.XXXXXX")
 printf 'reflink verification\n' > "$probe/source"
 cp --reflink=always -- "$probe/source" "$probe/clone"
 echo 'OK: XFS mounted; reflink copy verified.'
 echo 'For persistence, review and add this entry to /etc/fstab:'
 printf '%s %s xfs loop,noatime 0 0\n' "$backing" "$target"
+echo 'fstab cannot request direct I/O. After every such mount, before starting the runtime, run:'
+printf 'losetup --direct-io=on "$(findmnt -no SOURCE %s)"\n' "$target"
 echo 'Mount before deploying the runtime; otherwise drain workloads and restart the runtime Pods.'
