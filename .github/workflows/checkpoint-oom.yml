@@ -1,0 +1,97 @@
+# Fork-only. Unmodified upstream main: does fastlet get OOM-killed while
+# checkpointing, and does it depend on the loop device under the state root?
+name: Checkpoint OOM
+on:
+  push:
+    branches: [ci/checkpoint-oom]
+permissions:
+  contents: read
+concurrency:
+  group: checkpoint-oom
+  cancel-in-progress: true
+jobs:
+  load:
+    if: github.repository == 'hpliStartAgain/OpenSandbox'
+    name: ${{ matrix.storage }}-${{ matrix.copy }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        storage: [loop, loop-dio]
+        copy: [1, 2]
+        include:
+          - storage: vault-fix
+            copy: 1
+    env:
+      KIND_SINGLE: "1"
+      OCI_STACK: "0"
+      WORK: ${{ github.workspace }}/work
+      STORAGE: ${{ matrix.storage }}
+      LOAD: 12 10
+      FSB_GOPROXY: https://proxy.golang.org,direct
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: ci
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          path: osb
+          repository: ${{ matrix.storage == 'vault-fix' && 'hpliStartAgain/OpenSandbox' || 'opensandbox-group/OpenSandbox' }}
+          ref: ${{ matrix.storage == 'vault-fix' && 'd1a2257bdb98e5ea43b33a50409717e9a11cd8e6' || 'f907a44080273a69e6b838e5366ad769d8d1a472' }}
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - uses: astral-sh/setup-uv@v7
+      - name: Host facts
+        run: |
+          ls -l /dev/kvm; nproc; free -g; df -h / /mnt; uname -r
+      # The default request is one CPU per slot, which a 4-CPU runner cannot
+      # schedule. Limits stay at the default.
+      - name: Fit the pool on this runner
+        working-directory: osb
+        run: |
+          pool=scripts/fast-sandbox-env/manifests/pool/firecracker-egress-pool.yaml
+          sed -i '/image: "@FASTLET_IMAGE@"/a\        resources:\n          requests:\n            cpu: 500m\n            memory: 1Gi' "$pool"
+          git diff "$pool"
+      # The environment reuses an XFS file system that is already mounted.
+      - name: Mount the state root through a direct I/O loop device
+        if: matrix.storage == 'loop-dio'
+        run: |
+          sudo apt-get install -y xfsprogs >/dev/null
+          sudo truncate -s 48G /state.img; sudo mkfs.xfs -f /state.img >/dev/null
+          dev="$(sudo losetup --direct-io=on --find --show /state.img)"
+          sudo mkdir -p /var/lib/fast-sandbox; sudo mount -o noatime "$dev" /var/lib/fast-sandbox
+      - name: Bring up the environment
+        timeout-minutes: 50
+        working-directory: osb
+        run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/integration-env.sh up
+      - name: State root device
+        run: findmnt /var/lib/fast-sandbox; losetup -l
+      - name: Checkpoint load
+        if: matrix.storage != 'vault-fix'
+        timeout-minutes: 60
+        run: |
+          sudo -E env "PATH=$PATH" ./ci/race/race.sh load "$PWD/osb" "$PWD/evidence"
+          cat evidence/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Vault stage
+        if: matrix.storage == 'vault-fix'
+        timeout-minutes: 25
+        working-directory: osb
+        run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/verify/vault.sh
+      - name: Collect evidence
+        if: always()
+        run: |
+          mkdir -p evidence; sudo chown -R "$(id -u):$(id -g)" evidence
+          sudo dmesg -T | grep -E -A140 'invoked oom-killer' > evidence/dmesg-oom.txt || true
+          sudo -E env "PATH=$PATH" kubectl -n opensandbox-dataplane describe pods > evidence/pods.txt 2>&1 || true
+          df -h /; free -g
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.storage }}-${{ matrix.copy }}-${{ github.run_attempt }}
+          path: evidence/
+          retention-days: 14

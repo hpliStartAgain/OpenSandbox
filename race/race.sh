@@ -165,6 +165,41 @@ round() { # trigger: seal | none (let the pause finish) | cancel (resume after 1
 	poll 60 1 verify_sandbox_gone || say "    sandbox still present after kill"
 }
 
+# load <sandboxes> <cycles>: pause and resume back to back, and stop using a
+# sandbox once fastlet restarts under it.
+load() {
+	local cycle restarts done_cycles=0 ooms=0 started
+	started="$(ms)"
+	for ((N = 1; N <= $1; N++)); do
+		VERIFY_ID="$(osb_api sandbox create --template "$TEMPLATE_ID" --timeout 1h --network-policy-file "$policy" \
+			--skip-health-check -o json 2>>"$OUT/osb.err" | jq -r '.id // empty')"
+		[[ -n "$VERIFY_ID" ]] && poll 180 1 settled || { say "sandbox $N: create failed"; continue; }
+		restarts="$(fastlet_field restartCount)"
+		for ((cycle = 1; cycle <= $2; cycle++)); do
+			call POST "/sandboxes/$VERIFY_ID/pause"
+			poll 90 0.5 paused_or_restarted
+			[[ "$(fastlet_field restartCount)" == "$restarts" ]] && { call POST "/sandboxes/$VERIFY_ID/resume"; poll 90 0.5 settled_or_restarted; }
+			if [[ "$(fastlet_field restartCount)" != "$restarts" ]]; then
+				ooms=$((ooms + 1))
+				say "sandbox $N cycle $cycle: fastlet restarted ($(fastlet_field lastState.terminated.reason)) after $done_cycles completed cycles; HTTP $CODE; phase $(kubectl_get "sandbox/$VERIFY_ID" '{.status.runtime.state}/{.status.conditions[?(@.type=="Ready")].reason}' 2>/dev/null)"
+				sleep 10; break
+			fi
+			done_cycles=$((done_cycles + 1))
+		done
+		osb_api sandbox kill "$VERIFY_ID" >/dev/null 2>&1; poll 60 1 verify_sandbox_gone
+	done
+	{
+		echo "### ${STORAGE}: $ooms fastlet restarts, $done_cycles completed pause/resume cycles, $((($(ms) - started) / 1000)) s"
+		echo "Peak MiB in the fastlet cgroup: total $(peak 0 2), anon $(peak 0 3), dirty $(peak 0 6), writeback $(peak 0 7)"
+	} | tee "$OUT/summary.md"
+}
+paused_or_restarted() { sandbox_paused || [[ "$(fastlet_field restartCount)" != "$restarts" ]]; }
+settled_or_restarted() { settled || [[ "$(fastlet_field restartCount)" != "$restarts" ]]; }
+if [[ -n "${LOAD:-}" ]]; then
+	# shellcheck disable=SC2086
+	load $LOAD; exit 0
+fi
+
 N=0 SETUP_FAILED=0 CODE="" BODY=""
 for trigger in ${TRIGGERS:-seal 1 seal 0.5 seal 1}; do round "$trigger"; done
 
