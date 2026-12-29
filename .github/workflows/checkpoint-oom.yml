@@ -18,11 +18,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        storage: [loop, loop-dio]
-        copy: [1, 2]
         include:
-          - storage: vault-fix
-            copy: 1
+          - {storage: main, copy: 1}
+          - {storage: patched, copy: 1}
+          - {storage: patched, copy: 2}
     env:
       KIND_SINGLE: "1"
       OCI_STACK: "0"
@@ -38,8 +37,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           path: osb
-          repository: ${{ matrix.storage == 'vault-fix' && 'hpliStartAgain/OpenSandbox' || 'opensandbox-group/OpenSandbox' }}
-          ref: ${{ matrix.storage == 'vault-fix' && 'd1a2257bdb98e5ea43b33a50409717e9a11cd8e6' || 'f907a44080273a69e6b838e5366ad769d8d1a472' }}
+          repository: ${{ matrix.storage == 'patched' && 'hpliStartAgain/OpenSandbox' || 'opensandbox-group/OpenSandbox' }}
+          ref: ${{ matrix.storage == 'patched' && '5d0a3bc472491c4ef04016b00e77ad4acf2442c7' || '7f8ccf05a99fd68af8df82a60d63b56bcb545a44' }}
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
@@ -57,14 +56,6 @@ jobs:
           pool=scripts/fast-sandbox-env/manifests/pool/firecracker-egress-pool.yaml
           sed -i '/image: "@FASTLET_IMAGE@"/a\        resources:\n          requests:\n            cpu: 500m\n            memory: 1Gi' "$pool"
           git diff "$pool"
-      # The environment reuses an XFS file system that is already mounted.
-      - name: Mount the state root through a direct I/O loop device
-        if: matrix.storage == 'loop-dio'
-        run: |
-          sudo apt-get install -y xfsprogs >/dev/null
-          sudo truncate -s 48G /state.img; sudo mkfs.xfs -f /state.img >/dev/null
-          dev="$(sudo losetup --direct-io=on --find --show /state.img)"
-          sudo mkdir -p /var/lib/fast-sandbox; sudo mount -o noatime "$dev" /var/lib/fast-sandbox
       - name: Bring up the environment
         timeout-minutes: 50
         working-directory: osb
@@ -72,16 +63,10 @@ jobs:
       - name: State root device
         run: findmnt /var/lib/fast-sandbox; losetup -l
       - name: Checkpoint load
-        if: matrix.storage != 'vault-fix'
         timeout-minutes: 60
         run: |
           sudo -E env "PATH=$PATH" ./ci/race/race.sh load "$PWD/osb" "$PWD/evidence"
           cat evidence/summary.md >> "$GITHUB_STEP_SUMMARY"
-      - name: Vault stage
-        if: matrix.storage == 'vault-fix'
-        timeout-minutes: 25
-        working-directory: osb
-        run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/verify/vault.sh
       - name: Collect evidence
         if: always()
         run: |
@@ -95,3 +80,24 @@ jobs:
           name: ${{ matrix.storage }}-${{ matrix.copy }}-${{ github.run_attempt }}
           path: evidence/
           retention-days: 14
+  setup-script:
+    if: github.repository == 'hpliStartAgain/OpenSandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 5d0a3bc472491c4ef04016b00e77ad4acf2442c7
+          persist-credentials: false
+      - run: sudo apt-get install -y xfsprogs >/dev/null
+      - name: Unit tests as root
+        run: sudo python3 -m unittest discover -v -s scripts/tests -p 'test_fast_sandbox_state_root_setup.py'
+      - name: Real mount, then the printed remount steps
+        run: |
+          sudo ./scripts/fast-sandbox-state-root-setup.sh 11G /srv/fsb /srv/fsb.xfs | tee out.txt
+          losetup -l; test "$(losetup -nO DIO "$(findmnt -no SOURCE /srv/fsb)" | tr -d ' ')" = 1
+          sudo umount /srv/fsb; test -z "$(losetup -j /srv/fsb.xfs)"
+          grep ' xfs loop,noatime 0 0$' out.txt | sudo tee -a /etc/fstab
+          sudo mount /srv/fsb; losetup -l
+          grep '^losetup ' out.txt | sudo bash -e
+          losetup -l; test "$(losetup -nO DIO "$(findmnt -no SOURCE /srv/fsb)" | tr -d ' ')" = 1
