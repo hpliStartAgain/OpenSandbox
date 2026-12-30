@@ -148,7 +148,7 @@ func serve(ctx context.Context, cfg *config.Config, api, sandbox net.Listener) e
 	if err != nil {
 		return errSetup
 	}
-	routes, err := router.New(router.Options{Config: cfg, Native: client})
+	routes, err := router.New(router.Options{Config: cfg, Native: client, ConfirmNewRequests: true})
 	if err != nil {
 		return errSetup
 	}

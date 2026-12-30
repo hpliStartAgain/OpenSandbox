@@ -142,6 +142,37 @@ func (h *Handler) releaseLocked(id string, a *admission) {
 	h.settleLocked(id, a)
 }
 
+// confirmRequest checks a new lab request independently of the watch that owns
+// existing streams. It never publishes its observation or extends their lease.
+func (h *Handler) confirmRequest(ctx context.Context, id string, a *admission, current *route) error {
+	readCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(a.ctx, cancel)
+	defer stop()
+	next, err := h.observe(readCtx, id, current.expires)
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if a.denied != nil {
+		return a.denied
+	}
+	if readCtx.Err() != nil || h.admissions[id] != a || a.ctx.Err() != nil {
+		return errUnavailable
+	}
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	if a.route == nil || !now.Before(current.expires) || !now.Before(a.route.expires) || !now.Before(next.expires) ||
+		current.createdAt.IsZero() || next.createdAt.IsZero() {
+		return errUnavailable
+	}
+	if !next.same(current) || !a.route.same(current) {
+		return errRouteChanged
+	}
+	return nil
+}
+
 // watch rereads native state while a has active requests. One watch serves all
 // requests to a sandbox. It ends a when the sandbox is no longer running, its
 // route changes, or no read succeeds before the last observation expires.

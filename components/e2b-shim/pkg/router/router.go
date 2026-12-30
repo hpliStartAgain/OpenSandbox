@@ -78,6 +78,9 @@ type Options struct {
 	Config *config.Config
 	Native Backend
 	Logger *slog.Logger
+	// ConfirmNewRequests makes the isolated Gate 1a lab confirm native state
+	// for each new request without refreshing the shared stream observation.
+	ConfirmNewRequests bool
 }
 
 // Handler forwards E2B data-plane requests. It also implements
@@ -91,6 +94,7 @@ type Handler struct {
 	logger                        *slog.Logger
 	transport                     http.RoundTripper
 	retention                     time.Duration
+	confirmNewRequests            bool
 
 	mu         sync.Mutex
 	admissions map[string]*admission
@@ -134,8 +138,9 @@ func New(opts Options) (*Handler, error) {
 			DisableKeepAlives:   true,
 			DisableCompression:  true,
 		},
-		retention:  time.Duration(cfg.TimeoutMaxSeconds) * time.Second,
-		admissions: make(map[string]*admission),
+		retention:          time.Duration(cfg.TimeoutMaxSeconds) * time.Second,
+		confirmNewRequests: opts.ConfirmNewRequests,
+		admissions:         make(map[string]*admission),
 	}, nil
 }
 
@@ -151,6 +156,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer h.release(id, a)
+	if h.confirmNewRequests {
+		if err := h.confirmRequest(r.Context(), id, a, target); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
 	h.forward(w, r, id, a, target)
 }
 
