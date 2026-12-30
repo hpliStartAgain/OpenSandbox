@@ -12,6 +12,7 @@
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -32,7 +33,7 @@ REVISIONS = {
     "FSB": "96e41031cb091d099ab6f15d4da5528835d065b0",
     "TEMPLATE": "33202e5c5cd44eeea51b658325beae36cc0c4fed",
     "SHIM": "7ab2ee694ce272b2d8761e66e156f5d691d5bcdd",
-    "RUNNER_REV": "6e676d8e929cb2dc80676f1c910b91a93bb7f027",
+    "RUNNER_REV": "c8ecc61e6e54e38108c7f006cee0bc72ad9eeccc",
     "EVIDENCE": "648806d085347d8be810bb969ab90a974b67d8fd",
     "INSTALLER": "4cdd4fdd3da612acb27de9d674116723753abd2b",
 }
@@ -149,6 +150,10 @@ def first_details(row):
     for key in ("http", "exit_code", "bytes", "create_elapsed_s"):
         value = row.get(key)
         if type(value) in (float, int) and 0 <= value <= 1_000_000:
+            result[key] = value
+    for key in ("first_observation_after_trigger_s", "confirmed_release_after_trigger_s"):
+        value = row.get(key)
+        if type(value) in (int, float) and 0 <= value <= 1200 and math.isfinite(value):
             result[key] = value
     for key in ("kill_accepted", "native_absent", "cr_absent"):
         if type(row.get(key)) is bool:
@@ -533,8 +538,10 @@ class Lab:
         source = output / "results.json"
         target = self.public / "gate/summary.json"
         self.report["verifier_diagnostics"] = "unavailable"
+        self.report["lifecycle_observations"] = "unavailable"
         data, checksum = read_results(source)
         self.report["verifier_diagnostics"] = verifier_diagnostics(data)
+        self.report["lifecycle_observations"] = lifecycle_observations(data)
         self.execute(sys.executable, "-IS", self.install, "summary", "--source", source, "--target", target,
                      "--install-report", self.venv / "install.json", "--cache-state", self.mode)
         summary = json.loads(target.read_bytes())
@@ -653,6 +660,7 @@ def failure_label(row):
         "first SDK kill acceptance": "kill",
         "late resource release": "release-late",
         "resource release observation budget": "release-timeout",
+        "raw create status": "raw-create-status",
     }.get(reason, "other")
 
 
@@ -671,7 +679,7 @@ def verifier_diagnostics(data):
         "FileNotFoundError", "PermissionError", "OSError", "ImportError", "ModuleNotFoundError",
     )
     result = {}
-    for name in ("preflight", "first-sdk-loop", "runner_failure"):
+    for name in ("preflight", "first-sdk-loop", "raw-default", "raw-sixty", "runner_failure"):
         row = data.get(name) if name == "runner_failure" else data["cases"].get(name)
         if not isinstance(row, dict) or (name != "runner_failure" and row.get("result") != "FAIL"):
             continue
@@ -683,7 +691,72 @@ def verifier_diagnostics(data):
             entry["phase"] = phase if phase in phases else "other"
         if name == "first-sdk-loop":
             entry["step"] = first_details(row).get("step", "other")
+        if name in ("raw-default", "raw-sixty") and type(row.get("http")) is int and 100 <= row["http"] <= 599:
+            entry["http"] = row["http"]
         result[name] = entry
+    return result
+
+
+def lifecycle_observations(data):
+    # This projection has no verdict authority. Only fixed keys and bounded
+    # primitives from the first observation may leave the private report.
+    def section(row, timings=(), signed=(), statuses=(), booleans=()):
+        if not isinstance(row, dict):
+            return {"availability": "unavailable"}
+        if row.get("result") == "NOT_RUN":
+            return {"availability": "not_run"}
+        result = {}
+        for key in timings + signed:
+            value = row.get(key)
+            lower = -1200 if key in signed else 0
+            if type(value) in (int, float) and lower <= value <= 1200 and math.isfinite(value):
+                result[key] = value
+        for key in statuses:
+            value = row.get(key)
+            if type(value) is int and 100 <= value <= 599:
+                result[key] = value
+        for key in booleans:
+            if type(row.get(key)) is bool:
+                result[key] = row[key]
+        return {"availability": "recorded" if result else "unavailable", **result}
+
+    result = {}
+    cases = data["cases"]
+    for mode in ("sdk-delete", "native-delete", "expiry"):
+        parent = cases.get(mode)
+        trigger = section(parent, ("response_s",))
+        if mode == "expiry":
+            trigger = {"availability": "not_applicable"}
+        row = cases.get(mode + "-route")
+        observations = row.get("observations") if isinstance(row, dict) else None
+        first = observations[0] if isinstance(observations, list) and observations else None
+        route = section(first, ("after_trigger_s", "command_after_trigger_s"),
+                        statuses=("http", "command_http"))
+        if isinstance(row, dict) and row.get("result") == "NOT_RUN":
+            route = {"availability": "not_run"}
+        if isinstance(first, dict) and route["availability"] == "recorded":
+            for key in ("file_class", "command_class"):
+                if first.get(key) in ("confirmed_missing", "not_ready", "state_unconfirmed"):
+                    route[key] = first[key]
+        row = cases.get(mode + "-stream-close")
+        stream = section(row, ("observed_close_wait_s", "stream_lifetime_s", "expiry_uncertainty_s"),
+                         signed=("close_after_trigger_s",), booleans=("stream_finished",))
+        if isinstance(row, dict) and stream["availability"] != "not_run":
+            if "stream_error_type" in row:
+                error = row["stream_error_type"]
+                allowed = ("SandboxException", "TimeoutException", "NotFoundException", "SandboxNotFoundException",
+                           "SandboxNotRunningException", "SandboxUnreachableException", "AuthenticationException",
+                           "RateLimitException", "ServiceBusyException", "CommandExitException", "ConnectionError",
+                           "TimeoutError", "ConnectError", "ConnectTimeout", "ReadTimeout", "ReadError", "WriteError",
+                           "RemoteProtocolError", "LocalProtocolError")
+                stream["stream_error_type"] = error if type(error) is str and error in allowed else "other"
+                stream["availability"] = "recorded"
+            if type(row.get("exit_code")) is int and -255 <= row["exit_code"] <= 255:
+                stream["exit_code"] = row["exit_code"]
+                stream["availability"] = "recorded"
+        release = section(parent, ("convergence_s", "convergence_upper_s")) if mode == "expiry" else section(
+            cases.get(mode + "-release"), ("first_observation_after_trigger_s", "confirmed_release_after_trigger_s"))
+        result[mode] = {"trigger": trigger, "route": route, "stream": stream, "release": release}
     return result
 
 

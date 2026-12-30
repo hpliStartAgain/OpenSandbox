@@ -374,8 +374,33 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(label({"reason": "SDK source mismatch"}), "sdk-source")
         self.assertEqual(label({"reason": "listener readiness timeout"}), "listener-timeout")
         self.assertEqual(label({"reason": "shim exited"}), "shim-exit")
+        self.assertEqual(label({"reason": "raw create status"}), "raw-create-status")
         for value in ("accessible KVM required: private", None, [], {"private": 1}):
             self.assertEqual(label({"reason": value}), "other")
+
+    def test_raw_create_failure_diagnostics_allowlist_http_and_error_type(self):
+        for name in ("raw-default", "raw-sixty"):
+            for status in (100, 503, 599):
+                with self.subTest(name=name, status=status):
+                    row = {"result": "FAIL", "http": status, "error_type": "CheckFailed", "reason": "raw create status",
+                           "body": "private", "headers": {"private": "private"}, "sandbox_id": "private"}
+                    self.assertEqual(h["verifier_diagnostics"]({"cases": {name: row}}), {
+                        name: {"http": status, "error_type": "CheckFailed", "check": "raw-create-status"}})
+            for status in (None, True, 503.0, "503 private", 99, 600, float("nan"), float("inf"), 10 ** 400, {}):
+                row = {"result": "FAIL", "http": status, "error_type": "private", "reason": "raw create status private"}
+                self.assertEqual(h["verifier_diagnostics"]({"cases": {name: row}}), {
+                    name: {"error_type": "other", "check": "other"}})
+            for result in ("PASS", "NOT_RUN", None):
+                self.assertEqual(h["verifier_diagnostics"]({"cases": {name: {"result": result, "http": 503}}}), {})
+
+    def test_first_loop_release_timings_require_finite_bounded_numbers(self):
+        keys = ("first_observation_after_trigger_s", "confirmed_release_after_trigger_s")
+        for value in (0, .125, 1200):
+            row = dict.fromkeys(keys, value)
+            row.update(cr_uid="private", runtime_node="private")
+            self.assertEqual(h["first_details"](row), dict.fromkeys(keys, value))
+        for value in (None, True, "private", {}, [], -1, 1200.001, float("nan"), float("inf"), 10 ** 400):
+            self.assertEqual(h["first_details"](dict.fromkeys(keys, value)), {})
 
     def test_native_observer_failure_labels(self):
         for reason, expected in [
@@ -438,6 +463,8 @@ class HostedTests(unittest.TestCase):
             ("runner_failure", {"phase": "shim-setup", "error_type": "CheckFailed", "reason": "shim exited"}, "shim-exit"),
             ("first-sdk-loop", {"step": "create", "error_type": "ServiceBusyException"}, "ServiceBusyException"),
             ("first-sdk-loop", {"step": "native", "error_type": "CalledProcessError"}, "CalledProcessError"),
+            ("raw-default", {"http": 503, "error_type": "CheckFailed", "reason": "raw create status"}, "raw-create-status"),
+            ("raw-sixty", {"error_type": "ReadTimeout"}, "ReadTimeout"),
             ("runner_failure", {"phase": "private", "error_type": "private", "reason": "private"}, "other"),
         ]:
             with self.subTest(key=key, expected=expected):
@@ -463,6 +490,87 @@ class HostedTests(unittest.TestCase):
             path.write_bytes(contents)
             with self.assertRaises((ValueError, KeyError)):
                 h["read_results"](path)
+
+    def test_lifecycle_observations_keep_first_probe_and_failed_stream_timings(self):
+        cases = {}
+        for mode in ("sdk-delete", "native-delete", "expiry"):
+            cases[mode] = {"result": "FAIL", "response_s": .02, "convergence_s": 1.2, "convergence_upper_s": 1.3,
+                           "sandbox_id": "private", "cr_uid": "private"}
+            cases[mode + "-route"] = {"result": "FAIL", "observations": [
+                {"http": 200, "after_trigger_s": .027, "body": "private"},
+                {"http": 502, "after_trigger_s": .25, "command_http": 502, "command_after_trigger_s": .26},
+            ]}
+            cases[mode + "-stream-close"] = {"result": "FAIL", "stream_finished": True,
+                "observed_close_wait_s": 0.0, "stream_lifetime_s": 55.2, "close_after_trigger_s": -1.0,
+                "expiry_uncertainty_s": .1, "stream_error_type": "ConnectionError", "error": "private"}
+            cases[mode + "-release"] = {"result": "PASS", "first_observation_after_trigger_s": .03,
+                "confirmed_release_after_trigger_s": .53, "cr_uid": "private"}
+        observed = h["lifecycle_observations"]({"cases": cases})
+        self.assertEqual(set(observed), {"sdk-delete", "native-delete", "expiry"})
+        for mode, row in observed.items():
+            self.assertEqual(row["route"], {"availability": "recorded", "http": 200, "after_trigger_s": .027})
+            self.assertEqual(row["stream"], {"availability": "recorded", "stream_finished": True,
+                "observed_close_wait_s": 0.0, "stream_lifetime_s": 55.2, "close_after_trigger_s": -1.0,
+                "expiry_uncertainty_s": .1, "stream_error_type": "ConnectionError"})
+            if mode == "expiry":
+                self.assertEqual(row["trigger"], {"availability": "not_applicable"})
+                self.assertEqual(row["release"], {"availability": "recorded", "convergence_s": 1.2,
+                                                 "convergence_upper_s": 1.3})
+            else:
+                self.assertEqual(row["trigger"], {"availability": "recorded", "response_s": .02})
+                self.assertEqual(row["release"]["confirmed_release_after_trigger_s"], .53)
+        self.assertNotIn("private", json.dumps(observed))
+
+    def test_lifecycle_projection_rejects_private_and_unbounded_values(self):
+        for invalid in (True, "private", [], {}, float("nan"), float("inf"), -float("inf"), 10 ** 400, 1201, -1201):
+            with self.subTest(invalid=type(invalid).__name__):
+                row = {"result": "FAIL", "stream_finished": invalid, "response_s": invalid,
+                       "observed_close_wait_s": invalid, "stream_lifetime_s": invalid,
+                       "close_after_trigger_s": invalid, "expiry_uncertainty_s": invalid,
+                       "exit_code": invalid, "stream_error_type": invalid,
+                       "convergence_s": invalid, "convergence_upper_s": invalid,
+                       "observations": [{"http": invalid, "after_trigger_s": invalid,
+                                         "command_http": invalid, "command_after_trigger_s": invalid,
+                                         "file_class": invalid, "command_class": invalid}],
+                       "details": {"http": 200}, "reason": "private"}
+                cases = {name: row for name in ("native-delete", "native-delete-route", "native-delete-stream-close")}
+                observed = h["lifecycle_observations"]({"cases": cases})["native-delete"]
+                expected_stream = {"availability": "recorded", "stream_error_type": "other"}
+                if invalid is True:
+                    expected_stream["stream_finished"] = True
+                self.assertEqual(observed["stream"], expected_stream)
+                self.assertEqual(observed["trigger"], {"availability": "unavailable"})
+                self.assertEqual(observed["route"], {"availability": "unavailable"})
+                self.assertNotIn("private", json.dumps(observed, allow_nan=False))
+
+    def test_lifecycle_projection_distinguishes_missing_and_not_run(self):
+        cases = {"native-delete-route": {"result": "NOT_RUN", "observations": [{"http": 200}]},
+                 "native-delete-stream-close": {"result": "NOT_RUN", "stream_error_type": "private"},
+                 "sdk-delete-route": {"result": "FAIL", "observations": [{"http": 503, "after_trigger_s": .2,
+                     "file_class": "state_unconfirmed", "command_http": 502, "command_after_trigger_s": .3,
+                     "command_class": "confirmed_missing"}]},
+                 "expiry-stream-close": {"result": "FAIL", "stream_finished": False,
+                     "stream_lifetime_s": None, "close_after_trigger_s": None, "expiry_uncertainty_s": .1}}
+        observed = h["lifecycle_observations"]({"cases": cases})
+        self.assertEqual(observed["native-delete"]["route"], {"availability": "not_run"})
+        self.assertEqual(observed["native-delete"]["stream"], {"availability": "not_run"})
+        self.assertEqual(observed["native-delete"]["trigger"], {"availability": "unavailable"})
+        self.assertEqual(observed["sdk-delete"]["route"]["command_class"], "confirmed_missing")
+        self.assertEqual(observed["expiry"]["stream"], {"availability": "recorded", "stream_finished": False,
+                                                       "expiry_uncertainty_s": .1})
+
+    def test_lifecycle_diagnostics_survive_rejected_summary_without_granting_verdicts(self):
+        results = self.prepare_rejected_export()
+        h["write"](results / "results.json", {"cases": {"native-delete-route": {"result": "FAIL",
+            "observations": [{"http": 200, "after_trigger_s": .027, "body": "private"}]}}})
+        self.lab.execute = Mock(side_effect=[1, OSError("private")])
+        with self.assertRaises(OSError):
+            self.lab.verify()
+        self.assertEqual(self.lab.report["lifecycle_observations"]["native-delete"]["route"],
+                         {"availability": "recorded", "http": 200, "after_trigger_s": .027})
+        self.assertNotIn("gate", self.lab.report)
+        self.assertNotIn("counts", self.lab.report)
+        self.assertNotIn("private", json.dumps(self.lab.report))
 
     def test_partial_or_invalid_cleanup(self):
         self.assertEqual(self.lab.cleanup(), 0)
