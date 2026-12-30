@@ -450,12 +450,60 @@ class VerifierTests(unittest.TestCase):
             with self.subTest(dates=dates, rtt=rtt), self.assertRaises(AssertionError):
                 e10.clock_bounds(dates, 0, rtt, rtt)
 
+    def test_remaining_lifetime_uses_return_time_and_bounds_native_clock(self):
+        returned = {"wall": 100.25, "monotonic": 20.25}
+        end = e10.datetime.fromtimestamp(340, e10.timezone.utc).isoformat()
+        dates = [formatdate(102, usegmt=True)]
+        result = e10.remaining_at_create_return(end, returned, dates, 102.1, 102.2, 22.1, 22.2)
+        self.assertLessEqual(result["remaining_lifetime_at_create_return_lower_s"], 238.85)
+        self.assertGreaterEqual(result["remaining_lifetime_at_create_return_lower_s"], 238.849)
+        self.assertGreaterEqual(result["remaining_lifetime_at_create_return_upper_s"], 239.95)
+        self.assertLessEqual(result["remaining_lifetime_at_create_return_upper_s"], 239.951)
+        self.assertEqual(result["native_clock_sample_after_create_s"], 1.95)
+        self.assertEqual(result["remaining_lifetime_estimate_reason"], "estimated_from_later_native_read")
+
+    def test_remaining_lifetime_missing_or_unreliable_clock_is_only_a_diagnostic(self):
+        end = e10.datetime.fromtimestamp(340, e10.timezone.utc).isoformat()
+        returned = {"wall": 100.25, "monotonic": 20.25}
+        for dates, sent, received, mono_sent, mono_received, reason in (
+            ([], 102.1, 102.2, 22.1, 22.2, "native_date_unavailable"),
+            (["private-invalid-date"], 102.1, 102.2, 22.1, 22.2, "native_clock_unreliable"),
+            ([formatdate(102, usegmt=True)], 102.1, 102.5, 22.1, 22.5, "native_clock_unreliable"),
+            ([formatdate(103, usegmt=True)], 103.1, 103.2, 22.1, 22.2, "native_clock_unreliable"),
+        ):
+            with self.subTest(reason=reason):
+                result = e10.remaining_at_create_return(end, returned, dates, sent, received, mono_sent, mono_received)
+                self.assertIsNone(result["remaining_lifetime_at_create_return_lower_s"])
+                self.assertIsNone(result["remaining_lifetime_at_create_return_upper_s"])
+                self.assertEqual(result["remaining_lifetime_estimate_reason"], reason)
+                self.assertNotIn("private", json.dumps(result))
+
+    def test_remaining_bounds_include_true_value_across_allowed_wall_clock_offsets(self):
+        returned = {"wall": 100.25, "monotonic": 20.25}
+        end = e10.datetime.fromtimestamp(340, e10.timezone.utc).isoformat()
+        dates = [formatdate(102, usegmt=True)]
+        for shift in (-.049, -.04, 0, .04, .049):
+            with self.subTest(shift=shift):
+                result = e10.remaining_at_create_return(end, returned, dates,
+                    102.001 + shift, 102.011 + shift, 22.001, 22.011)
+                self.assertEqual(result["remaining_lifetime_estimate_reason"], "estimated_from_later_native_read")
+                self.assertLessEqual(result["remaining_lifetime_at_create_return_lower_s"], 239.75)
+                self.assertGreaterEqual(result["remaining_lifetime_at_create_return_upper_s"], 239.75)
+                self.assertLessEqual(result["remaining_lifetime_at_create_return_lower_s"], 238.751)
+                self.assertGreaterEqual(result["remaining_lifetime_at_create_return_upper_s"], 239.761)
+        for shift in (-.051, .051):
+            result = e10.remaining_at_create_return(end, returned, dates,
+                102.001 + shift, 102.011 + shift, 22.001, 22.011)
+            self.assertIsNone(result["remaining_lifetime_at_create_return_lower_s"])
+            self.assertIsNone(result["remaining_lifetime_at_create_return_upper_s"])
+            self.assertEqual(result["remaining_lifetime_estimate_reason"], "native_clock_unreliable")
+
 
 class OrchestrationTests(unittest.TestCase):
     """Local disposable state machine; never counts toward T1-T5 real evidence."""
     def exercise(self, *, compat_delete=204, broken_stream=False, first_failure=False, stalled_ttl=False,
                  restart_failure=False, cache_state="hot", loop_failure=None, early=False, unclaimed=False,
-                 expiry_fault=None, skew=0, advance=0, raw_failure=None):
+                 expiry_fault=None, skew=0, advance=0, raw_failure=None, first_date=True):
         clock, rows, calls = [0.0], {}, []
         self.events = []
         files, streams = {}, {}
@@ -481,7 +529,7 @@ class OrchestrationTests(unittest.TestCase):
             self.events.append("native")
             ident = path.rsplit("/", 1)[1]
             row = rows[ident]
-            if dates is not None:
+            if dates is not None and (first_date or row["case"] != "first"):
                 offset = 4 if expiry_fault == "clock" and row["case"] == "expiry" else skew
                 dates.append(formatdate(clock[0] + offset, usegmt=True))
             item = dict(id=ident, metadata={**native.metadata(row["case"]), "e2b-shim-adapter": run},
@@ -601,7 +649,8 @@ class OrchestrationTests(unittest.TestCase):
                                            stderr="private-diagnostic" if loop_failure == "stderr" else "",
                                            exit_code=1 if loop_failure == "exit" else 0)
 
-                return SimpleNamespace(sandbox_id=ident, envd_api_url="http://127.0.0.1:3",
+                return SimpleNamespace(sandbox_id="invalid/id" if case == "first" and loop_failure == "id" else ident,
+                    envd_api_url="http://127.0.0.1:3",
                     commands=SimpleNamespace(run=command),
                     connection_config=SimpleNamespace(sandbox_headers={"X-Access-Token": "token-"+ident,
                                                                        "E2b-Sandbox-Id": ident}),
@@ -660,17 +709,52 @@ class OrchestrationTests(unittest.TestCase):
                 self.assertLess(self.events.index("kill-first"), self.events.index("http"))
                 self.assertEqual(rows["sandbox-1"]["case"], "first")
                 self.assertEqual(calls[0]["retries"], 0)
+                budget = 190 if state == "cold" else 60
+                self.assertEqual(calls[0]["request_timeout"], budget)
+                self.assertEqual(calls[0]["timeout"], 300)
+                self.assertTrue(all(call["request_timeout"] == 60 and call["retries"] == 0 for call in calls[1:]))
                 self.assertEqual(calls[0]["api_url"], "http://127.0.0.1:2/compat/e2b")
                 self.assertEqual(calls[0]["sandbox_url"], "http://127.0.0.1:3")
                 case = data["cases"]["first-sdk-loop"]
                 self.assertEqual(case["result"], "PASS")
                 self.assertEqual(case["create_elapsed_s"], 1.25)
+                self.assertEqual(case["sdk_request_timeout_s"], budget)
+                self.assertEqual(case["requested_lifetime_s"], 300)
+                self.assertEqual(case["create_returned_wall_s"], 1.25)
+                self.assertEqual(case["create_returned_monotonic_s"], 1.25)
+                self.assertEqual(case["remaining_lifetime_estimate_reason"], "estimated_from_later_native_read")
+                self.assertEqual(case["remaining_lifetime_at_create_return_lower_s"], 299.25)
+                self.assertEqual(case["remaining_lifetime_at_create_return_upper_s"], 300.25)
+                self.assertEqual(case["native_clock_sample_after_create_s"], 0)
                 self.assertEqual(case["cache_state"], state)
                 self.assertEqual(case["exit_code"], 0)
                 self.assertTrue(case["vmm_absent"] and case["runtime_uid_paths_absent"])
                 self.assertEqual(data["cases"]["raw-default"]["cache_state"], "unclassified")
                 self.assertEqual(data["cases"]["stdout-stderr"]["result"], "NOT_RUN")
                 self.assertEqual(data["cases"]["text"]["result"], "NOT_RUN")
+
+    def test_missing_date_retains_original_first_loop_verdict_and_order(self):
+        data, _, _ = self.exercise(cache_state="cold", first_date=False)
+        case = data["cases"]["first-sdk-loop"]
+        self.assertEqual(case["result"], "PASS")
+        self.assertEqual(case["remaining_lifetime_estimate_reason"], "native_date_unavailable")
+        self.assertIsNone(case["remaining_lifetime_at_create_return_lower_s"])
+        self.assertIsNone(case["remaining_lifetime_at_create_return_upper_s"])
+        self.assertEqual(self.events[:2], ["create-first", "command"])
+
+    def test_sdk_return_clocks_survive_invalid_returned_id_without_a_command(self):
+        data, calls, _ = self.exercise(cache_state="cold", loop_failure="id")
+        case = data["cases"]["first-sdk-loop"]
+        self.assertEqual((case["result"], case["step"]), ("FAIL", "create"))
+        self.assertEqual(case["remaining_lifetime_estimate_reason"], "post_command_native_observation_not_reached")
+        self.assertEqual(case["create_returned_wall_s"], 1.25)
+        self.assertEqual(case["create_returned_monotonic_s"], 1.25)
+        self.assertEqual(case["create_elapsed_s"], 1.25)
+        self.assertIsNone(case["remaining_lifetime_at_create_return_lower_s"])
+        self.assertIsNone(case["remaining_lifetime_at_create_return_upper_s"])
+        self.assertEqual(self.events[:2], ["create-first", "http"])
+        self.assertEqual(sum(call["metadata"]["osep0027-case"] == "first" for call in calls), 1)
+        self.assertNotIn("invalid/id", json.dumps(data))
 
     def test_failed_first_loop_keeps_stage_and_cannot_relabel_later_allocations(self):
         for fault, step in (("create", "create"), ("stdout", "command"), ("stderr", "command"), ("exit", "command"),
@@ -683,6 +767,11 @@ class OrchestrationTests(unittest.TestCase):
                 self.assertEqual(case["create_elapsed_s"], 1.25)
                 if fault == "create":
                     self.assertEqual(case["http"], 503)
+                    self.assertEqual(case["remaining_lifetime_estimate_reason"], "create_not_returned")
+                    self.assertNotIn("create_returned_wall_s", case)
+                elif step == "command":
+                    self.assertEqual(case["remaining_lifetime_estimate_reason"], "post_command_native_observation_not_reached")
+                    self.assertIsNone(case["remaining_lifetime_at_create_return_lower_s"])
                 self.assertEqual(self.events.count("create-first"), 1)
                 self.assertNotIn("private-diagnostic", json.dumps(data))
                 self.assertEqual(data["cases"]["raw-default"]["cache_state"], "unclassified")

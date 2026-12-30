@@ -15,6 +15,7 @@ from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import sys
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -95,6 +96,37 @@ class ExpiryWindow(NamedTuple):
     @property
     def uncertainty(self):
         return self.latest - self.earliest
+
+
+def remaining_at_create_return(expires_at, returned, dates, sent, received, mono_sent, mono_received):
+    result = {"remaining_lifetime_at_create_return_lower_s": None,
+              "remaining_lifetime_at_create_return_upper_s": None,
+              "remaining_lifetime_estimate_reason": "native_clock_unreliable"}
+    if len(dates) != 1:
+        result["remaining_lifetime_estimate_reason"] = "native_date_unavailable"
+        return result
+    try:
+        lower, upper = clock_bounds(dates, sent, received, mono_received - mono_sent)
+        require(-1.25 <= lower <= upper <= 1.25, "native clock offset")
+        delay = mono_received - returned["monotonic"]
+        require(0 <= mono_sent - returned["monotonic"] <= delay <= 900 and
+                abs(received - returned["wall"] - delay) <= .05,
+                "runner clock moved after create")
+        result["remaining_lifetime_estimate_reason"] = "expiration_unusable"
+        end = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+        require(end.tzinfo is not None, "expiration timezone required")
+        stamp = parsedate_to_datetime(dates[0]).timestamp()
+        minimum = end.timestamp() - (stamp + 1) + mono_sent - returned["monotonic"]
+        maximum = end.timestamp() - stamp + mono_received - returned["monotonic"]
+        require(math.isfinite(minimum) and math.isfinite(maximum) and 0 <= minimum <= maximum <= 3600,
+                "remaining lifetime estimate unavailable")
+    except (CheckFailed, KeyError, TypeError, ValueError, OverflowError):
+        return result
+    result.update(remaining_lifetime_at_create_return_lower_s=math.floor(minimum * 1000) / 1000,
+                  remaining_lifetime_at_create_return_upper_s=math.ceil(maximum * 1000) / 1000,
+                  native_clock_sample_after_create_s=round(delay, 3),
+                  remaining_lifetime_estimate_reason="estimated_from_later_native_read")
+    return result
 
 
 class Native:
@@ -540,12 +572,14 @@ def functional(spec, results, pair, native, Sandbox, *, cleanup_alarm=False):
     attempted, candidates = [], set()
     home = "/root" if spec["default_user"] == "root" else "/home/" + spec["default_user"]
 
-    def create(case, ttl=None, **overrides):
+    def create(case, ttl=None, *, returned=None, **overrides):
         attempted.append(case)
         kwargs = dict(options, **overrides, metadata=native.metadata(case))
         if ttl is not None:  # Omitted means absent from SDK kwargs, including for default tests.
             kwargs["timeout"] = ttl
         sandbox = Sandbox.create(**kwargs)
+        if returned is not None:
+            returned.update(wall=time.time(), monotonic=time.monotonic())
         candidates.add(identifier(sandbox.sandbox_id))
         return sandbox
 
@@ -563,14 +597,25 @@ def functional(spec, results, pair, native, Sandbox, *, cleanup_alarm=False):
         require(code == expected, "raw create status")
         return payload
 
-    def interval(ident, case, expected):
+    def interval(ident, case, expected, returned=None):
         uid = native.running(ident, case)
-        code, item = native.call("GET", "/sandboxes/" + identifier(ident))
+        path = "/sandboxes/" + identifier(ident)
+        if returned is None:
+            code, item = native.call("GET", path)
+        else:
+            dates = []
+            mono_sent, sent = time.monotonic(), time.time()
+            code, item = native.call("GET", path, dates=dates)
+            received, mono_received = time.time(), time.monotonic()
         require(code == 200, "native interval observation")
         seconds = lambda value: datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
         actual = seconds(item["expiresAt"]) - seconds(item["createdAt"])
         require(abs(actual - expected) <= 1, "unclamped native interval")
-        return {"sandbox_id": ident, "cr_uid": uid, "native_interval_s": actual}
+        detail = {"sandbox_id": ident, "cr_uid": uid, "native_interval_s": actual}
+        if returned is not None:
+            detail.update(remaining_at_create_return(item["expiresAt"], returned, dates,
+                                                    sent, received, mono_sent, mono_received))
+        return detail
 
     def reject(case, body, **kwargs):
         with results.case(case) as detail:
@@ -595,17 +640,27 @@ def functional(spec, results, pair, native, Sandbox, *, cleanup_alarm=False):
         # A raw create can populate the template cache. Sample the SDK first,
         # even on a run where its create fails or the response is lost.
         with results.case("first-sdk-loop") as detail:
-            detail.update(step="create", cache_state=spec["cache_state"], transport="tls" if tls else "loopback-http")
+            request_budget = 190 if spec["cache_state"] == "cold" else 60
+            returned = {}
+            detail.update(step="create", cache_state=spec["cache_state"], transport="tls" if tls else "loopback-http",
+                          sdk_request_timeout_s=request_budget, requested_lifetime_s=300,
+                          remaining_lifetime_at_create_return_lower_s=None,
+                          remaining_lifetime_at_create_return_upper_s=None,
+                          remaining_lifetime_estimate_reason="create_not_returned")
             started = time.monotonic()
             try:
-                first = create("first", 300)
+                first = create("first", 300, returned=returned, request_timeout=request_budget)
             except Exception as exc:
                 status = getattr(exc, "status_code", None)
                 if type(status) is int and 100 <= status <= 599:
                     detail["http"] = status
                 raise
             finally:
-                detail["create_elapsed_s"] = round(time.monotonic() - started, 3)
+                if returned:
+                    detail.update(create_returned_wall_s=returned["wall"], create_returned_monotonic_s=returned["monotonic"],
+                                  remaining_lifetime_estimate_reason="post_command_native_observation_not_reached")
+                finished = returned["monotonic"] if returned else time.monotonic()
+                detail["create_elapsed_s"] = round(finished - started, 3)
 
             # An intervening readiness probe can mask a first-command race.
             detail["step"] = "command"
@@ -614,7 +669,8 @@ def functional(spec, results, pair, native, Sandbox, *, cleanup_alarm=False):
             require((command.stdout, command.stderr, command.exit_code) == (expected, "", 0), "first command result")
             detail.update(stdout=expected, stderr="", exit_code=0, step="native")
             ident = first.sandbox_id
-            detail.update(interval(ident, "first", 300))
+            detail["remaining_lifetime_estimate_reason"] = "native_observation_unavailable"
+            detail.update(interval(ident, "first", 300, returned))
             uid = detail["cr_uid"]
             node = native.locate_runtime(uid)
             require(not native.vmm_absent(node, uid), "running VMM positive control")
