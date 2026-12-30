@@ -269,6 +269,7 @@ export default withMermaid(defineConfig({
           items: [
             { text: "Developer Console", link: "/guides/developer-console" },
             { text: "Multi-Tenancy", link: "/guides/multi-tenancy" },
+            { text: "Experimental E2B Compatibility", link: "/guides/e2b-compatibility" },
             {
               text: "Fast Sandbox System Authentication",
               link: "/guides/fast-sandbox-system-auth",

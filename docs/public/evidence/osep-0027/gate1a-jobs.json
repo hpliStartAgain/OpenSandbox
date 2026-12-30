@@ -1,0 +1,326 @@
+{
+  "52074261727_hot": {
+    "url": "https://github.com/hpliStartAgain/OpenSandbox/actions/runs/52074261727",
+    "artifact_id": 17962184151,
+    "zip_sha256": "41b761c410c68f22bf6f5cd46a976d55736fd0b487a3c3448064f6b257affb42",
+    "lab_sha256": "c99e8956b793b33e83fa22d0d10d23640f8318d4d3470987c92768e829446809",
+    "lab": {
+      "cache_after_verifier": {
+        "key_sha256": "b6e54eb7290044649608abb4b64e089ef230d405f7abbfd00d772b740f5fad93",
+        "manifest": "4c7d927579e1daebf6286ec8ec80c9a6f3b4ba83f0a93f14555e818b0cd8658b",
+        "template_digest": "4c7d927579e1daebf6286ec8ec80c9a6f3b4ba83f0a93f14555e818b0cd8658b"
+      },
+      "cache_observed": {
+        "generation": 2,
+        "key_sha256": "b6e54eb7290044649608abb4b64e089ef230d405f7abbfd00d772b740f5fad93",
+        "manifest": "4c7d927579e1daebf6286ec8ec80c9a6f3b4ba83f0a93f14555e818b0cd8658b",
+        "prewarmed": true,
+        "state": "hot",
+        "template_digest": "4c7d927579e1daebf6286ec8ec80c9a6f3b4ba83f0a93f14555e818b0cd8658b"
+      },
+      "cache_requested": "hot",
+      "counts": {
+        "FAIL": 1,
+        "NOT_RUN": 43,
+        "PASS": 51
+      },
+      "cpus": 4,
+      "envd_sha256": "101e86ad3841eb289c4332c58f8d756b6f3bd0e166a98554cb687b7290bf7347",
+      "firecracker": "Firecracker v1.16.1",
+      "first-sdk-loop": "PASS",
+      "first_sdk_loop": {
+        "bytes": 39,
+        "cr_absent": true,
+        "create_elapsed_s": 1.256,
+        "exit_code": 0,
+        "kill_accepted": true,
+        "native_absent": true,
+        "private_directory": true,
+        "stdout_matches": true,
+        "step": "release"
+      },
+      "free_gib": 84,
+      "gate": "FAIL",
+      "guest_config": "sha256:92e52ecb240abc346becda680e6b5449de7185d730d75ff4801072e94f6de41e",
+      "guest_tar_sha256": "71b00eda567d60ba9478e64ef0c91a818e66e99dfdd4377db0c523d9f4b00286",
+      "host_kernel": "7.0.0-1020-azure",
+      "image_manifest": "sha256:8b462814d1f3a867404540f765ab29b10b7e79d335319cf25d827ca525e6ac06",
+      "inotify_restored": true,
+      "kvm_access_after_vm": false,
+      "kvm_access_before_acl": false,
+      "kvm_create_vm": true,
+      "kvm_mode": "660",
+      "kvm_present": true,
+      "kvm_settled": true,
+      "lab_containers_absent": true,
+      "operator-cleanup": "PASS",
+      "pins": {
+        "EVIDENCE": "648806d085347d8be810bb969ab90a974b67d8fd",
+        "FSB": "96e41031cb091d099ab6f15d4da5528835d065b0",
+        "INSTALLER": "4cdd4fdd3da612acb27de9d674116723753abd2b",
+        "RUNNER_REV": "6e676d8e929cb2dc80676f1c910b91a93bb7f027",
+        "SERVER": "48b0ead2a0d2648ba22c877383e95a00c0b3648a",
+        "SHIM": "7ab2ee694ce272b2d8761e66e156f5d691d5bcdd",
+        "STACK": "91c7b25c344f1cf4f8f346437a393eb81854746c",
+        "TEMPLATE": "33202e5c5cd44eeea51b658325beae36cc0c4fed"
+      },
+      "pool_source_sha256": "9ae7b8e4155edfcf6555a181765bd515d485e566c4a0bca02a58e6ed7ed3bb23",
+      "python_sha256": "a9daa2903823e8bc0ce562bcf07be5a9ae27cf5d9d6dccf492438f0a310c0982",
+      "rendered_script_sha256": "7dc5395d6a6376583829625f363b110c489ad1e968868f554bf14ce4c33c1a3b",
+      "runtime_images": {
+        "node": "sha256:24f646398ba8fe575fbdcf6f48831e3a88d0853da8ecc9d2774168070e5a3bea",
+        "store": "sha256:a0b1b220ce65adf5d55400b551ce596a5fec85abd1c830e71d976cbdb16f569d"
+      },
+      "sdk": "2.62.1",
+      "sdk_kvm_access_before_acl": false,
+      "sdk_kvm_mode": "660",
+      "sdk_kvm_open": true,
+      "sdk_kvm_settled": true,
+      "shim_sha256": "1e8d899b21fc3cd68c00a68622c7545d54845cda4c9213829625d615bea29212",
+      "steps": {
+        "cache": "PASS",
+        "cleanup": "PASS",
+        "host": "PASS",
+        "image": "PASS",
+        "install": "PASS",
+        "kvm_recheck": "PASS",
+        "node": "PASS",
+        "post_cache": "PASS",
+        "prewarm": "PASS",
+        "restores": "PASS",
+        "sdk": "FAIL",
+        "sources": "PASS",
+        "stack": "PASS",
+        "summary": "PASS",
+        "template": "PASS"
+      },
+      "template_digest": "4c7d927579e1daebf6286ec8ec80c9a6f3b4ba83f0a93f14555e818b0cd8658b",
+      "truncated": false,
+      "tun_present": true,
+      "verifier_diagnostics": {},
+      "verifier_exit": 1,
+      "workflow_sha": "858ee27aaae831476140bb003a50b777f281885a",
+      "xfs_unmounted": true
+    },
+    "summary_sha256": "ec5c205bc3fe35fc7f8b194cbb49de177c4ea7ce606e1b8c0ced97736e091fc5",
+    "summary": {
+      "schema": "osep0027-e10b-ci-summary-v1",
+      "result": "FAIL",
+      "counts": {
+        "PASS": 51,
+        "FAIL": 1,
+        "NOT_RUN": 43
+      },
+      "total_cases": 95,
+      "coverage": {
+        "T1": {
+          "PASS": 5,
+          "FAIL": 0,
+          "NOT_RUN": 3
+        },
+        "T2": {
+          "PASS": 23,
+          "FAIL": 0,
+          "NOT_RUN": 1
+        },
+        "T3": {
+          "PASS": 0,
+          "FAIL": 0,
+          "NOT_RUN": 18
+        },
+        "T4": {
+          "PASS": 2,
+          "FAIL": 0,
+          "NOT_RUN": 12
+        },
+        "T5": {
+          "PASS": 17,
+          "FAIL": 1,
+          "NOT_RUN": 8
+        }
+      },
+      "results_sha256": "a80b7f70fe27585f2278ba8cac672d41bead7b8637c12f9a09acb78259b1359d",
+      "requested_cache_state": "hot",
+      "wheel_manifest_sha256": "82cbd4cc8f217fd8d378864f80911f2da23e6cf4ea49d6993212a9c10f132c93",
+      "requirements_sha256": "c5eb3f065356223953537adf866bfccefd34a97ffb67096565355f8eb0512368",
+      "private_sources_published": false,
+      "independent_source_readback": "NOT_RUN",
+      "claim": "complete_status_projection_requires_private_source_review",
+      "first_create_cache_state": {
+        "case": "first-sdk-loop",
+        "operator_supplied": "hot"
+      },
+      "process_mode": "serve",
+      "receipt_sha256": {
+        "cache_receipt_sha256": "9f5d90cee13c6fe2e5555fc5bf683f29ee8b3e57429aa2cac7dca40380579206",
+        "version_receipt_sha256": "415cc15ec5f18a33e0de01e776789e6e859c77c95c5cbbdf6466b005ceb41e5b",
+        "native_timeout_receipt_sha256": "eb12f51daba4bbd6b6516a69fbff2ce2445ef9517e06265619c5b92501927d1b",
+        "install_sha256": "7c811821dde93695cfa7d32048a82cb57bd38c027d4822b5a721763347d22b48",
+        "measured_shim_sha256": "1e8d899b21fc3cd68c00a68622c7545d54845cda4c9213829625d615bea29212",
+        "spec_sha256": "9f3366bdf2532abbd1dd3fec26df1aec512cdad1a2562199b6d1a75ed5d38bc3"
+      }
+    }
+  },
+  "52074261727_cold": {
+    "url": "https://github.com/hpliStartAgain/OpenSandbox/actions/runs/52074261727",
+    "artifact_id": 17962257404,
+    "zip_sha256": "d8a074a43d732fccd0fe05a41a7e34ab60f18db55d21ecc5c76743d1453c2442",
+    "lab_sha256": "048850ab32f6aba9859a621fcca0e0826f65fc8d148b6c53ba855afba0f2bcec",
+    "lab": {
+      "cache_after_verifier": {
+        "key_sha256": "d7edcc3948744648fd2602f125f1e6f38fde1d716e53da04b8b0d3e4f4b4566f",
+        "manifest": "7a029472e1cb6462889bd98f2fe0c20731e48b06596a824b5a9874234428b8f5",
+        "template_digest": "7a029472e1cb6462889bd98f2fe0c20731e48b06596a824b5a9874234428b8f5"
+      },
+      "cache_observed": {
+        "generation": 1,
+        "key_sha256": "d7edcc3948744648fd2602f125f1e6f38fde1d716e53da04b8b0d3e4f4b4566f",
+        "manifest": "absent",
+        "prewarmed": false,
+        "state": "cold",
+        "template_digest": "7a029472e1cb6462889bd98f2fe0c20731e48b06596a824b5a9874234428b8f5"
+      },
+      "cache_requested": "cold",
+      "counts": {
+        "FAIL": 4,
+        "NOT_RUN": 44,
+        "PASS": 47
+      },
+      "cpus": 4,
+      "envd_sha256": "101e86ad3841eb289c4332c58f8d756b6f3bd0e166a98554cb687b7290bf7347",
+      "firecracker": "Firecracker v1.16.1",
+      "first-sdk-loop": "FAIL",
+      "first_sdk_loop": {
+        "create_elapsed_s": 30.405,
+        "http": 503,
+        "step": "create"
+      },
+      "free_gib": 84,
+      "gate": "FAIL",
+      "guest_config": "sha256:92e52ecb240abc346becda680e6b5449de7185d730d75ff4801072e94f6de41e",
+      "guest_tar_sha256": "b40e8498aa4e624f16eb9c500f40e2fed09ae081b82273c6020580c62781523a",
+      "host_kernel": "7.0.0-1020-azure",
+      "image_manifest": "sha256:8b462814d1f3a867404540f765ab29b10b7e79d335319cf25d827ca525e6ac06",
+      "inotify_restored": true,
+      "kvm_access_after_vm": false,
+      "kvm_access_before_acl": false,
+      "kvm_create_vm": true,
+      "kvm_mode": "660",
+      "kvm_present": true,
+      "kvm_settled": true,
+      "lab_containers_absent": true,
+      "operator-cleanup": "PASS",
+      "pins": {
+        "EVIDENCE": "648806d085347d8be810bb969ab90a974b67d8fd",
+        "FSB": "96e41031cb091d099ab6f15d4da5528835d065b0",
+        "INSTALLER": "4cdd4fdd3da612acb27de9d674116723753abd2b",
+        "RUNNER_REV": "6e676d8e929cb2dc80676f1c910b91a93bb7f027",
+        "SERVER": "48b0ead2a0d2648ba22c877383e95a00c0b3648a",
+        "SHIM": "7ab2ee694ce272b2d8761e66e156f5d691d5bcdd",
+        "STACK": "91c7b25c344f1cf4f8f346437a393eb81854746c",
+        "TEMPLATE": "33202e5c5cd44eeea51b658325beae36cc0c4fed"
+      },
+      "pool_source_sha256": "9ae7b8e4155edfcf6555a181765bd515d485e566c4a0bca02a58e6ed7ed3bb23",
+      "python_sha256": "a9daa2903823e8bc0ce562bcf07be5a9ae27cf5d9d6dccf492438f0a310c0982",
+      "rendered_script_sha256": "7dc5395d6a6376583829625f363b110c489ad1e968868f554bf14ce4c33c1a3b",
+      "runtime_images": {
+        "node": "sha256:24f646398ba8fe575fbdcf6f48831e3a88d0853da8ecc9d2774168070e5a3bea",
+        "store": "sha256:a0b1b220ce65adf5d55400b551ce596a5fec85abd1c830e71d976cbdb16f569d"
+      },
+      "sdk": "2.62.1",
+      "sdk_kvm_access_before_acl": false,
+      "sdk_kvm_mode": "660",
+      "sdk_kvm_open": true,
+      "sdk_kvm_settled": true,
+      "shim_sha256": "1e8d899b21fc3cd68c00a68622c7545d54845cda4c9213829625d615bea29212",
+      "steps": {
+        "cache": "PASS",
+        "cleanup": "PASS",
+        "host": "PASS",
+        "image": "PASS",
+        "install": "PASS",
+        "kvm_recheck": "PASS",
+        "node": "PASS",
+        "post_cache": "PASS",
+        "prewarm": "NOT_RUN",
+        "restores": "NOT_RUN",
+        "sdk": "FAIL",
+        "sources": "PASS",
+        "stack": "PASS",
+        "summary": "PASS",
+        "template": "PASS"
+      },
+      "template_digest": "7a029472e1cb6462889bd98f2fe0c20731e48b06596a824b5a9874234428b8f5",
+      "truncated": false,
+      "tun_present": true,
+      "verifier_diagnostics": {
+        "first-sdk-loop": {
+          "check": "other",
+          "error_type": "ServiceBusyException",
+          "step": "create"
+        }
+      },
+      "verifier_exit": 1,
+      "workflow_sha": "858ee27aaae831476140bb003a50b777f281885a",
+      "xfs_unmounted": true
+    },
+    "summary_sha256": "46b40bfa7ff6f6c55c479d60ff4c07f169ccf92b738a39ca537e546632c4c6e6",
+    "summary": {
+      "schema": "osep0027-e10b-ci-summary-v1",
+      "result": "FAIL",
+      "counts": {
+        "PASS": 47,
+        "FAIL": 4,
+        "NOT_RUN": 44
+      },
+      "total_cases": 95,
+      "coverage": {
+        "T1": {
+          "PASS": 4,
+          "FAIL": 0,
+          "NOT_RUN": 4
+        },
+        "T2": {
+          "PASS": 22,
+          "FAIL": 1,
+          "NOT_RUN": 1
+        },
+        "T3": {
+          "PASS": 0,
+          "FAIL": 0,
+          "NOT_RUN": 18
+        },
+        "T4": {
+          "PASS": 2,
+          "FAIL": 0,
+          "NOT_RUN": 12
+        },
+        "T5": {
+          "PASS": 16,
+          "FAIL": 2,
+          "NOT_RUN": 8
+        }
+      },
+      "results_sha256": "86a0238f6eea0aaff1b8023f08666107a6e38576ecced909c432a13c8e3fb766",
+      "requested_cache_state": "cold",
+      "wheel_manifest_sha256": "82cbd4cc8f217fd8d378864f80911f2da23e6cf4ea49d6993212a9c10f132c93",
+      "requirements_sha256": "c5eb3f065356223953537adf866bfccefd34a97ffb67096565355f8eb0512368",
+      "private_sources_published": false,
+      "independent_source_readback": "NOT_RUN",
+      "claim": "complete_status_projection_requires_private_source_review",
+      "first_create_cache_state": {
+        "case": "first-sdk-loop",
+        "operator_supplied": "cold"
+      },
+      "process_mode": "serve",
+      "receipt_sha256": {
+        "cache_receipt_sha256": "f96d2cc623ea5e9c904235e6614b11d8bf26e2a19f8afa83c171e31f56813836",
+        "version_receipt_sha256": "5358cf5502c13fd30bd2b45e9a5579d8cff34319ec4d919ba2ae4b9a9a012447",
+        "native_timeout_receipt_sha256": "eb12f51daba4bbd6b6516a69fbff2ce2445ef9517e06265619c5b92501927d1b",
+        "install_sha256": "629eabe22e471bba30cab92b7a9d0b835854198281532bd6fe7b9b76404e0f09",
+        "measured_shim_sha256": "1e8d899b21fc3cd68c00a68622c7545d54845cda4c9213829625d615bea29212",
+        "spec_sha256": "97290308ed86cc75bfc530b8d5dfa8094880c3cf5d2b7bf89578693ee4eb1590"
+      }
+    }
+  }
+}

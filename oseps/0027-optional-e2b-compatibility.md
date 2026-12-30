@@ -356,6 +356,8 @@ Before enabling list, distinguish backend unavailability from observed instance 
 
 Feasibility spikes may precede design approval. Resolve the intended profile's design gaps and obtain maintainer acceptance before changing OSEP status to `implementable`; passing a subset experiment does not approve the remaining contract.
 
+The [experimental deployment guide](../docs/guides/e2b-compatibility.md) records the pinned fork entry point and [hosted KVM run 52074261727](https://github.com/hpliStartAgain/OpenSandbox/actions/runs/52074261727). Its warm first SDK loop passed, while complete Gate 1a remained FAIL in both jobs (warm 51 PASS / 1 FAIL / 43 NOT_RUN, cold 47 PASS / 4 FAIL / 44 NOT_RUN). These observations establish no supported version or Gate 1b result, and do not change this proposal's status.
+
 Two first-class workstreams can start in parallel after agreeing a small integration contract:
 
 | Workstream | Responsibility | Independent evidence before integration |
