@@ -278,6 +278,32 @@ class HostedTests(unittest.TestCase):
             self.lab.verify()
         self.lab.execute.assert_not_called()
 
+    def test_prepare_writes_the_explicit_trailing_prefix_for_each_cache_mode(self):
+        self.lab.config.write_text("[server]\n")
+        (self.lab.root / "e2b-lab").write_text("fixture")
+        self.lab.report["firecracker"] = "Firecracker v1.16.1"
+
+        def install(*args, **kwargs):
+            self.assertEqual(args[3], "prepare")
+            path = Path(args[args.index("--spec") + 1])
+            spec = json.loads(path.read_bytes())
+            self.assertEqual(spec["compat_prefix"], "/compat/e2b/")
+            self.assertEqual(spec["cache_state"], self.lab.mode)
+            self.assertEqual(kwargs["extra"]["E10_EXPECTED_CACHE_STATE"], self.lab.mode)
+            self.assertEqual(args[args.index("--spec-sha256") + 1], h["sha"](path))
+            self.assertNotIn("sdk_request_timeout_s", spec)
+            self.assertNotIn("remaining_lifetime_at_create_return_lower_s", spec)
+
+        self.lab.execute = Mock(side_effect=install)
+        for mode in ("hot", "cold"):
+            with self.subTest(mode=mode):
+                self.lab.mode = mode
+                self.lab.cache = Mock(return_value={"state": mode})
+                self.lab.prepare()
+                report = json.loads(self.lab.output.read_bytes())
+                self.assertEqual(report["compat_prefix"], "/compat/e2b/")
+                self.assertNotIn("first_sdk_loop", report)
+
     def setup_probe(self):
         self.lab.kvm_device = 12
         self.lab.cache_proof = {"generation": 1}
@@ -401,6 +427,43 @@ class HostedTests(unittest.TestCase):
             self.assertEqual(h["first_details"](row), dict.fromkeys(keys, value))
         for value in (None, True, "private", {}, [], -1, 1200.001, float("nan"), float("inf"), 10 ** 400):
             self.assertEqual(h["first_details"](dict.fromkeys(keys, value)), {})
+
+    def test_first_loop_budget_and_remaining_lifetime_are_source_measurements(self):
+        for budget in (60, 190):
+            row = {"sdk_request_timeout_s": budget, "requested_lifetime_s": 300,
+                   "remaining_lifetime_at_create_return_lower_s": 117.123,
+                   "remaining_lifetime_at_create_return_upper_s": 118.125,
+                   "native_clock_sample_after_create_s": .05,
+                   "remaining_lifetime_estimate_reason": "estimated_from_later_native_read",
+                   "create_returned_wall_s": 1_000_000, "create_returned_monotonic_s": 200,
+                   "expires_at": "private", "sandbox_id": "private", "body": "private"}
+            expected = {key: value for key, value in row.items() if key not in {
+                "create_returned_wall_s", "create_returned_monotonic_s", "expires_at", "sandbox_id", "body"}}
+            self.assertEqual(h["first_details"](row), expected)
+        missing = {"remaining_lifetime_estimate_reason": "native_date_unavailable",
+                   "remaining_lifetime_at_create_return_lower_s": None,
+                   "remaining_lifetime_at_create_return_upper_s": None}
+        self.assertEqual(h["first_details"](missing), missing)
+        self.assertEqual(h["first_details"]({}), {})
+
+    def test_first_loop_remaining_lifetime_rejects_invalid_pairs_and_private_times(self):
+        lower_key, upper_key = "remaining_lifetime_at_create_return_lower_s", "remaining_lifetime_at_create_return_upper_s"
+        for bad in (True, "private", {}, [], float("nan"), float("inf"), 10 ** 400, -1, 3601):
+            row = {lower_key: bad, upper_key: bad, "sdk_request_timeout_s": bad, "requested_lifetime_s": bad,
+                   "native_clock_sample_after_create_s": bad, "create_returned_wall_s": "private",
+                   "remaining_lifetime_estimate_reason": "estimated_from_later_native_read"}
+            self.assertEqual(h["first_details"](row), {
+                "remaining_lifetime_estimate_reason": "estimated_from_later_native_read"})
+        for row in ({lower_key: 5, upper_key: 4}, {lower_key: None, upper_key: 1}, {lower_key: 1},
+                    {lower_key: 1, upper_key: 2, "remaining_lifetime_estimate_reason": "private"}):
+            observed = h["first_details"](row)
+            self.assertNotIn(lower_key, observed)
+            self.assertNotIn(upper_key, observed)
+            self.assertNotIn("private", json.dumps(observed))
+        for bad in (True, "private", float("nan"), float("inf"), 10 ** 400, -1, 901):
+            row = {lower_key: 1, upper_key: 2, "remaining_lifetime_estimate_reason": "estimated_from_later_native_read",
+                   "native_clock_sample_after_create_s": bad}
+            self.assertNotIn("native_clock_sample_after_create_s", h["first_details"](row))
 
     def test_native_observer_failure_labels(self):
         for reason, expected in [

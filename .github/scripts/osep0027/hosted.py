@@ -155,6 +155,24 @@ def first_details(row):
         value = row.get(key)
         if type(value) in (int, float) and 0 <= value <= 1200 and math.isfinite(value):
             result[key] = value
+    for key, allowed in (("sdk_request_timeout_s", (60, 190)), ("requested_lifetime_s", (300,))):
+        if type(row.get(key)) is int and row[key] in allowed:
+            result[key] = row[key]
+    reason = row.get("remaining_lifetime_estimate_reason")
+    reasons = ("create_not_returned", "post_command_native_observation_not_reached", "native_observation_unavailable",
+               "native_date_unavailable", "native_clock_unreliable", "expiration_unusable", "estimated_from_later_native_read")
+    if type(reason) is str and reason in reasons:
+        result["remaining_lifetime_estimate_reason"] = reason
+        lower_key, upper_key = "remaining_lifetime_at_create_return_lower_s", "remaining_lifetime_at_create_return_upper_s"
+        lower, upper = row.get(lower_key), row.get(upper_key)
+        if lower_key in row and upper_key in row and lower is None and upper is None:
+            result.update({lower_key: None, upper_key: None})
+        elif reason == "estimated_from_later_native_read" and type(lower) in (int, float) and type(upper) in (int, float) \
+                and 0 <= lower <= upper <= 3600 and math.isfinite(lower) and math.isfinite(upper):
+            result.update({lower_key: lower, upper_key: upper})
+            delay = row.get("native_clock_sample_after_create_s")
+            if type(delay) in (int, float) and 0 <= delay <= 900 and math.isfinite(delay):
+                result["native_clock_sample_after_create_s"] = delay
     for key in ("kill_accepted", "native_absent", "cr_absent"):
         if type(row.get(key)) is bool:
             result[key] = row[key]
@@ -506,11 +524,13 @@ class Lab:
                 "native_template_id": self.template_id, "timeout_max_seconds": 3600,
                 "native_timeout_receipt": str(write(self.root / "timeout.json", timeout)),
                 "default_user": "ubuntu", "context": CONTEXT, "namespace": NS, "runtime_nodes": [NODE],
+                "compat_prefix": "/compat/e2b/",
                 "process_mode": "serve", "listen_ports": {"adapter": 18084, "router": 18085},
                 "cache_state": self.mode, "cache_receipt": str(write(self.root / "cache.json", self.cache_proof)),
                 "version_receipt": str(write(self.root / "version.json", versions)), "versions": versions,
                 "audit_files": [str(self.work / "gen/kind-cluster.yaml")]}
         source = write(self.root / "spec.json", spec)
+        self.report["compat_prefix"] = spec["compat_prefix"]
         self.execute(sys.executable, "-IS", self.install, "prepare", "--wheelhouse", self.root / "wheels",
                      "--venv", self.venv, "--python-sha256", self.report["python_sha256"],
                      "--spec", source, "--spec-sha256", sha(source),
