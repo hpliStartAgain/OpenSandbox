@@ -513,15 +513,21 @@ class Stream:
         self.thread.start()
         require(self.ready.wait(10) and not self.finished.is_set(), "live SDK stream control required")
 
-    def closed(self, trigger=None, *, uncertainty=0):
+    def closed(self, trigger=None, *, uncertainty=0, detail=None):
         started = time.monotonic()
         self.thread.join(timeout=10)
-        require(self.finished.is_set() and self.details.get("stream_error_type") != "TimeoutException" and
+        detail = {} if detail is None else detail
+        finished = self.finished.is_set()
+        detail.update(observed_close_wait_s=round(time.monotonic() - started, 3),
+                      stream_finished=finished,
+                      stream_lifetime_s=round(self.finished_at - self.started, 3) if finished else None,
+                      close_after_trigger_s=round(self.finished_at - (self.started if trigger is None else trigger), 3)
+                      if finished else None,
+                      expiry_uncertainty_s=round(uncertainty, 3), **(self.details if finished else {}))
+        require(finished and detail.get("stream_error_type") != "TimeoutException" and
                 self.finished_at - self.started < 140, "stream close not proven before its own timeout")
         require(trigger is None or 0 <= self.finished_at - trigger <= 10 - uncertainty, "stream outside trigger window")
-        return {"observed_close_wait_s": round(time.monotonic() - started, 3),
-                "stream_lifetime_s": round(self.finished_at - self.started, 3),
-                "close_after_trigger_s": round(self.finished_at - (self.started if trigger is None else trigger), 3), **self.details}
+        return detail
 
 
 def functional(spec, results, pair, native, Sandbox, *, cleanup_alarm=False):
@@ -543,12 +549,14 @@ def functional(spec, results, pair, native, Sandbox, *, cleanup_alarm=False):
         candidates.add(identifier(sandbox.sandbox_id))
         return sandbox
 
-    def raw(case, body, expected, path="/v2/sandboxes", headers=None):
+    def raw(case, body, expected, path="/v2/sandboxes", headers=None, detail=None):
         attempted.append(case)
         payload = {"templateID": "base", "metadata": native.metadata(case), **body}
         auth = {} if case.startswith("credential-") else {"X-API-KEY": pair.env["E10_ADAPTER_KEY"]}
         code, response = http("POST", api + path, {**auth, "Content-Type": "application/json", **(headers or {})},
                               json.dumps(payload).encode(), 60)
+        if detail is not None:
+            detail["http"] = code
         payload = json.loads(response) if response else None
         if isinstance(payload, dict) and "sandboxID" in payload:
             candidates.add(identifier(payload["sandboxID"]))
@@ -645,7 +653,7 @@ def functional(spec, results, pair, native, Sandbox, *, cleanup_alarm=False):
         for label, body, ttl in (("raw-default", {}, 300), ("raw-sixty", {"timeout": 60}, 60)):
             with results.case(label) as detail:
                 started = time.monotonic()
-                response = raw(label, body, 201)
+                response = raw(label, body, 201, detail=detail)
                 ident = identifier(response["sandboxID"])
                 detail.update(interval(ident, label, ttl))
                 detail.update(create_elapsed_s=round(time.monotonic() - started, 3), cache_state="unclassified")
@@ -827,7 +835,7 @@ def functional(spec, results, pair, native, Sandbox, *, cleanup_alarm=False):
             # The stream thread records its own finish time even when a release observation fails.
             if stream is not None and (passed or window is not None):
                 with results.case(mode + "-stream-close") as detail:
-                    detail.update(stream.closed(trigger, uncertainty=window.uncertainty if window else 0))
+                    stream.closed(trigger, uncertainty=window.uncertainty if window else 0, detail=detail)
             if not passed:
                 continue
             if mode != "expiry":

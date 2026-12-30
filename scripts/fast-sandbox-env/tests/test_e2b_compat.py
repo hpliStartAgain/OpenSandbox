@@ -297,6 +297,55 @@ class VerifierTests(unittest.TestCase):
         self.assertNotIn("error_type", row)
         self.assertNotIn("fixture-private", (self.root / "results.json").read_text())
 
+    def test_failed_stream_close_retains_timing_and_distinguishes_no_close(self):
+        for finished, error, trigger, lifetime, reason in (
+                (True, None, 21, 10, "trigger"),
+                (True, "TimeoutException", 19, 10, "own timeout"),
+                (True, None, 149, 140, "own timeout"),
+                (False, None, 19, None, "own timeout")):
+            with self.subTest(finished=finished, error=error, trigger=trigger):
+                stream = e10.Stream.__new__(e10.Stream)
+                stream.started, stream.finished = 10, Event()
+                stream.thread = SimpleNamespace(join=lambda **opts: None)
+                stream.details = {} if error is None else {"stream_error_type": error}
+                if finished:
+                    stream.finished_at = stream.started + lifetime
+                    stream.finished.set()
+                results = e10.Results(self.root)
+                with patch.object(e10.time, "monotonic", return_value=160):
+                    with results.case("expiry-stream-close") as detail:
+                        stream.closed(trigger, uncertainty=.125, detail=detail)
+                row = results.data["cases"]["expiry-stream-close"]
+                self.assertEqual(row["result"], "FAIL")
+                self.assertIn(reason, row["reason"])
+                self.assertIs(row["stream_finished"], finished)
+                self.assertEqual(row["observed_close_wait_s"], 0)
+                self.assertEqual(row["expiry_uncertainty_s"], .125)
+                self.assertEqual(row["stream_lifetime_s"], lifetime)
+                self.assertEqual(row["close_after_trigger_s"], stream.finished_at - trigger if finished else None)
+                self.assertEqual(row.get("stream_error_type"), error)
+
+    def test_unfinished_stream_does_not_read_pending_result(self):
+        class Pending:
+            def keys(self):
+                raise AssertionError("unfinished stream result read")
+
+        for pending in ({"exit_code": 0}, {"stream_error_type": "TimeoutException"}, Pending()):
+            with self.subTest(pending=type(pending).__name__):
+                stream = e10.Stream.__new__(e10.Stream)
+                stream.started, stream.finished = 10, Event()
+                stream.thread = SimpleNamespace(join=lambda **opts: None)
+                stream.details = pending
+                detail = {}
+                with patch.object(e10.time, "monotonic", return_value=20), \
+                        self.assertRaisesRegex(e10.CheckFailed, "own timeout"):
+                    stream.closed(19, detail=detail)
+                self.assertIs(detail["stream_finished"], False)
+                self.assertIsNone(detail["stream_lifetime_s"])
+                self.assertIsNone(detail["close_after_trigger_s"])
+                self.assertNotIn("exit_code", detail)
+                self.assertNotIn("stream_error_type", detail)
+
     def test_route_503_then_404_retains_both_observations(self):
         clock = [0.0]
         pending = 503, b'{"code":503,"message":"Service Unavailable"}'
@@ -332,10 +381,18 @@ class VerifierTests(unittest.TestCase):
         self.assertIn("confirmed_missing_s", result)
 
     def test_readable_route_cannot_be_upgraded_by_later_denial(self):
+        results = e10.Results(self.root)
         with patch.object(e10, "public_probe", side_effect=[(200, b"live"), (404, b"")]) as probe:
-            with self.assertRaises(AssertionError):
-                e10.route_absent(None, "/file")
+            with results.case("native-delete-route") as detail:
+                e10.route_absent(None, "/file", e10.time.monotonic(), detail)
             self.assertEqual(probe.call_count, 1)
+        row = results.data["cases"]["native-delete-route"]
+        self.assertEqual(row["result"], "FAIL")
+        self.assertEqual(len(row["observations"]), 1)
+        self.assertEqual(row["observations"][0]["http"], 200)
+        self.assertGreaterEqual(row["observations"][0]["after_trigger_s"], 0)
+        self.assertNotIn("command_http", row["observations"][0])
+        self.assertNotIn("live", (self.root / "results.json").read_text())
 
     def test_route_distinguishes_sdk_not_found_from_connection_failure(self):
         gone = 502, b'{"code":502,"message":"The sandbox was not found"}'
@@ -398,7 +455,7 @@ class OrchestrationTests(unittest.TestCase):
     """Local disposable state machine; never counts toward T1-T5 real evidence."""
     def exercise(self, *, compat_delete=204, broken_stream=False, first_failure=False, stalled_ttl=False,
                  restart_failure=False, cache_state="hot", loop_failure=None, early=False, unclaimed=False,
-                 expiry_fault=None, skew=0, advance=0):
+                 expiry_fault=None, skew=0, advance=0, raw_failure=None):
         clock, rows, calls = [0.0], {}, []
         self.events = []
         files, streams = {}, {}
@@ -477,6 +534,12 @@ class OrchestrationTests(unittest.TestCase):
                 return compat_delete, b""
             if method == "POST" and parsed.path == "/compat/e2b/v2/sandboxes":
                 body = json.loads(data)
+                if raw_failure and body["metadata"]["osep0027-case"] in {"raw-default", "raw-sixty"}:
+                    if raw_failure == "status":
+                        return 503, b"{}"
+                    if raw_failure == "json":
+                        return 201, b"{"
+                    raise TimeoutError("private-diagnostic")
                 ttl = body.get("timeout", 300)
                 if "autoPause" in body or "Idempotency-Key" in headers or type(ttl) is not int or not 60 <= ttl <= 3600:
                     return 400, b"{}"
@@ -549,12 +612,14 @@ class OrchestrationTests(unittest.TestCase):
                 self.ident, self.finished, self.details = sandbox.sandbox_id, Event(), {}
                 streams[self.ident] = self
 
-            def closed(self, trigger=None, *, uncertainty=0):
+            def closed(self, trigger=None, *, uncertainty=0, detail=None):
                 assert not broken_stream and not active(self.ident)
                 row = rows[self.ident]
                 end = row["end"] + (-5 if early else .25) if row["case"] == "expiry" else clock[0]
+                detail = {} if detail is None else detail
+                detail.update(close_after_trigger_s=end - trigger)
                 assert 0 <= end - trigger <= 10 - uncertainty
-                return {"close_after_trigger_s": end - trigger}
+                return detail
 
         @contextmanager
         def relay(*args):
@@ -654,6 +719,7 @@ class OrchestrationTests(unittest.TestCase):
     def test_premature_stream_close_and_expiry_time_origin(self):
         cases = self.exercise(early=True)[0]["cases"]
         self.assertEqual(cases["expiry-stream-close"]["result"], "FAIL")
+        self.assertLess(cases["expiry-stream-close"]["close_after_trigger_s"], 0)
         self.assertEqual(cases["sdk-delete-synchronous-close"]["result"], "FAIL")
         self.assertEqual(cases["expiry"]["convergence_s"], 0)
         self.assertEqual(cases["expiry-route"]["observations"][0]["after_trigger_s"], 0)
@@ -735,6 +801,19 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(data["cases"]["external-receipts"]["result"], "NOT_RUN")
         self.assertEqual(data["cases"]["external-receipts"]["receipt_count"], 0)
         self.assertTrue(all(row["deleted"] for row in rows.values()))
+
+    def test_raw_create_failures_retain_only_returned_http_status(self):
+        for fault, expected in (("status", 503), ("json", 201), ("response", None)):
+            with self.subTest(fault=fault):
+                data, _, _ = self.exercise(raw_failure=fault)
+                for name in ("raw-default", "raw-sixty"):
+                    row = data["cases"][name]
+                    self.assertEqual(row["result"], "FAIL")
+                    if expected is None:
+                        self.assertNotIn("http", row)
+                    else:
+                        self.assertEqual(row["http"], expected)
+                    self.assertNotIn("private-diagnostic", json.dumps(row))
 
     def test_stream_failures_do_not_hide_delete_reclamation_expiry_or_lost_create(self):
         data, _, rows = self.exercise(broken_stream=True)
