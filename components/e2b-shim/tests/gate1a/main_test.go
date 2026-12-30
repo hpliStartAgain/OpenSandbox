@@ -221,6 +221,89 @@ func TestCreateStreamAndDeleteShareAdmission(t *testing.T) {
 	exerciseLab(t, false)
 }
 
+type readinessProbe struct {
+	t        *testing.T
+	want     time.Duration
+	deadline time.Time
+	opened   bool
+}
+
+func (p *readinessProbe) Initialize(ctx context.Context, req adapter.EnvdInitRequest) (*adapter.EnvdInitResult, error) {
+	p.t.Helper()
+	deadline, ok := ctx.Deadline()
+	left := time.Until(deadline)
+	if !ok || left < p.want-time.Second || left > p.want {
+		p.t.Errorf("readiness deadline left %v, want %v", left, p.want)
+	}
+	p.deadline = deadline
+	return &adapter.EnvdInitResult{EnvdVersion: req.ExpectedEnvdVersion}, nil
+}
+
+func (p *readinessProbe) Open(ctx context.Context, _ adapter.AdmissionRecord) error {
+	p.t.Helper()
+	if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(p.deadline) {
+		p.t.Error("initialization and admission must share the readiness budget")
+	}
+	p.opened = true
+	return nil
+}
+
+func (p *readinessProbe) Close(context.Context, string) error { return nil }
+
+func TestReadinessBudgetAndDefaultLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		factory func(adapter.Options) (*adapter.Handler, error)
+		want    time.Duration
+		caller  time.Duration
+	}{
+		{"lab", newLabAdapter, 165 * time.Second, 0},
+		{"package-default", adapter.New, 30 * time.Second, 0},
+		{"caller-deadline", newLabAdapter, 5 * time.Second, 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := fakenative.New(fakenative.Config{APIKey: "test-native-key", BasePath: "/v1",
+				DefaultTemplates: []fakenative.TemplateSpec{{ID: "native-base", Ready: true, InitialState: native.StateRunning}}})
+			backend.SetEndpoint("sbx-1", adapter.EnvdPort, native.Endpoint{URL: "http://127.0.0.1:49983"})
+			server := httptest.NewServer(backend.Handler())
+			t.Cleanup(server.Close)
+			cfg, err := config.Load(config.Source{Path: settings(t, server.URL+"/v1"), LookupEnv: labEnv})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, err := native.NewClient(native.ClientConfig{BaseURL: cfg.NativeAPIURL, APIKey: cfg.NativeAPIKey})
+			if err != nil {
+				t.Fatal(err)
+			}
+			probe := &readinessProbe{t: t, want: tc.want}
+			handler, err := tc.factory(adapter.Options{Config: cfg, Native: client, Initializer: probe, Admission: probe})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			if tc.caller != 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.caller)
+				defer cancel()
+			}
+			request := httptest.NewRequestWithContext(ctx, "POST", "/compat/e2b/v2/sandboxes", strings.NewReader(`{"templateID":"base"}`))
+			request.Header.Set("X-API-KEY", "test-adapter-key")
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != http.StatusCreated || !probe.opened {
+				t.Fatalf("create status %d, admission opened %t", response.Code, probe.opened)
+			}
+			allocated, ok := backend.GetSandboxSnapshot("sbx-1")
+			if !ok || allocated.ExpiresAt == nil || allocated.ExpiresAt.Sub(allocated.CreatedAt) != 300*time.Second {
+				t.Fatal("readiness experiment changed the default native lifetime")
+			}
+			if backend.Stats().Create != 1 {
+				t.Fatal("create mutation was replayed")
+			}
+		})
+	}
+}
+
 func TestShutdownWithActiveStream(t *testing.T) {
 	exerciseLab(t, true)
 }

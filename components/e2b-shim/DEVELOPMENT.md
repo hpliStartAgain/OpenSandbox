@@ -61,6 +61,14 @@ The lab exits with code 0 on a clean stop. Failures use fixed messages and exit 
 
 Both listeners share a router admission controller. Restarting the command restarts both roles and discards in-memory state. The health endpoint checks liveness only. Record server-side revocation and SDK stream completion separately. Even when the router closes a connection before native deletion, the SDK can finish processing the stream after `kill()` returns. Keep the native API and the gateway to envd isolated from untrusted clients, and use a separately verified TLS endpoint for TLS checks. A successful local test provides no evidence of VM readiness or physical reclamation.
 
+### Cold-start readiness candidate
+
+This experimental Gate 1a entry point sets the adapter's post-allocation `ReadinessTimeout` to 165 seconds. Native allocation retains its own timeout and server wait settings. The package default remains 30 seconds. Initialization and route admission share the post-allocation deadline, and an earlier caller deadline still wins. This change adds no mutation retry and does not change sandbox lifetime.
+
+For a later isolated KVM run, record a new shim revision and binary digest and use a separately configured unmodified `e2b==2.62.1` client with `request_timeout=190` for the cold first create, HTTP/1.1, `retries=0` and `E2B_CONNECTION_RETRIES=0`. Keep the first SDK allocation's explicit `timeout=300`. The independent default-lifetime case omits this argument. The SDK request budget, native allocation duration, post-allocation readiness and remaining sandbox lifetime must be measured separately. The two phases can exhaust the client budget even when each phase remains within its own limit.
+
+Pair the candidate with a reviewed verifier that explicitly sets that client request budget, and retain the original native server, runtime and template pins unless a separate candidate records their changes. This local candidate has no KVM result and does not change the verdicts of run `52074261727` or any other recorded run. Offline tests inspect the effective initialization and admission deadlines without waiting for them to expire. They compare the experimental constructor against the standalone package default and check a shorter caller deadline, one native create submission and the unchanged 300-second native lifetime.
+
 ## Dependencies
 
 The scaffold uses only the standard library because it serves a single liveness route. When the E2B routes land, prefer maintained community packages over hand-rolled equivalents, and justify each new dependency in its PR:

@@ -152,7 +152,7 @@ func serve(ctx context.Context, cfg *config.Config, api, sandbox net.Listener) e
 	if err != nil {
 		return errSetup
 	}
-	control, err := adapter.New(adapter.Options{
+	control, err := newLabAdapter(adapter.Options{
 		Config: cfg, Native: client, Initializer: envdinit.New(nil), Admission: routes,
 	})
 	if err != nil {
@@ -167,4 +167,10 @@ func serve(ctx context.Context, cfg *config.Config, api, sandbox net.Listener) e
 	first := <-done
 	cancel()
 	return errors.Join(first, <-done)
+}
+
+func newLabAdapter(opts adapter.Options) (*adapter.Handler, error) {
+	// This cold-start experiment extends the post-allocation budget only.
+	opts.ReadinessTimeout = 165 * time.Second
+	return adapter.New(opts)
 }
