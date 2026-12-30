@@ -1,0 +1,50 @@
+name: OSEP-0027 hosted KVM preflight
+
+on:
+  push:
+    branches: [ci/osep0027-kvm-probe-20261230]
+
+permissions: {}
+
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'hpliStartAgain/OpenSandbox' &&
+      github.event.created == true &&
+      github.actor == 'hpliStartAgain' &&
+      github.triggering_actor == 'hpliStartAgain' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Check hosted Linux and KVM API without creating a VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Scheduled on $(uname -sm), image ${ImageVersion:-unknown}"
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$(uname -sm)" == "Linux x86_64" ]]
+          if [[ ! -c /dev/kvm ]]; then
+            echo "::error::Missing KVM character device"
+            exit 1
+          fi
+          stat -c 'KVM mode=%a' /dev/kvm
+          prefix=()
+          if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+            echo "KVM access: runner"
+          else
+            echo "KVM access: runner lacks direct read/write access, checking API with sudo"
+            prefix=(/usr/bin/sudo -n)
+          fi
+          "${prefix[@]}" /usr/bin/python3 -I -S - <<'PY'
+          import fcntl
+          import os
+
+          fd = os.open("/dev/kvm", os.O_RDWR | os.O_NOFOLLOW)
+          try:
+              version = fcntl.ioctl(fd, 0xAE00, 0)  # KVM_GET_API_VERSION
+          finally:
+              os.close(fd)
+          print(f"KVM_GET_API_VERSION={version}")
+          if version != 12:
+              raise SystemExit("Unexpected KVM API version")
+          PY
